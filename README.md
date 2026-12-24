@@ -138,8 +138,31 @@ memo.key -pubout -out memo.pub`.
 `memo-agents.timer` looks every minute while somebody is logged in: it fetches the agents chosen in the
 setup from their makers' own installers, and connects each agent that turns up to Memo, with all of its
 tools, once. Whoever disconnects one (`memo mcp uninstall NAME`) is not contradicted. The image enables it
-like `memo.timer`. What an agent asks of the computer itself goes from its own process to the system
-service, never from Memo.
+like `memo.timer`. What an agent that the person started asks of the computer itself goes from its own
+process to the system service, never from Memo.
+
+### Other assistants in Memo's chats
+
+A chat can be answered by Claude, Codex or OpenCode in the place of Memo. Memo starts the program for every
+answer and connects it to its own tools for just that long, however the program was installed. It has none
+only when the person disconnected it or turned the connections off.
+
+Such a program runs **confined** (`internal/confine`), and none is started where that is not possible. The
+image needs **`bubblewrap`** for it, and the kernel Landlock with scopes (6.12 or newer). It sees `/usr`,
+`/etc`, a home of its own (`~/.memo/data/assistants/ID/home`) and what the person attached to the message. Not
+there: the person's files, Memo's data and keys, `/run` with the message buses, the service manager and
+haled, `/var`. It gains no rights and has its own process namespace; TCP leads to the ports 443, 80 and 53,
+to a proxy that is set, and to the address in `ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL`. The kernel's key
+ring, abstract sockets, MPTCP and io_uring are closed. `internal/confine` has a test with a program that tries
+each way out.
+
+* The sign-in is copied in and, when the program renews it, back out, checked. Hooks, settings and servers
+  that the program writes stay inside: the person's own terminal would run them unconfined.
+* In a chat without a folder it has no shell. In one with a folder it works in that folder only, which may not
+  be the home folder or a hidden one, and `.git/hooks` and `.git/config` are for reading.
+* Its system tools go through Memo, which names the assistant to haled (`assistant` in the request). A free
+  command is asked for in the chat first.
+* A model on this computer that listens on another port cannot be reached from inside.
 
 ## For the desktop: talking to Memo
 
@@ -156,13 +179,15 @@ one other program instead: `/v1/` that of the gateway, `/mcp` that of a connecte
 
 Not running, but `setup status` says `configured`: start `memo.service` on the user bus; it is ready when
 the job is done (about half a second). To show Memo's window run `memo gui`, for a certain chat
-`memo gui --chat ID`, also when it is open already; hand over `XDG_ACTIVATION_TOKEN`.
+`memo gui --chat ID`, for the place where another assistant is installed or signed in to
+`memo gui --assistant ID`, also when it is open already; hand over `XDG_ACTIVATION_TOKEN`.
 
 | Call | |
 |---|---|
-| `GET /api/mascot/activity?stream=1` | server-sent events: the state at once and on every change, `{"state","tool_name","action","since","chats"}`. States: `idle`, `thinking`, `generating`, `tool`, `writing`, `speaking`, `waiting` (for the person), `done`. `chats` is another number after a chat was deleted or got another name: read the list again. Without `stream=1` one answer. |
-| `POST /api/chats/new` `{"activate":false}` | `{"id"}`: a chat for one question; the window keeps showing what it shows. The title comes from the first message. |
-| `GET /api/chats` | `[{"id","title","updated_at","updated_ms","msg_count"}]`, `updated_ms` in milliseconds since 1970. A chat in which nothing was said is not in it (`?empty=1` lists those too). They go away by themselves. |
+| `GET /api/mascot/activity?stream=1` | server-sent events: the state at once and on every change, `{"state","tool_name","action","since","chats","assistants","chat","assistant"}`. States: `idle`, `thinking`, `generating`, `tool`, `writing`, `speaking`, `waiting` (for the person), `done`. `chats` is another number after a chat was deleted or got another name: read the list again. `assistants` is the same for `GET /api/assistants`. `chat` and `assistant` say whose step it is, empty when that is not known. Without `stream=1` one answer. |
+| `GET /api/assistants` | `[{"id","name","state"}]`: `memo` first, then `claude-code`, `codex`, `opencode`; `ready`, `sign-in` or `missing`. Read from files, no program starts. Only Memo is in it where the others cannot be confined. OpenCode is set up in its own window; it is `ready` once it was used there. |
+| `POST /api/chats/new` `{"activate":false,"assistant":"codex"}` | `{"id"}`: a chat for one question; the window keeps showing what it shows. The title comes from the first message. Without `assistant` Memo answers. A chat keeps its assistant. 400 `{"error","error_code":"assistant_unknown"}`, 409 `{"error","error_code":"assistant_not_ready"}`; no chat is made then. |
+| `GET /api/chats` | `[{"id","title","updated_at","updated_ms","msg_count","assistant"}]`, `updated_ms` in milliseconds since 1970. A chat in which nothing was said is not in it (`?empty=1` lists those too). They go away by themselves. |
 | `GET /api/messages?chat_id=ID` | the messages. A picture is in `image_path`, further ones of the same message in `more_images`; `GET /api/image?path=` answers `{"data":"data:…"}`. |
 | `POST /api/send/stream` `{"message","chat_id"}` | server-sent events, see below. Closing the connection does not stop the work. |
 | `POST /api/send_file/stream` multipart | the same with files: `chat_id`, `message` and **up to 4 parts that are all called `file`**, all of them pictures when there is more than one, 20 MB each. Memo tells `design_palette` where they are, with the number of the picture in `picture`. |
@@ -175,7 +200,10 @@ Every line of the stream is `data: {"content","thinking","done","error","finish_
 * `finish_reason` `agent_event`: `content` is JSON, `{"type","tool","args","result","error","content","step"}`.
   `args` is an object; for the system tools it holds `action` and the arguments of contract 3 side by side.
 * anything else in `finish_reason` (`status`, `usage`, `heartbeat`, …): leave it.
-* `done` true ends the stream; `error` says why it failed, in words for the person.
+* `done` true ends the stream; `error` says why it failed, in words for the person. `error_code`
+  `assistant_not_ready`: the assistant of this chat has to be installed or signed in to. No other one answers instead.
+* The other assistants send the same events, are stopped the same way and ask with the same
+  `permission_request`. Pictures reach all three.
 
 Every event that belongs to a step carries `"step":{"id","state","found"}`. The id stays the same from
 the first event of a step to its last, also while the same approval is asked for again. States:
