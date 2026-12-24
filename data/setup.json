@@ -1,0 +1,177 @@
+{
+  "version": 1,
+  "choices": [
+    {
+      "mode": "free",
+      "fields": [],
+      "name": {"tr": "Ücretsiz", "en": "Free"},
+      "text": {
+        "tr": "Hesap gerekmez. Yazdıkların internetteki ücretsiz modellere gider; onları sunan şirketler bunları saklayıp modellerini geliştirmekte kullanabilir.",
+        "en": "No account needed. What you write goes to free models on the internet, and the companies behind them may keep it and use it to improve them."
+      },
+      "detail": {
+        "tr": "İsteğini Kilo adlı aracı, o an uygun olan ücretsiz bir modele iletir. Memo'nun hakkında öğrendiklerinden isteğinle ilgili olanlar da birlikte gider. Kilo internet adresini görür, adını sormaz. Bir internet bağlantısından gelen istekler sınırlıdır; sınır dolunca Memo bunu söyler ve bir süre sonra yeniden yanıt verir. Sağlık, para gibi özel konular için kendi anahtarını ya da bu bilgisayarda çalışan bir modeli seç.",
+        "en": "A service called Kilo passes your request to a free model that is available at that moment, together with what Memo has learned about you that matters for it. Kilo sees your internet address and does not ask for your name. Requests from one internet connection are limited; when the limit is reached, Memo says so and answers again later. For private matters such as health or money, use your own key or a model on this computer."
+      }
+    },
+    {
+      "mode": "key",
+      "fields": ["provider", "api_key"],
+      "name": {"tr": "Kendi anahtarım", "en": "My own key"},
+      "text": {
+        "tr": "Bir yapay zekâ sağlayıcısından aldığın anahtarla çalışır; ücreti ve gizliliği o sağlayıcının koşulları belirler.",
+        "en": "Works with a key you got from an AI provider; its terms decide what it costs and what happens to what you write."
+      },
+      "detail": {
+        "tr": "Anahtarın bu bilgisayarda, yalnızca senin hesabının okuyabildiği bir dosyada şifreli durur ve yalnızca seçtiğin sağlayıcıya gönderilir.",
+        "en": "Your key is kept encrypted on this computer, in a file only your account can read, and is sent to the provider you choose and to nobody else."
+      }
+    },
+    {
+      "mode": "local",
+      "fields": ["model"],
+      "name": {"tr": "Bu bilgisayarda", "en": "On this computer"},
+      "text": {
+        "tr": "Model bu bilgisayarda çalışır, yazdıkların hiçbir yapay zekâ sağlayıcısına gitmez. Güçlü bir ekran kartı yoksa yanıtlar yavaştır.",
+        "en": "The model runs on this computer, and what you write goes to no AI provider. Without a strong graphics card, answers are slow."
+      },
+      "detail": {
+        "tr": "Model ilk girişten sonra arka planda iner; inmesi bitince Memo hazır olur ve internetsiz de çalışır. İnternette bir şey aramasını istersen arama sözcükleri yine dışarı gider.",
+        "en": "The model is downloaded in the background after the first login; when that is done Memo is ready and works without the internet too. If you ask it to search the web, the search words still go out."
+      }
+    },
+    {
+      "mode": "later",
+      "fields": [],
+      "name": {"tr": "Sonra karar ver", "en": "Decide later"},
+      "text": {
+        "tr": "Memo kapalı kalır ve hiçbir yere bir şey göndermez. İstediğin zaman Memo'yu açıp kurabilirsin.",
+        "en": "Memo stays off and sends nothing anywhere. Open Memo whenever you want to set it up."
+      }
+    }
+  ],
+  "free": {
+    "provider": "kilo",
+    "name": "Kilo",
+    "model": "kilo-auto/free",
+    "context_tokens": 128000,
+    "terms_url": "https://kilo.ai/docs/gateway/models-and-providers"
+  },
+  "providers": [
+    {
+      "id": "gemini",
+      "name": "Google Gemini",
+      "free": true,
+      "text": {
+        "tr": "Google hesabıyla ücretsiz anahtar alınır. Ücretsiz kullanımda Google yazdıklarını ürünlerini geliştirmek için kullanır, ücretli kullanımda kullanmaz.",
+        "en": "A Google account gives you a free key. With free use Google uses what you write to improve its products, with paid use it does not."
+      },
+      "key_url": "https://aistudio.google.com/app/apikey",
+      "key_prefixes": ["AIza"],
+      "model": "gemini-3.8-flash"
+    },
+    {
+      "id": "openrouter",
+      "name": "OpenRouter",
+      "free": true,
+      "text": {
+        "tr": "Tek hesapla birçok şirketin modelleri. Ücretsiz modeller günde 50 isteğe yeter, 10 dolarlık kredi alınınca günde 1000; onları sunanlar yazdıklarını saklayabilir.",
+        "en": "One account for the models of many companies. The free ones allow 50 requests a day, 1000 once you have bought 10 dollars of credit; whoever runs them may keep what you write."
+      },
+      "key_url": "https://openrouter.ai/keys",
+      "key_prefixes": ["sk-or-"],
+      "model": "openrouter/free"
+    },
+    {
+      "id": "groq",
+      "name": "Groq",
+      "free": true,
+      "text": {
+        "tr": "Çok hızlı yanıt verir. Ücretsiz hesap kısa sorulara yeter, uzun işlerde dakikalık sınırı çabuk dolar.",
+        "en": "Answers very quickly. The free account is enough for short questions; longer tasks soon reach its limit per minute."
+      },
+      "key_url": "https://console.groq.com/keys",
+      "key_prefixes": ["gsk_"],
+      "model": "openai/gpt-oss-20b"
+    },
+    {
+      "id": "openai",
+      "name": "OpenAI",
+      "free": false,
+      "text": {
+        "tr": "Kullandıkça ödenir. ChatGPT aboneliği bu anahtarı kapsamaz.",
+        "en": "You pay for what you use. A ChatGPT subscription does not cover this key."
+      },
+      "key_url": "https://platform.openai.com/api-keys",
+      "key_prefixes": ["sk-proj-", "sk-svcacct-"],
+      "model": "gpt-6.1-terra"
+    },
+    {
+      "id": "claude",
+      "name": "Anthropic Claude",
+      "free": false,
+      "text": {
+        "tr": "Kullandıkça ödenir. Claude aboneliği bu anahtarı kapsamaz.",
+        "en": "You pay for what you use. A Claude subscription does not cover this key."
+      },
+      "key_url": "https://platform.claude.com/settings/keys",
+      "key_prefixes": ["sk-ant-"],
+      "model": "claude-sonnet-5-6"
+    },
+    {
+      "id": "grok",
+      "name": "xAI Grok",
+      "free": false,
+      "text": {
+        "tr": "Kullandıkça ödenir.",
+        "en": "You pay for what you use."
+      },
+      "key_url": "https://console.x.ai",
+      "key_prefixes": ["xai-"],
+      "model": "grok-4.7"
+    }
+  ],
+  "models": [
+    {
+      "id": "qwen35-4b",
+      "name": "Qwen 3.5 4B",
+      "repo": "ggml-org/Qwen3.5-4B-GGUF",
+      "file": "Qwen3.5-4B-Q4_K_M.gguf",
+      "bytes": 3032091584,
+      "download_bytes": 3736660704,
+      "memory_mb": 7000,
+      "text": {
+        "tr": "8 GB bellekli bilgisayarlar için. Günlük soruları yanıtlar, ayarlara ve hizmetlere bakar. Ekran kartı yoksa ilk yanıt birkaç dakika sürebilir.",
+        "en": "For computers with 8 GB of memory. Answers everyday questions and looks after settings and services. Without a graphics card the first answer can take a few minutes."
+      }
+    },
+    {
+      "id": "qwen35-9b",
+      "name": "Qwen 3.5 9B",
+      "repo": "unsloth/Qwen3.5-9B-GGUF",
+      "file": "Qwen3.5-9B-Q4_K_M.gguf",
+      "bytes": 5680522464,
+      "download_bytes": 6627688544,
+      "memory_mb": 14500,
+      "graphics_mb": 7500,
+      "text": {
+        "tr": "16 GB bellek ve 8 GB'lık ekran kartı olan bilgisayarlar için. Daha iyi anlar, uzun işlerde daha az şaşırır.",
+        "en": "For computers with 16 GB of memory and an 8 GB graphics card. Understands more and gets lost less often in longer tasks."
+      }
+    },
+    {
+      "id": "gemma4-12b",
+      "name": "Gemma 4 12B",
+      "repo": "ggml-org/gemma-4-12B-it-GGUF",
+      "file": "gemma-4-12B-it-Q4_0.gguf",
+      "bytes": 7219673216,
+      "download_bytes": 7423788864,
+      "memory_mb": 14500,
+      "graphics_mb": 11000,
+      "text": {
+        "tr": "16 GB bellek ve 12 GB'lık ekran kartı olan bilgisayarlar için. Buradaki en yetenekli model.",
+        "en": "For computers with 16 GB of memory and a 12 GB graphics card. The most capable model here."
+      }
+    }
+  ]
+}
