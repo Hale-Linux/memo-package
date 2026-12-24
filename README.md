@@ -32,7 +32,8 @@ pushed. This makes one:
 
 `make patches MEMO_SRC=../memo-hale` writes the commits back. What they change in Memo's tests goes to
 `patches/tests/`: nobody needs it to build Memo, so a test that no longer fits cannot stop a release. Changes
-to Memo's documents are left out, and the sender is always the project.
+to Memo's documents are left out, except below `internal/`, where they are a part of the program. The sender is
+always the project.
 
 **A newer Memo:** a release of Hale takes the newest tag of Memo like `v5.3.1` and puts `patches/*.patch` on it.
 As long as they fit there is nothing to do here. When one does not, `make newer-memo MEMO_SRC=../memo-hale` moves

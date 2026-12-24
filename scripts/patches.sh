@@ -1,7 +1,8 @@
 #!/bin/bash
 # patches.sh SRC   writes the changes in SRC (branch main, on top of patches/BASE) to patches/, and those
 # to Memo's tests to patches/tests/: nobody needs them to build Memo, so a test that no longer fits
-# cannot stop a release. Memo's documents are left out, because every new Memo changes them.
+# cannot stop a release. Memo's documents are left out, because every new Memo changes them; those below
+# internal/ are built into the program and stay.
 # It fails while patches/ holds a file that is not one of the changes, and names it.
 set -euo pipefail
 shopt -s nullglob
@@ -26,7 +27,9 @@ trap 'rm -rf "$new"' EXIT
 write() { # FOLDER PATHS...
   git -C "$src" format-patch -qN --zero-commit --no-signature -o "$new/$1" "$base..main" -- "${@:2}"
 }
-write . "${tests[@]/#/:(exclude)}" ':(exclude)*.md'
+mapfile -t documents < <(git -C "$src" -c core.quotePath=false log --format= --name-only --no-renames \
+  "$base..main" -- '*.md' ':(exclude)internal/' | sort -u)
+write . "${tests[@]/#/:(exclude)}" "${documents[@]/#/:(exclude,literal)}"
 write tests "${tests[@]}"
 for patch in "$new"/{,tests/}*.patch; do
   # The head ends at the first empty line, and a long name goes on in a second one.

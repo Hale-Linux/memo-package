@@ -120,11 +120,13 @@ const (
 func keep(t *testing.T) keeping {
 	k := keeping{T: t, memo: filepath.Join(t.TempDir(), "memo"), clone: filepath.Join(t.TempDir(), "clone"), pack: scripts(t)}
 	k.git(t.TempDir(), "init", "-q", "-b", "main", k.memo)
-	k.commit(k.memo, "Memo", "Memo <memo@example.org>", "chat.go", lines(nil), "chat_test.go", lines(nil), "handoff.md", lines(nil))
+	k.commit(k.memo, "Memo", "Memo <memo@example.org>", "chat.go", lines(nil), "chat_test.go", lines(nil), "handoff.md", lines(nil),
+		"docs/Özellikler.md", lines(nil), "internal/skill/SKILL.md", lines(nil))
 	write(t, filepath.Join(k.pack, "patches/BASE"), k.release("v1.0.0")+"\n", 0o644)
 	k.git(k.memo, "clone", "-q", k.memo, k.clone)
 	k.commit(k.clone, "The desktop", somebody, "chat.go", lines(map[int]string{3: "line 3 on the desktop"}),
-		"handoff.md", lines(map[int]string{20: "what the next one has to know"}))
+		"handoff.md", lines(map[int]string{20: "what the next one has to know"}),
+		"docs/Özellikler.md", lines(map[int]string{7: "the desktop"}), "internal/skill/SKILL.md", lines(map[int]string{7: "the desktop"}))
 	k.commit(k.clone, "The key", somebody, "key.go", "a key\n", "chat_test.go", lines(map[int]string{5: "line 5 with a key"}))
 	if out, err := k.script("patches.sh", k.clone); err != nil {
 		t.Fatalf("patches.sh: %v\n%s", err, out)
@@ -152,21 +154,22 @@ func TestPatchesFromAClone(t *testing.T) {
 		if strings.Count(head, "From: ") != 1 || !strings.Contains(head, "\n"+sender+"\nDate: ") {
 			t.Errorf("the head of %s:\n%s", filepath.Base(path), head)
 		}
-		if strings.Contains(text, "example.org") || strings.Contains(text, "handoff") {
+		if strings.Contains(text, "example.org") || strings.Contains(text, "handoff") || strings.Contains(text, "docs/") {
 			t.Errorf("%s has an address or a document in it:\n%s", filepath.Base(path), text)
 		}
 	}
 	other := filepath.Join(t.TempDir(), "other")
 	k.git(k.memo, "clone", "-q", k.memo, other)
 	k.git(other, append([]string{"am", "-q", "--3way"}, program...)...)
-	if got := k.git(other, "diff", "--name-only", "v1.0.0"); got != "chat.go\nkey.go" {
+	// Memo builds what lies below internal/ into the program, a document too.
+	if got := k.git(other, "diff", "--name-only", "v1.0.0"); got != "chat.go\ninternal/skill/SKILL.md\nkey.go" {
 		t.Errorf("the program has changes in %q", got)
 	}
 	if len(tests) > 0 {
 		k.git(other, append([]string{"am", "-q", "--3way"}, tests...)...)
 	}
 	k.git(other, "fetch", "-q", k.clone, "main")
-	if got := k.git(other, "diff", "--name-only", "FETCH_HEAD"); got != "handoff.md" {
+	if got := k.git(other, "-c", "core.quotePath=false", "diff", "--name-only", "FETCH_HEAD"); got != "docs/Özellikler.md\nhandoff.md" {
 		t.Errorf("not as in the clone: %q", got)
 	}
 }

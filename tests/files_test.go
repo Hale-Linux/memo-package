@@ -176,7 +176,8 @@ func TestPatches(t *testing.T) {
 				}
 			}
 			for _, file := range changed.FindAllStringSubmatch(text, -1) {
-				if strings.HasSuffix(file[1], ".md") || forTests.MatchString(file[1]) != strings.HasSuffix(folder, "tests") {
+				document := strings.HasSuffix(file[1], ".md") && !strings.HasPrefix(file[1], "internal/")
+				if document || forTests.MatchString(file[1]) != strings.HasSuffix(folder, "tests") {
 					t.Errorf("%s/%s changes %s", folder, name, file[1])
 				}
 			}
