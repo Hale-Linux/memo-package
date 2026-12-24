@@ -3,7 +3,6 @@ package tests
 import (
 	"encoding/json"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -118,7 +117,5 @@ func TestSetupKeyWithoutInternet(t *testing.T) {
 	if raw, _ := json.Marshal(providers); !strings.Contains(string(raw), "sk-SECRET-0123456789") {
 		t.Error("Memo does not get the key back")
 	}
-	if resp, err := http.Get(m.url + "/api/status"); err != nil || resp.StatusCode != http.StatusOK {
-		t.Errorf("status: %v", err)
-	}
+	m.call("GET", "/api/status", nil, nil)
 }

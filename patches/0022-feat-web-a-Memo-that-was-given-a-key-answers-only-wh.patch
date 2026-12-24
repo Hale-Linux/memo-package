@@ -1,0 +1,1093 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 08:19:50 +0300
+Subject: [PATCH] feat(web): a Memo that was given a key answers only who shows
+ it
+
+Every program that shares the network of the computer reaches 127.0.0.1, an app in
+a sandbox too, and Memo did for each of them whatever it can do for the person:
+switch the agent on, approve its tools, run commands.
+
+MEMO_LOCAL_TOKEN_FILE names a file. Memo writes a new key there at every start,
+readable for the person only, and then every request from this computer has to
+carry it (Authorization: Bearer, or X-Memo-Local-Key beside another credential):
+pages, the API, the first setup, streams, web sockets. The address alone grants
+nothing any more, a relayed request is believed only while Memo is open to the
+network or through a tunnel, and other pages of this computer are foreign ones.
+The gateway and connected agents keep the keys that the person made for them.
+Paired devices are treated as before.
+
+The terminal, `memo gui`, `memo mcp` and the setup read the file, once more when
+Memo has started anew. Without the variable nothing changes.
+---
+ cli_mcp_doctor.go                      |   3 +-
+ internal/app/app.go                    |   6 +
+ internal/app/mcp.go                    |   6 +
+ internal/localkey/localkey.go          | 165 +++++++++++++++++
+ internal/localkey/localkey_test.go     | 205 +++++++++++++++++++++
+ internal/mcpserver/bridge.go           |   4 +-
+ internal/replcli/client.go             |   8 +-
+ internal/webserver/handlers_auth.go    |  13 +-
+ internal/webserver/handlers_flutter.go |   3 +
+ internal/webserver/local_key.go        |  86 +++++++++
+ internal/webserver/local_key_test.go   | 235 +++++++++++++++++++++++++
+ internal/webserver/server.go           |  35 +++-
+ internal/webserver/server_test.go      |   8 +-
+ main.go                                |  11 ++
+ 14 files changed, 769 insertions(+), 19 deletions(-)
+ create mode 100644 internal/localkey/localkey.go
+ create mode 100644 internal/localkey/localkey_test.go
+ create mode 100644 internal/webserver/local_key.go
+ create mode 100644 internal/webserver/local_key_test.go
+
+diff --git a/cli_mcp_doctor.go b/cli_mcp_doctor.go
+index 357bb388..2c542c6d 100644
+--- a/cli_mcp_doctor.go
++++ b/cli_mcp_doctor.go
+@@ -11,6 +11,7 @@ import (
+ 	"strings"
+ 	"time"
+ 
++	"memo/internal/localkey"
+ 	"memo/internal/replcli"
+ )
+ 
+@@ -138,7 +139,7 @@ func tokenWorks(ctx context.Context, port int, token string) bool {
+ 		return false
+ 	}
+ 	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+-	resp, err := http.DefaultClient.Do(req)
++	resp, err := (&http.Client{Transport: localkey.Transport{}}).Do(req)
+ 	if err != nil {
+ 		return false
+ 	}
+diff --git a/internal/app/app.go b/internal/app/app.go
+index ae27cc73..65273f53 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -404,6 +404,7 @@ type App struct {
+ 	// the current data (PullSync).
+ 	restoreWithoutCopy atomic.Bool
+ 
++	localKey            string // see RequireLocalKey
+ 	remoteAccessEnabled bool
+ 	ngrokServer         *ngrok.Manager
+ 	tailscaleTunnel     remoteTunnel
+@@ -1013,6 +1014,10 @@ func (a *App) Startup(ctx context.Context) {
+ 	logx.Info("Memo ready")
+ }
+ 
++// RequireLocalKey makes the web server ask the programs on this computer for key
++// (package localkey). Call it before StartWebServerHTTP.
++func (a *App) RequireLocalKey(key string) { a.localKey = key }
++
+ // StartWebServerHTTP starts a plain HTTP API server for the Flutter desktop frontend.
+ // Returns an error if the port is already in use (e.g. another Memo instance is running).
+ func (a *App) StartWebServerHTTP(port int) error {
+@@ -1021,6 +1026,7 @@ func (a *App) StartWebServerHTTP(port int) error {
+ 		addr = "0.0.0.0"
+ 	}
+ 	ws := webserver.New(a)
++	ws.RequireLocalKey(a.localKey)
+ 	if err := ws.StartHTTPWithAddr(port, addr); err != nil {
+ 		return fmt.Errorf("cannot start server on %s:%d: %w", addr, port, err)
+ 	}
+diff --git a/internal/app/mcp.go b/internal/app/mcp.go
+index 9fc5f918..b21c04ed 100644
+--- a/internal/app/mcp.go
++++ b/internal/app/mcp.go
+@@ -57,6 +57,12 @@ func (b mcpBackend) Authenticate(token string) (mcpserver.Client, bool) {
+ 	return mcpserver.Client{}, false
+ }
+ 
++// MCPTokenValid lets the web server know the token of a connected agent.
++func (a *App) MCPTokenValid(token string) bool {
++	_, ok := mcpBackend{a}.Authenticate(token)
++	return ok
++}
++
+ func (b mcpBackend) ClientByID(id string) (mcpserver.Client, bool) {
+ 	b.a.cfgMu.RLock()
+ 	defer b.a.cfgMu.RUnlock()
+diff --git a/internal/localkey/localkey.go b/internal/localkey/localkey.go
+new file mode 100644
+index 00000000..241aeeb4
+--- /dev/null
++++ b/internal/localkey/localkey.go
+@@ -0,0 +1,165 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++// Package localkey is the key to Memo's own address on a computer where a program
++// is not trusted just for running there. Every program that shares the network can
++// reach 127.0.0.1, an app in a sandbox too, and Memo can do whatever the person can.
++//
++// Whoever starts Memo names a file in EnvFile. Memo writes a new key there at every
++// start, and then answers only requests that carry it. The programs that belong to
++// Memo read the file. Without EnvFile nothing changes.
++package localkey
++
++import (
++	"crypto/rand"
++	"crypto/subtle"
++	"encoding/hex"
++	"fmt"
++	"net"
++	"net/http"
++	"net/url"
++	"os"
++	"path/filepath"
++	"strings"
++)
++
++// EnvFile names the file Memo writes its key to.
++const EnvFile = "MEMO_LOCAL_TOKEN_FILE"
++
++// Header carries the key of a request whose Authorization says something else
++// already, such as the token of an agent that is connected through /mcp.
++const Header = "X-Memo-Local-Key"
++
++const (
++	size   = 32 // random bytes, written as hex digits
++	bearer = "Bearer "
++)
++
++// File is where the key of this person's Memo is: what EnvFile says, or else beside
++// the address that a Memo of the system announces (bysystem.AddressFile). "" when
++// the session has no folder for it.
++func File() string {
++	if file := os.Getenv(EnvFile); file != "" {
++		return file
++	}
++	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
++		return filepath.Join(dir, "memo", "token")
++	}
++	return ""
++}
++
++// Create writes a new key to file, for the person's eyes only. A reader finds the
++// key before or this one, never half of it.
++func Create(file string) (key string, err error) {
++	raw := make([]byte, size)
++	if _, err := rand.Read(raw); err != nil {
++		return "", err
++	}
++	key = hex.EncodeToString(raw)
++	dir := filepath.Dir(file)
++	if err := os.MkdirAll(dir, 0o700); err != nil {
++		return "", err
++	}
++	f, err := os.CreateTemp(dir, ".token-*") // 0600
++	if err != nil {
++		return "", err
++	}
++	defer os.Remove(f.Name()) // after the rename there is nothing under that name
++	_, err = f.WriteString(key)
++	if cerr := f.Close(); err == nil {
++		err = cerr
++	}
++	if err == nil {
++		err = os.Rename(f.Name(), file)
++	}
++	if err != nil {
++		return "", fmt.Errorf("write %s: %w", file, err)
++	}
++	return key, nil
++}
++
++// Read returns the key in File, "" when there is none.
++func Read() string {
++	file := File()
++	if file == "" {
++		return ""
++	}
++	raw, err := os.ReadFile(file)
++	if err != nil {
++		return ""
++	}
++	key := strings.TrimSpace(string(raw))
++	if b, err := hex.DecodeString(key); err != nil || len(b) != size {
++		return ""
++	}
++	return key
++}
++
++// Take reports whether r carries key and removes it from r: what comes after goes by
++// Authorization too, for accounts, agents and the gateway.
++func Take(r *http.Request, key string) bool {
++	same := func(got string) bool {
++		return key != "" && subtle.ConstantTimeCompare([]byte(got), []byte(key)) == 1
++	}
++	found := same(r.Header.Get(Header))
++	r.Header.Del(Header)
++	if got, ok := strings.CutPrefix(r.Header.Get("Authorization"), bearer); ok && same(got) {
++		found = true
++		r.Header.Del("Authorization")
++	}
++	return found
++}
++
++// Transport adds the key to requests for an address of this computer. It reads the
++// file for every request and once more after a refusal: Memo may have started anew.
++type Transport struct {
++	Base http.RoundTripper // nil: http.DefaultTransport
++}
++
++func (t Transport) RoundTrip(r *http.Request) (*http.Response, error) {
++	if !toThisComputer(r.URL) {
++		return t.base().RoundTrip(r)
++	}
++	key := Read()
++	res, err := t.base().RoundTrip(withKey(r, key))
++	if err != nil || res.StatusCode != http.StatusUnauthorized || r.Body != nil && r.GetBody == nil {
++		return res, err
++	}
++	now := Read()
++	if now == "" || now == key {
++		return res, nil
++	}
++	again := withKey(r, now)
++	if r.GetBody != nil {
++		if again.Body, err = r.GetBody(); err != nil {
++			return res, nil
++		}
++	}
++	res.Body.Close()
++	return t.base().RoundTrip(again)
++}
++
++func (t Transport) base() http.RoundTripper {
++	if t.Base == nil {
++		return http.DefaultTransport
++	}
++	return t.Base
++}
++
++func withKey(r *http.Request, key string) *http.Request {
++	r = r.Clone(r.Context())
++	switch {
++	case key == "":
++	case r.Header.Get("Authorization") == "":
++		r.Header.Set("Authorization", bearer+key)
++	default:
++		r.Header.Set(Header, key)
++	}
++	return r
++}
++
++// toThisComputer: the key is for nobody else.
++func toThisComputer(u *url.URL) bool {
++	host := u.Hostname()
++	ip := net.ParseIP(host)
++	return host == "localhost" || ip != nil && ip.IsLoopback()
++}
+diff --git a/internal/localkey/localkey_test.go b/internal/localkey/localkey_test.go
+new file mode 100644
+index 00000000..5c352484
+--- /dev/null
++++ b/internal/localkey/localkey_test.go
+@@ -0,0 +1,205 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package localkey
++
++import (
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"regexp"
++	"runtime"
++	"strings"
++	"testing"
++)
++
++func TestCreate_NewKeyForThePersonOnly(t *testing.T) {
++	file := filepath.Join(t.TempDir(), "memo", "token")
++	t.Setenv(EnvFile, file)
++	before := ""
++	for range 3 {
++		key, err := Create(file)
++		if err != nil {
++			t.Fatal(err)
++		}
++		raw, err := os.ReadFile(file)
++		if err != nil || string(raw) != key || !regexp.MustCompile(`^[0-9a-f]{64}$`).MatchString(key) {
++			t.Fatalf("file holds %q (%v), want the 64 hex digits %q", raw, err, key)
++		}
++		if key == before || Read() != key {
++			t.Errorf("key %q after %q, read back %q", key, before, Read())
++		}
++		before = key
++		if runtime.GOOS != "windows" {
++			for path, want := range map[string]os.FileMode{file: 0o600, filepath.Dir(file): 0o700} {
++				if info, err := os.Stat(path); err != nil || info.Mode().Perm() != want {
++					t.Errorf("%s: %v (%v), want %v", path, info.Mode().Perm(), err, want)
++				}
++			}
++			if err := os.Chmod(file, 0o644); err != nil { // the next one must not inherit that
++				t.Fatal(err)
++			}
++		}
++	}
++	if left, _ := os.ReadDir(filepath.Dir(file)); len(left) != 1 {
++		t.Errorf("left behind: %v", left)
++	}
++	if _, err := Create(filepath.Join(file, "below a file")); err == nil {
++		t.Error("a key that cannot be written must be an error")
++	}
++}
++
++func TestRead_WhereTheKeyIs(t *testing.T) {
++	dir := t.TempDir()
++	t.Setenv(EnvFile, "")
++	t.Setenv("XDG_RUNTIME_DIR", dir)
++	if got := Read(); got != "" {
++		t.Errorf("without a file: %q", got)
++	}
++	key, err := Create(filepath.Join(dir, "memo", "token"))
++	if err != nil || Read() != key {
++		t.Errorf("beside the address: %q (%v)", Read(), err)
++	}
++	t.Setenv("XDG_RUNTIME_DIR", "")
++	if File() != "" || Read() != "" {
++		t.Error("without a session there is no key")
++	}
++	odd := filepath.Join(dir, "odd")
++	t.Setenv(EnvFile, odd)
++	for _, text := range []string{"", "abc", key[:62], key + "00", strings.Repeat("x", 64), key[:32] + "\r\n" + key[32:]} {
++		if err := os.WriteFile(odd, []byte(text), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		if got := Read(); got != "" {
++			t.Errorf("%q was taken for a key", text)
++		}
++	}
++}
++
++func TestTake(t *testing.T) {
++	const key, other = "aa11", "token-of-an-agent"
++	for _, c := range []struct {
++		name, auth, header string
++		want               bool
++		left               string
++	}{
++		{"nothing", "", "", false, ""},
++		{"the key", "Bearer " + key, "", true, ""},
++		{"beside another credential", "Bearer " + other, key, true, "Bearer " + other},
++		{"another credential alone", "Bearer " + other, "", false, "Bearer " + other},
++		{"a wrong key", "Bearer aa12", "aa12", false, "Bearer aa12"},
++		{"the key without its scheme", key, "", false, key},
++	} {
++		r := httptest.NewRequest(http.MethodGet, "/", nil)
++		if c.auth != "" {
++			r.Header.Set("Authorization", c.auth)
++		}
++		if c.header != "" {
++			r.Header.Set(Header, c.header)
++		}
++		if got := Take(r, key); got != c.want || r.Header.Get("Authorization") != c.left || r.Header.Get(Header) != "" {
++			t.Errorf("%s: %v, left %v", c.name, got, r.Header)
++		}
++	}
++	r := httptest.NewRequest(http.MethodGet, "/", nil)
++	r.Header.Set("Authorization", "Bearer ")
++	if Take(r, "") {
++		t.Error("no key, and an empty one was accepted")
++	}
++}
++
++func TestTransport(t *testing.T) {
++	file := filepath.Join(t.TempDir(), "token")
++	t.Setenv(EnvFile, file)
++	valid, err := Create(file)
++	if err != nil {
++		t.Fatal(err)
++	}
++	asked, body := 0, ""
++	beforeAnswer := func() {}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		asked++
++		beforeAnswer()
++		if !Take(r, valid) {
++			http.Error(w, "no", http.StatusUnauthorized)
++			return
++		}
++		raw, _ := io.ReadAll(r.Body)
++		body = string(raw)
++		w.Header().Set("Had", r.Header.Get("Authorization"))
++	}))
++	defer srv.Close()
++	client := &http.Client{Transport: Transport{}}
++	ask := func(auth string) *http.Response {
++		t.Helper()
++		asked = 0
++		req, err := http.NewRequest(http.MethodPost, srv.URL, strings.NewReader("hello"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if auth != "" {
++			req.Header.Set("Authorization", auth)
++		}
++		res, err := client.Do(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		res.Body.Close()
++		if req.Header.Get(Header) != "" || req.Header.Get("Authorization") != auth {
++			t.Errorf("the caller's request was changed: %v", req.Header)
++		}
++		return res
++	}
++
++	if res := ask(""); res.StatusCode != http.StatusOK || asked != 1 || body != "hello" {
++		t.Errorf("status %d after %d requests, body %q", res.StatusCode, asked, body)
++	}
++	if res := ask("Bearer agent"); res.StatusCode != http.StatusOK || res.Header.Get("Had") != "Bearer agent" {
++		t.Errorf("beside another credential: status %d, %q arrived", res.StatusCode, res.Header.Get("Had"))
++	}
++	// Memo starts anew while a request is under way.
++	beforeAnswer = func() {
++		if asked == 1 {
++			valid, _ = Create(file)
++		}
++	}
++	body = ""
++	if res := ask(""); res.StatusCode != http.StatusOK || asked != 2 || body != "hello" {
++		t.Errorf("after a new start: status %d after %d requests, body %q", res.StatusCode, asked, body)
++	}
++	beforeAnswer = func() {}
++	valid = "somebody else's"
++	if res := ask(""); res.StatusCode != http.StatusUnauthorized || asked != 1 {
++		t.Errorf("a refusal that stays: status %d after %d requests", res.StatusCode, asked)
++	}
++}
++
++// The key never leaves this computer.
++func TestTransport_KeepsTheKeyHere(t *testing.T) {
++	file := filepath.Join(t.TempDir(), "token")
++	t.Setenv(EnvFile, file)
++	if _, err := Create(file); err != nil {
++		t.Fatal(err)
++	}
++	for url, want := range map[string]bool{
++		"http://127.0.0.1:8090/api/status": true, "http://localhost:8090/": true, "http://[::1]:8090/": true,
++		"http://192.168.1.5:8090/": false, "https://example.org/": false, "http://localhost.evil.example/": false, "http://127.0.0.1.evil.example/": false,
++	} {
++		var got http.Header
++		client := &http.Client{Transport: Transport{Base: roundTrip(func(r *http.Request) (*http.Response, error) {
++			got = r.Header
++			return &http.Response{StatusCode: http.StatusOK, Body: http.NoBody, Request: r}, nil
++		})}}
++		if _, err := client.Get(url); err != nil {
++			t.Fatal(err)
++		}
++		if has := got.Get("Authorization") != "" || got.Get(Header) != ""; has != want {
++			t.Errorf("%s: key sent %v, want %v", url, has, want)
++		}
++	}
++}
++
++type roundTrip func(*http.Request) (*http.Response, error)
++
++func (f roundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+diff --git a/internal/mcpserver/bridge.go b/internal/mcpserver/bridge.go
+index 976fabfd..e056ab43 100644
+--- a/internal/mcpserver/bridge.go
++++ b/internal/mcpserver/bridge.go
+@@ -20,6 +20,8 @@ import (
+ 
+ 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+ 	"github.com/modelcontextprotocol/go-sdk/mcp"
++
++	"memo/internal/localkey"
+ )
+ 
+ // WorkdirHeader carries the working directory of the agent behind a stdio
+@@ -55,7 +57,7 @@ func RemoteTransport(endpoint, token, workdir string) mcp.Transport {
+ 		// A new connection for every request: on a kept one that a stopped
+ 		// backend has just closed, "sent" and "not sent" look the same, and
+ 		// Bridge would have to treat the call as possibly carried out.
+-		HTTPClient: &http.Client{Transport: bearerTransport{token, workdir, &http.Transport{DisableKeepAlives: true}}},
++		HTTPClient: &http.Client{Transport: bearerTransport{token, workdir, localkey.Transport{Base: &http.Transport{DisableKeepAlives: true}}}},
+ 	}
+ }
+ 
+diff --git a/internal/replcli/client.go b/internal/replcli/client.go
+index 7f073cd7..05b6057c 100644
+--- a/internal/replcli/client.go
++++ b/internal/replcli/client.go
+@@ -12,6 +12,7 @@ import (
+ 	"time"
+ 
+ 	"memo/internal/api"
++	"memo/internal/localkey"
+ 	"memo/internal/logx"
+ )
+ 
+@@ -33,11 +34,12 @@ type Client struct {
+ }
+ 
+ func NewClient(baseURL string) *Client {
++	withKey := localkey.Transport{} // where the Memo of this computer asks for one
+ 	return &Client{
+ 		baseURL:    strings.TrimRight(baseURL, "/"),
+-		httpClient: &http.Client{Timeout: 10 * time.Second},
+-		streamHTTP: &http.Client{}, // caller controls duration via ctx
+-		longOpHTTP: &http.Client{}, // caller controls duration via ctx
++		httpClient: &http.Client{Transport: withKey, Timeout: 10 * time.Second},
++		streamHTTP: &http.Client{Transport: withKey}, // caller controls duration via ctx
++		longOpHTTP: &http.Client{Transport: withKey}, // caller controls duration via ctx
+ 	}
+ }
+ 
+diff --git a/internal/webserver/handlers_auth.go b/internal/webserver/handlers_auth.go
+index 2fa6c99f..093539c1 100644
+--- a/internal/webserver/handlers_auth.go
++++ b/internal/webserver/handlers_auth.go
+@@ -266,6 +266,9 @@ func (s *Server) handleRemoteDeviceByID(w http.ResponseWriter, r *http.Request)
+ // auth mode required a credential this request didn't have — this check
+ // only ever runs on requests that already passed that gate.
+ func (s *Server) callerIsAdmin(r *http.Request) bool {
++	if s.strangerHere(r) {
++		return false
++	}
+ 	if s.fullBridge == nil {
+ 		return true
+ 	}
+@@ -306,6 +309,9 @@ func (s *Server) isLocalOwner(r *http.Request) bool {
+ // completely unaffected; only a recognized "user"-role session whose
+ // account has this specific box unchecked is ever turned away.
+ func (s *Server) callerHasPermission(r *http.Request, check func(config.AccountPermissions) bool) bool {
++	if s.strangerHere(r) {
++		return false
++	}
+ 	if s.fullBridge == nil {
+ 		return true
+ 	}
+@@ -548,10 +554,11 @@ func isOwnIP(ip net.IP) bool {
+ // browser names the page in Origin whenever a request could change something;
+ // programs send none. Without this check any page could have started the agent or
+ // deleted chats: a plain form post needs no permission from Memo first. Relayed
+-// requests are left to the login, because a proxy may have renamed the host.
+-func fromForeignPage(r *http.Request) bool {
++// requests are left to the login, because a proxy may have renamed the host. A page
++// of this computer counts as Memo's own, except where Memo has a key.
++func (s *Server) fromForeignPage(r *http.Request) bool {
+ 	origin := r.Header.Get("Origin")
+-	if origin == "" || isForwardedRequest(r) || isLoopbackOrigin(origin) {
++	if origin == "" || isForwardedRequest(r) || s.localKey == "" && isLoopbackOrigin(origin) {
+ 		return false
+ 	}
+ 	u, err := url.Parse(origin)
+diff --git a/internal/webserver/handlers_flutter.go b/internal/webserver/handlers_flutter.go
+index 875d4ee4..3a30c234 100644
+--- a/internal/webserver/handlers_flutter.go
++++ b/internal/webserver/handlers_flutter.go
+@@ -90,6 +90,9 @@ func (s *Server) handleSendStream(w http.ResponseWriter, r *http.Request) {
+ 	ctx, private, finish := s.beginChatTurn(r, req.ChatID)
+ 	ctx = agent.WithPermissionWait(ctx, chatPermissionWait)
+ 	if req.Options != nil {
++		if !s.mayDecideForItself(r) {
++			req.Options.AutoPermission = nil
++		}
+ 		ctx = agent.WithClientOptions(ctx, agent.ClientOptions{
+ 			AutoPermission: req.Options.AutoPermission,
+ 			NoWebTools:     req.Options.WebTools != nil && !*req.Options.WebTools,
+diff --git a/internal/webserver/local_key.go b/internal/webserver/local_key.go
+new file mode 100644
+index 00000000..150ba361
+--- /dev/null
++++ b/internal/webserver/local_key.go
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package webserver
++
++import (
++	"context"
++	"net/http"
++	"strings"
++
++	"memo/internal/localkey"
++)
++
++type localKeyShown struct{}
++
++func showedLocalKey(r *http.Request) bool { return r.Context().Value(localKeyShown{}) != nil }
++
++// RequireLocalKey makes this server answer a program on this computer only when it
++// shows key (package localkey). Call it before the server starts. "" is how Memo
++// works elsewhere: whoever runs on this computer is trusted.
++func (s *Server) RequireLocalKey(key string) { s.localKey = key }
++
++// localKeyMiddleware comes before everything else, so that nothing of Memo can be
++// had without the key: no page, no login, no first setup, no gateway. Other devices
++// pass; the rules for them follow in remoteAuthMiddleware.
++func (s *Server) localKeyMiddleware(next http.Handler) http.Handler {
++	if s.localKey == "" {
++		return next
++	}
++	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		shown := localkey.Take(r, s.localKey)
++		if !s.fromAnotherDevice(r) {
++			if !shown && !s.hasOwnCredential(r) {
++				w.Header().Set("WWW-Authenticate", "Bearer")
++				http.Error(w, "unauthorized: Memo answers the programs that belong to it (its key is in $"+localkey.EnvFile+")", http.StatusUnauthorized)
++				return
++			}
++			r = r.WithContext(context.WithValue(r.Context(), localKeyShown{}, true))
++		}
++		next.ServeHTTP(w, r)
++	})
++}
++
++// fromAnotherDevice reports whether r can come from outside this computer. A relay
++// connects from here, and says so in the headers. Any program can write those, so
++// they only count while something is open to the outside: the network or a tunnel.
++func (s *Server) fromAnotherDevice(r *http.Request) bool {
++	if !isLoopbackIP(requestIP(r)) {
++		return true
++	}
++	if !isForwardedRequest(r) {
++		return false
++	}
++	if !isLoopbackListen(s.GetListenAddr()) {
++		return true
++	}
++	b, ok := s.fullBridge.(interface{ TunnelUp() bool })
++	return ok && b.TunnelUp()
++}
++
++// hasOwnCredential: the gateway for other programs and the server for other agents
++// have keys of their own. The person makes one for each program, it opens nothing
++// else, and it stays the same when Memo starts anew.
++func (s *Server) hasOwnCredential(r *http.Request) bool {
++	switch {
++	case strings.HasPrefix(r.URL.Path, "/v1/"):
++		return s.fullBridge != nil && devGatewayAuthOK(r, true, s.fullBridge.GetDevGatewayToken())
++	case r.URL.Path == "/mcp":
++		b, ok := s.bridge.(interface{ MCPTokenValid(string) bool })
++		token, bearer := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
++		return ok && bearer && b.MCPTokenValid(token)
++	}
++	return false
++}
++
++// strangerHere reports whether a program on this computer sent r without the key.
++// Nothing is granted to it for its address.
++func (s *Server) strangerHere(r *http.Request) bool {
++	return s.localKey != "" && !showedLocalKey(r) && !s.fromAnotherDevice(r)
++}
++
++// mayDecideForItself reports whether r may ask for tools to run without a question
++// (options.auto_permission). Where Memo has a key, a visitor without any credential
++// may not.
++func (s *Server) mayDecideForItself(r *http.Request) bool {
++	return s.localKey == "" || showedLocalKey(r) || !s.strangerHere(r) && remoteCredential(r) != ""
++}
+diff --git a/internal/webserver/local_key_test.go b/internal/webserver/local_key_test.go
+new file mode 100644
+index 00000000..9792f544
+--- /dev/null
++++ b/internal/webserver/local_key_test.go
+@@ -0,0 +1,235 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package webserver
++
++import (
++	"io"
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"memo/internal/localkey"
++	"memo/internal/remoteauth"
++)
++
++const testKey = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
++
++// withLocalKey starts a server that asks for testKey and returns it with its address.
++func withLocalKey(t *testing.T, b *keyBridge) (*Server, string) {
++	t.Helper()
++	l, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	port := l.Addr().(*net.TCPAddr).Port
++	l.Close()
++	s := New(b)
++	s.RequireLocalKey(testKey)
++	if err := s.StartHTTPWithAddr(port, "127.0.0.1"); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = s.Stop() })
++	return s, s.GetAddresses()[0]
++}
++
++type keyBridge struct {
++	swarmStubBridge
++	gateway string
++	agent   string
++}
++
++func (b *keyBridge) GetDevGatewayToken() string    { return b.gateway }
++func (b *keyBridge) MCPTokenValid(tok string) bool { return b.agent != "" && tok == b.agent }
++
++func (s *Server) answer(method, target string, header map[string]string) *httptest.ResponseRecorder {
++	r := httptest.NewRequest(method, "http://127.0.0.1:8090"+target, strings.NewReader("{}"))
++	r.RemoteAddr = "127.0.0.1:54321"
++	for k, v := range header {
++		if k == "Host" {
++			r.Host = v
++		} else if k == "From" {
++			r.RemoteAddr = v
++		} else {
++			r.Header.Set(k, v)
++		}
++	}
++	w := httptest.NewRecorder()
++	s.srv.Handler.ServeHTTP(w, r)
++	return w
++}
++
++// Everything the server answers to is asked, by each kind of program that has the
++// network of this computer and nothing else.
++func TestLocalKey_NothingAnswersWithoutIt(t *testing.T) {
++	s, _ := withLocalKey(t, &keyBridge{swarmStubBridge: swarmStubBridge{authMode: "none", token: "memo-real-token"}, gateway: "gw", agent: "mcp"})
++	if len(s.patterns) < 400 {
++		t.Fatalf("only %d addresses found; is everything registered through recordingMux?", len(s.patterns))
++	}
++	earlier := strings.Repeat("ab", 32)
++	callers := map[string]map[string]string{
++		"nothing":                  {},
++		"a guess":                  {"Authorization": "Bearer guess"},
++		"the key of another start": {"Authorization": "Bearer " + earlier, localkey.Header: earlier},
++		"half of the key":          {"Authorization": "Bearer " + testKey[:63]},
++		"the key as a device":      {"X-Memo-Token": testKey},
++		"a paired device's token":  {"X-Memo-Token": "memo-real-token"},
++		"a page of this computer":  {"Origin": "http://localhost:3000"},
++		"Memo's own address":       {"Origin": "http://127.0.0.1:8090"},
++		"a rebound name":           {"Host": "login:8090", "Origin": "http://login:8090"},
++		"as if relayed":            {"X-Forwarded-For": "203.0.113.7"},
++		"as if through the tunnel": {remoteauth.TunnelHeader: "1", "X-Memo-Token": "memo-real-token"},
++	}
++	methods := []string{http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions}
++	for _, pattern := range append(s.patterns, "/index.html", "/no/such/page", "/v1/unknown", "/api/unknown") {
++		for name, header := range callers {
++			for _, method := range methods {
++				w := s.answer(method, pattern, header)
++				if w.Code != http.StatusUnauthorized || !strings.HasPrefix(w.Body.String(), "unauthorized: Memo answers the programs") {
++					t.Errorf("%s %s with %s: status %d, %.80q", method, pattern, name, w.Code, w.Body)
++				}
++				if got := w.Header().Get("Access-Control-Allow-Origin"); got != "" {
++					t.Errorf("%s %s with %s: pages of %s may read the answer", method, pattern, name, got)
++				}
++			}
++		}
++	}
++}
++
++func TestLocalKey_OpensMemo(t *testing.T) {
++	s, base := withLocalKey(t, &keyBridge{})
++	for name, header := range map[string]map[string]string{
++		"as the key":                {"Authorization": "Bearer " + testKey},
++		"beside an account's token": {localkey.Header: testKey, "Authorization": "Bearer somebody's session"},
++		"from Memo's own page":      {"Authorization": "Bearer " + testKey, "Origin": "http://127.0.0.1:8090"},
++	} {
++		for _, path := range []string{"/api/version", "/api/v1/version", "/"} {
++			if w := s.answer(http.MethodGet, path, header); w.Code != http.StatusOK {
++				t.Errorf("%s %s: status %d %.80q", name, path, w.Code, w.Body)
++			}
++		}
++	}
++	// With the key, but asked by a page of some other program here.
++	w := s.answer(http.MethodPost, "/api/chats/new", map[string]string{"Authorization": "Bearer " + testKey, "Origin": "http://localhost:3000"})
++	if w.Code != http.StatusForbidden || w.Header().Get("Access-Control-Allow-Origin") != "" {
++		t.Errorf("a foreign page: status %d, %v", w.Code, w.Header())
++	}
++
++	// The same over a real connection.
++	for key, want := range map[string]int{"": http.StatusUnauthorized, testKey: http.StatusOK} {
++		req, _ := http.NewRequest(http.MethodGet, base+"/api/version", nil)
++		if key != "" {
++			req.Header.Set("Authorization", "Bearer "+key)
++		}
++		res, err := http.DefaultClient.Do(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		_, _ = io.Copy(io.Discard, res.Body)
++		res.Body.Close()
++		if res.StatusCode != want {
++			t.Errorf("key %q: status %d, want %d", key, res.StatusCode, want)
++		}
++	}
++}
++
++// The person makes a key for the gateway and one for each connected agent. They open
++// what they were made for.
++func TestLocalKey_GatewayAndAgentsHaveTheirOwn(t *testing.T) {
++	s, _ := withLocalKey(t, &keyBridge{gateway: "gw-token", agent: "mcp-token"})
++	for _, c := range []struct {
++		path   string
++		header map[string]string
++		in     bool
++	}{
++		{"/v1/models", map[string]string{"x-api-key": "gw-token"}, true},
++		{"/v1/models", map[string]string{"Authorization": "Bearer gw-token"}, true},
++		{"/v1/models", map[string]string{"Authorization": "Bearer mcp-token"}, false},
++		{"/v1/models", map[string]string{"x-api-key": ""}, false},
++		{"/mcp", map[string]string{"Authorization": "Bearer mcp-token"}, true},
++		{"/mcp", map[string]string{"Authorization": "Bearer gw-token"}, false},
++		{"/mcp/", map[string]string{"Authorization": "Bearer mcp-token"}, false},
++		{"/api/status", map[string]string{"x-api-key": "gw-token", "Authorization": "Bearer mcp-token"}, false},
++	} {
++		if w := s.answer(http.MethodGet, c.path, c.header); (w.Code != http.StatusUnauthorized) != c.in {
++			t.Errorf("%s with %v: status %d", c.path, c.header, w.Code)
++		}
++	}
++	none, _ := withLocalKey(t, &keyBridge{})
++	for _, header := range []map[string]string{{}, {"x-api-key": ""}, {"Authorization": "Bearer "}} {
++		for _, path := range []string{"/v1/models", "/mcp"} {
++			if w := none.answer(http.MethodGet, path, header); w.Code != http.StatusUnauthorized {
++				t.Errorf("no gateway and no agent, %s with %v: status %d", path, header, w.Code)
++			}
++		}
++	}
++}
++
++// For other devices nothing changes: they pair and bring their own token.
++func TestLocalKey_OtherDevicesStayAsTheyWere(t *testing.T) {
++	const phone = "192.168.1.30:5000"
++	for _, c := range []struct {
++		name, listen, mode string
++		tunnel             bool
++		header             map[string]string
++		path               string
++		want               int
++	}{
++		{"a paired phone", "0.0.0.0", "token", false, map[string]string{"From": phone, "X-Memo-Token": "memo-real-token"}, "/api/version", 200},
++		{"a phone that is not paired", "0.0.0.0", "token", false, map[string]string{"From": phone}, "/api/version", 401},
++		{"the page to pair on", "0.0.0.0", "token", false, map[string]string{"From": phone}, "/", 200},
++		{"the person's own proxy", "0.0.0.0", "token", false, map[string]string{"X-Forwarded-For": "203.0.113.7", "X-Memo-Token": "memo-real-token"}, "/api/version", 200},
++		{"through the tunnel", "127.0.0.1", "token", true, map[string]string{remoteauth.TunnelHeader: "1", "X-Memo-Token": "memo-real-token"}, "/api/version", 200},
++		{"through the tunnel, not paired", "127.0.0.1", "none", true, map[string]string{remoteauth.TunnelHeader: "1"}, "/api/version", 401},
++		{"a program here, network open", "0.0.0.0", "none", false, map[string]string{}, "/api/version", 401},
++		{"a program here, tunnel open", "127.0.0.1", "none", true, map[string]string{}, "/api/version", 401},
++	} {
++		s, _ := withLocalKey(t, &keyBridge{swarmStubBridge: swarmStubBridge{token: "memo-real-token", authMode: c.mode, tunnelUp: c.tunnel}})
++		s.SetListenAddr(c.listen)
++		if w := s.answer(http.MethodGet, c.path, c.header); w.Code != c.want {
++			t.Errorf("%s: status %d, want %d (%.80q)", c.name, w.Code, c.want, w.Body)
++		}
++	}
++}
++
++// What a request may do does not follow from its address any more, wherever that is asked.
++func TestLocalKey_NoRightsForAnAddress(t *testing.T) {
++	s := New(&keyBridge{swarmStubBridge: swarmStubBridge{authMode: "none"}})
++	asked := func(from, credential string, shown bool) (admin, permission, decides bool) {
++		r := httptest.NewRequest(http.MethodPost, "http://127.0.0.1:8090/api/send/stream", nil)
++		r.RemoteAddr = from
++		if credential != "" {
++			r.Header.Set("X-Memo-Token", credential)
++		}
++		check := func(_ http.ResponseWriter, r *http.Request) {
++			admin, permission, decides = s.callerIsAdmin(r), s.callerHasPermission(r, hasAgentPerm), s.mayDecideForItself(r)
++		}
++		if shown {
++			r.Header.Set("Authorization", "Bearer "+testKey)
++			s.localKeyMiddleware(http.HandlerFunc(check)).ServeHTTP(httptest.NewRecorder(), r)
++		} else {
++			check(nil, r)
++		}
++		return admin, permission, decides
++	}
++	if admin, permission, decides := asked("127.0.0.1:54321", "", false); !admin || !permission || !decides {
++		t.Error("a Memo without a key trusts this computer, as before")
++	}
++	s.RequireLocalKey(testKey)
++	for _, c := range []struct {
++		name, from, credential string
++		shown                  bool
++		rights, decides        bool
++	}{
++		{"a program without the key", "127.0.0.1:54321", "", false, false, false},
++		{"with something else", "127.0.0.1:54321", "memo-x", false, false, false},
++		{"with the key", "127.0.0.1:54321", "", true, true, true},
++		{"a visitor where the login is off", "192.168.1.30:5000", "", false, true, false},
++		{"a paired phone", "192.168.1.30:5000", "memo-real-token", false, true, true},
++	} {
++		if admin, permission, decides := asked(c.from, c.credential, c.shown); admin != c.rights || permission != c.rights || decides != c.decides {
++			t.Errorf("%s: administrator %v, permission %v, may decide for itself %v", c.name, admin, permission, decides)
++		}
++	}
++}
+diff --git a/internal/webserver/server.go b/internal/webserver/server.go
+index 5ed922fb..3ce1fbc1 100644
+--- a/internal/webserver/server.go
++++ b/internal/webserver/server.go
+@@ -64,6 +64,8 @@ type Server struct {
+ 	stopCleaner chan struct{}
+ 	devices     otherDevices
+ 	listener    net.Listener
++	localKey    string   // see RequireLocalKey
++	patterns    []string // what the server answers to
+ }
+ 
+ func New(bridge AppBridge) *Server {
+@@ -105,7 +107,7 @@ func (s *Server) StartHTTPWithAddr(port int, addr string) error {
+ 		return fmt.Errorf("server already running on port %d", s.port)
+ 	}
+ 
+-	mux := http.NewServeMux()
++	mux := &recordingMux{ServeMux: http.NewServeMux()}
+ 
+ 	// route registers handler at pattern (e.g. "/api/foo") and, if pattern
+ 	// starts with "/api/", also under an "/api/v1/" alias (e.g.
+@@ -650,7 +652,8 @@ func (s *Server) StartHTTPWithAddr(port int, addr string) error {
+ 		close(s.stopCleaner)
+ 	}
+ 	s.stopCleaner = make(chan struct{})
+-	handler := limitBodyMiddleware(rateLimitMiddleware(s.stopCleaner, corsMiddleware(s.remoteAuthMiddleware(mux))), 50<<20) // 50 MB body limit
++	s.patterns = mux.patterns
++	handler := s.localKeyMiddleware(limitBodyMiddleware(rateLimitMiddleware(s.stopCleaner, s.corsMiddleware(s.remoteAuthMiddleware(mux))), 50<<20)) // 50 MB body limit
+ 	s.srv = &http.Server{
+ 		Addr:    fmt.Sprintf("%s:%d", addr, port),
+ 		Handler: handler,
+@@ -1318,7 +1321,22 @@ func isLoopbackOrigin(origin string) bool {
+ 	}
+ }
+ 
+-func corsMiddleware(next http.Handler) http.Handler {
++// recordingMux remembers what was registered, so that a test can ask everything.
++type recordingMux struct {
++	*http.ServeMux
++	patterns []string
++}
++
++func (m *recordingMux) HandleFunc(pattern string, handler func(http.ResponseWriter, *http.Request)) {
++	m.Handle(pattern, http.HandlerFunc(handler))
++}
++
++func (m *recordingMux) Handle(pattern string, handler http.Handler) {
++	m.patterns = append(m.patterns, pattern)
++	m.ServeMux.Handle(pattern, handler)
++}
++
++func (s *Server) corsMiddleware(next http.Handler) http.Handler {
+ 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		origin := r.Header.Get("Origin")
+ 		// Allow loopback origins (localhost/127.0.0.1/::1 — the desktop app
+@@ -1333,7 +1351,10 @@ func corsMiddleware(next http.Handler) http.Handler {
+ 		// page's Origin is set by the browser to the attacker's own origin,
+ 		// which can never equal the Host of a request aimed at Memo — so
+ 		// arbitrary websites stay blocked, exactly as before.
+-		allow := isLoopbackOrigin(origin) || isSameHostOrigin(origin, r.Host)
++		//
++		// Where Memo has a key (local_key.go), whoever listens at some port of
++		// this computer is a stranger, and only Memo's own pages are answered.
++		allow := isLoopbackOrigin(origin) && s.localKey == "" || isSameHostOrigin(origin, r.Host)
+ 		if allow {
+ 			if origin == "" {
+ 				origin = "http://localhost"
+@@ -1421,7 +1442,7 @@ func isLoopbackListen(addr string) bool {
+ //     "token"): fails closed.
+ func remoteAuthOK(listenAddr, mode string, r *http.Request, verifyDevice, validateSession func(string) bool) bool {
+ 	if isLoopbackListen(listenAddr) && !isForwardedRequest(r) && namesThisComputer(r.Host) && !fromAnotherPerson(r) {
+-		return true
++		return true // where Memo has a key, localKeyMiddleware has seen it
+ 	}
+ 	if mode == "none" {
+ 		return true
+@@ -1474,7 +1495,7 @@ func (s *Server) remoteAuthMiddleware(next http.Handler) http.Handler {
+ 		}
+ 		// Before everything that needs no credential: the login, the first
+ 		// setup, the /v1 gateway, and whatever this computer may do.
+-		if fromForeignPage(r) {
++		if s.fromForeignPage(r) {
+ 			http.Error(w, "forbidden: this request comes from another website (behind your own proxy, let it pass the Host header on)", http.StatusForbidden)
+ 			return
+ 		}
+@@ -1516,7 +1537,7 @@ func (s *Server) remoteAuthMiddleware(next http.Handler) http.Handler {
+ 		listenAddr := s.listenAddr
+ 		s.mu.Unlock()
+ 		mode := s.authModeFor(r)
+-		if !remoteAuthOK(listenAddr, mode, r, s.fullBridge.VerifyRemoteDeviceToken, s.fullBridge.ValidateRemoteSession) {
++		if s.strangerHere(r) || !remoteAuthOK(listenAddr, mode, r, s.fullBridge.VerifyRemoteDeviceToken, s.fullBridge.ValidateRemoteSession) {
+ 			http.Error(w, "unauthorized: missing or invalid credential", http.StatusUnauthorized)
+ 			return
+ 		}
+diff --git a/internal/webserver/server_test.go b/internal/webserver/server_test.go
+index a2a262dd..eb303a36 100644
+--- a/internal/webserver/server_test.go
++++ b/internal/webserver/server_test.go
+@@ -528,7 +528,7 @@ func TestCorsMiddleware_LoopbackOrigins(t *testing.T) {
+ 
+ 	for _, tt := range tests {
+ 		t.Run(tt.origin, func(t *testing.T) {
+-			handler := corsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			handler := New(&swarmStubBridge{}).corsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 				w.WriteHeader(http.StatusOK)
+ 			}))
+ 
+@@ -551,7 +551,7 @@ func TestCorsMiddleware_LoopbackOrigins(t *testing.T) {
+ }
+ 
+ func TestCorsMiddleware_Methods(t *testing.T) {
+-	handler := corsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++	handler := New(&swarmStubBridge{}).corsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		w.WriteHeader(http.StatusOK)
+ 	}))
+ 
+@@ -580,7 +580,7 @@ func TestCorsMiddleware_Methods(t *testing.T) {
+ // its Origin is browser-set to the attacker's origin, which cannot equal
+ // the Host of a request addressed to Memo.
+ func TestCorsMiddleware_SameHostOrigin(t *testing.T) {
+-	handler := corsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++	handler := New(&swarmStubBridge{}).corsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		w.WriteHeader(http.StatusOK)
+ 	}))
+ 
+@@ -621,7 +621,7 @@ func TestCorsMiddleware_SameHostOrigin(t *testing.T) {
+ // proceed with the actual JSON POST — the login POST from the remote web
+ // UI depends on this exact exchange.
+ func TestCorsMiddleware_OPTIONSPreflightFromSameHost(t *testing.T) {
+-	handler := corsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++	handler := New(&swarmStubBridge{}).corsMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+ 		t.Error("next handler must not run for OPTIONS")
+ 	}))
+ 
+diff --git a/main.go b/main.go
+index f0cb73ec..362ad90f 100644
+--- a/main.go
++++ b/main.go
+@@ -25,6 +25,7 @@ import (
+ 	"memo/internal/app"
+ 	"memo/internal/bysystem"
+ 	"memo/internal/config"
++	"memo/internal/localkey"
+ 	"memo/internal/logx"
+ 	"memo/internal/procjob"
+ 	"memo/internal/replcli"
+@@ -288,6 +289,16 @@ func main() {
+ 				os.Exit(1)
+ 			}
+ 
++			// Without its key Memo would answer nobody, so this is fatal.
++			if file := os.Getenv(localkey.EnvFile); file != "" {
++				key, err := localkey.Create(file)
++				if err != nil {
++					fatalExit("the key to Memo's address: %v", err)
++				}
++				defer os.Remove(file)
++				a.RequireLocalKey(key)
++			}
++
+ 			// Start the REST API server for Flutter frontend (plain HTTP, no TLS)
+ 			if err := a.StartWebServerHTTP(*port); err != nil {
+ 				// The "is something already listening" probe above and this

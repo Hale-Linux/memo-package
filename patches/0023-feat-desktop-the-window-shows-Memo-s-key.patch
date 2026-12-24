@@ -1,0 +1,332 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 08:19:50 +0300
+Subject: [PATCH] feat(desktop): the window shows Memo's key
+
+Where Memo asks the programs of this computer for its key, the window reads it for
+every request and once more after a refusal, for the live conversation too. It
+goes to no other computer.
+---
+ frontend/lib/core/api_client.dart             |   2 +
+ frontend/lib/core/local_key.dart              |  58 ++++++++
+ frontend/lib/core/local_key_io.dart           |  26 ++++
+ frontend/lib/core/local_key_stub.dart         |   6 +
+ .../live_realtime_session_provider.dart       |   3 +-
+ frontend/lib/widgets/mascot_window.dart       |   4 +-
+ frontend/test/core/local_key_test.dart        | 133 ++++++++++++++++++
+ 7 files changed, 230 insertions(+), 2 deletions(-)
+ create mode 100644 frontend/lib/core/local_key.dart
+ create mode 100644 frontend/lib/core/local_key_io.dart
+ create mode 100644 frontend/lib/core/local_key_stub.dart
+ create mode 100644 frontend/test/core/local_key_test.dart
+
+diff --git a/frontend/lib/core/api_client.dart b/frontend/lib/core/api_client.dart
+index fcf056d0..478d9b61 100644
+--- a/frontend/lib/core/api_client.dart
++++ b/frontend/lib/core/api_client.dart
+@@ -8,6 +8,7 @@ import 'package:flutter/foundation.dart' show kIsWeb, visibleForTesting;
+ 
+ import 'friendly_error.dart';
+ import 'l10n.dart';
++import 'local_key.dart';
+ import 'sse_stream.dart';
+ import '../models/agent.dart';
+ import '../models/answer_memory.dart';
+@@ -216,6 +217,7 @@ class MemoApiClient {
+         headers: {'Content-Type': 'application/json'},
+       ),
+     );
++    _dio.interceptors.add(LocalKeyInterceptor(_dio));
+     if (savedRemoteToken != null && savedRemoteToken.isNotEmpty) {
+       _dio.options.headers['X-Memo-Token'] = savedRemoteToken;
+     }
+diff --git a/frontend/lib/core/local_key.dart b/frontend/lib/core/local_key.dart
+new file mode 100644
+index 00000000..b682e004
+--- /dev/null
++++ b/frontend/lib/core/local_key.dart
+@@ -0,0 +1,58 @@
++import 'package:dio/dio.dart';
++import 'package:flutter/foundation.dart' show visibleForTesting;
++import 'package:web_socket_channel/web_socket_channel.dart';
++
++import 'backend_url.dart' show isThisDeviceUrl;
++import 'local_key_stub.dart' if (dart.library.io) 'local_key_io.dart' as platform;
++
++/// The key to Memo's address on a computer where Memo answers only the programs that
++/// belong to it, see internal/localkey. Empty anywhere else.
++///
++/// Memo makes a new one at every start. So nobody keeps it: it is read for each
++/// request, and once more after a refusal.
++String readLocalKey() => (debugReadLocalKey ?? platform.readLocalKey)();
++
++@visibleForTesting
++String Function()? debugReadLocalKey;
++
++/// What a request to [url] has to carry. The key is for no other computer.
++Map<String, String> localKeyHeaders(String url) {
++  final key = isThisDeviceUrl(url) ? readLocalKey() : '';
++  return key.isEmpty ? const {} : {'Authorization': 'Bearer $key'};
++}
++
++WebSocketChannel connectWithLocalKey(Uri uri) =>
++    platform.connectWebSocket(uri, localKeyHeaders(uri.toString()));
++
++class LocalKeyInterceptor extends Interceptor {
++  LocalKeyInterceptor(this._dio);
++
++  final Dio _dio;
++  static const _askedAgain = 'local_key_asked_again';
++
++  @override
++  void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
++    options.headers.addAll(localKeyHeaders(options.uri.toString()));
++    handler.next(options);
++  }
++
++  @override
++  Future<void> onError(DioException err, ErrorInterceptorHandler handler) async {
++    final options = err.requestOptions;
++    final key = localKeyHeaders(options.uri.toString())['Authorization'];
++    if (err.response?.statusCode != 401 ||
++        key == null ||
++        key == options.headers['Authorization'] ||
++        options.extra[_askedAgain] == true ||
++        options.data is FormData || // can be sent only once
++        options.data is Stream) {
++      return handler.next(err);
++    }
++    options.extra[_askedAgain] = true;
++    try {
++      handler.resolve(await _dio.fetch<dynamic>(options));
++    } on DioException catch (e) {
++      handler.next(e);
++    }
++  }
++}
+diff --git a/frontend/lib/core/local_key_io.dart b/frontend/lib/core/local_key_io.dart
+new file mode 100644
+index 00000000..964a19c0
+--- /dev/null
++++ b/frontend/lib/core/local_key_io.dart
+@@ -0,0 +1,26 @@
++import 'dart:io';
++
++import 'package:path/path.dart' as p;
++import 'package:web_socket_channel/io.dart';
++import 'package:web_socket_channel/web_socket_channel.dart';
++
++final _key = RegExp(r'^[0-9a-f]{64}$');
++
++/// The same places as in internal/localkey: the file that MEMO_LOCAL_TOKEN_FILE
++/// names, else the one beside the address of the person's Memo.
++String readLocalKey({Map<String, String>? environment}) {
++  final env = environment ?? Platform.environment;
++  var file = env['MEMO_LOCAL_TOKEN_FILE'] ?? '';
++  final session = env['XDG_RUNTIME_DIR'] ?? '';
++  if (file.isEmpty && session.isNotEmpty) file = p.join(session, 'memo', 'token');
++  if (file.isEmpty) return '';
++  try {
++    final key = File(file).readAsStringSync().trim();
++    return _key.hasMatch(key) ? key : '';
++  } on FileSystemException {
++    return '';
++  }
++}
++
++WebSocketChannel connectWebSocket(Uri uri, Map<String, String> headers) =>
++    IOWebSocketChannel.connect(uri, headers: headers);
+diff --git a/frontend/lib/core/local_key_stub.dart b/frontend/lib/core/local_key_stub.dart
+new file mode 100644
+index 00000000..212fa5a3
+--- /dev/null
++++ b/frontend/lib/core/local_key_stub.dart
+@@ -0,0 +1,6 @@
++import 'package:web_socket_channel/web_socket_channel.dart';
++
++String readLocalKey() => '';
++
++WebSocketChannel connectWebSocket(Uri uri, Map<String, String> headers) =>
++    WebSocketChannel.connect(uri);
+diff --git a/frontend/lib/providers/live_realtime_session_provider.dart b/frontend/lib/providers/live_realtime_session_provider.dart
+index c2456299..1286106f 100644
+--- a/frontend/lib/providers/live_realtime_session_provider.dart
++++ b/frontend/lib/providers/live_realtime_session_provider.dart
+@@ -10,6 +10,7 @@ import '../core/duplex_audio_engine.dart';
+ import '../core/friendly_error.dart';
+ import '../core/l10n.dart';
+ import '../core/live_pcm_player.dart';
++import '../core/local_key.dart';
+ import '../models/chat.dart';
+ import 'chat_provider.dart';
+ 
+@@ -179,7 +180,7 @@ class LiveRealtimeSessionNotifier extends StateNotifier<LiveRealtimeSessionState
+     state = const LiveRealtimeSessionState(status: LiveRealtimeSessionStatus.connecting);
+     try {
+       final baseUrl = _ref.read(apiClientProvider).baseUrl;
+-      final channel = WebSocketChannel.connect(Uri.parse(buildLiveModeSessionWsUrl(baseUrl)));
++      final channel = connectWithLocalKey(Uri.parse(buildLiveModeSessionWsUrl(baseUrl)));
+       await channel.ready;
+       if (myGeneration != _generation) {
+         // A newer connect()/disconnect() already happened while this one
+diff --git a/frontend/lib/widgets/mascot_window.dart b/frontend/lib/widgets/mascot_window.dart
+index 59dd60a7..95ff2bdf 100644
+--- a/frontend/lib/widgets/mascot_window.dart
++++ b/frontend/lib/widgets/mascot_window.dart
+@@ -9,6 +9,7 @@ import 'package:window_manager/window_manager.dart';
+ 
+ import '../core/backend_url.dart';
+ import '../core/l10n.dart';
++import '../core/local_key.dart';
+ import '../core/mascot_channel.dart';
+ import 'memo_mascot.dart';
+ 
+@@ -155,7 +156,8 @@ class _MascotSurfaceState extends State<_MascotSurface> with WindowListener {
+       _hovering = false;
+     });
+     _stopPolling();
+-    _dio = Dio(BaseOptions(baseUrl: _baseUrl, connectTimeout: const Duration(seconds: 2)));
++    final dio = Dio(BaseOptions(baseUrl: _baseUrl, connectTimeout: const Duration(seconds: 2)));
++    _dio = dio..interceptors.add(LocalKeyInterceptor(dio));
+     unawaited(_poll());
+     _pollTimer = Timer.periodic(_pollInterval, (_) => _poll());
+     await windowManager.show();
+diff --git a/frontend/test/core/local_key_test.dart b/frontend/test/core/local_key_test.dart
+new file mode 100644
+index 00000000..ba1863b8
+--- /dev/null
++++ b/frontend/test/core/local_key_test.dart
+@@ -0,0 +1,133 @@
++import 'dart:convert';
++import 'dart:io';
++
++import 'package:dio/dio.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:memo_flutter/core/api_client.dart';
++import 'package:memo_flutter/core/local_key.dart';
++import 'package:memo_flutter/core/local_key_io.dart' as here;
++
++/// A Memo that answers only who shows its key, like internal/webserver/local_key.go.
++class _Memo {
++  _Memo(this._server);
++
++  final HttpServer _server;
++  String key = _keyOf('a');
++  final asked = <String>[];
++
++  static Future<_Memo> start() async {
++    final memo = _Memo(await HttpServer.bind(InternetAddress.loopbackIPv4, 0));
++    memo._server.listen(memo._answer);
++    return memo;
++  }
++
++  String get url => 'http://127.0.0.1:${_server.port}';
++  Future<void> stop() => _server.close(force: true);
++
++  Future<void> _answer(HttpRequest r) async {
++    final shown = r.headers.value('authorization');
++    asked.add('${r.method} ${r.uri.path} $shown');
++    if (shown != 'Bearer $key') {
++      r.response.statusCode = 401;
++      return r.response.close();
++    }
++    if (WebSocketTransformer.isUpgradeRequest(r)) {
++      final socket = await WebSocketTransformer.upgrade(r);
++      socket.add('hello');
++      return socket.close();
++    }
++    final body = await utf8.decoder.bind(r).join();
++    r.response.headers.contentType = ContentType.json;
++    r.response.write(jsonEncode({'got': body}));
++    return r.response.close();
++  }
++}
++
++String _keyOf(String digit) => digit * 64;
++
++void main() {
++  late _Memo memo;
++  var inFile = '';
++  final noNetwork = HttpOverrides.current; // what the test binding puts in place
++
++  setUp(() async {
++    HttpOverrides.global = null;
++    memo = await _Memo.start();
++    inFile = memo.key;
++    debugReadLocalKey = () => inFile;
++  });
++  tearDown(() async {
++    debugReadLocalKey = null;
++    HttpOverrides.global = noNetwork;
++    await memo.stop();
++  });
++
++  test('every request of the window shows the key', () async {
++    final api = MemoApiClient(baseUrl: memo.url);
++    await api.dio.get('/api/status');
++    final res = await api.dio.post('/api/chats/new', data: {'activate': false});
++    expect(res.data['got'], '{"activate":false}');
++    final stream = await api.dio.get<ResponseBody>('/api/events',
++        options: Options(responseType: ResponseType.stream));
++    expect(await utf8.decoder.bind(stream.data!.stream).join(), contains('got'));
++    expect(memo.asked, hasLength(3));
++    expect(memo.asked, everyElement(endsWith('Bearer ${memo.key}')));
++  });
++
++  test('Memo started anew: the new key is read, once', () async {
++    final api = MemoApiClient(baseUrl: memo.url);
++    await api.dio.get('/api/status');
++    memo.key = _keyOf('b');
++    // The file is written before Memo answers, but after this request read it.
++    var reads = 0;
++    debugReadLocalKey = () => ++reads == 1 ? _keyOf('a') : memo.key;
++    final res = await api.dio.post('/api/chats/new', data: {'n': 1});
++    expect(res.data['got'], '{"n":1}');
++    expect(memo.asked, hasLength(3));
++  });
++
++  test('a refusal that stays is an error, not a loop', () async {
++    final api = MemoApiClient(baseUrl: memo.url);
++    var reads = 0;
++    debugReadLocalKey = () => _keyOf('${++reads % 10}');
++    await expectLater(
++        api.dio.get('/api/status'),
++        throwsA(isA<DioException>()
++            .having((e) => e.response?.statusCode, 'status', 401)));
++    expect(memo.asked, hasLength(2));
++  });
++
++  test('the live conversation shows the key too', () async {
++    final channel = connectWithLocalKey(
++        Uri.parse('${memo.url.replaceFirst('http', 'ws')}/api/livemode/session'));
++    await channel.ready;
++    expect(await channel.stream.first, 'hello');
++  });
++
++  test('the key is for this computer only', () {
++    expect(localKeyHeaders('http://127.0.0.1:8090/api/status'),
++        {'Authorization': 'Bearer $inFile'});
++    expect(localKeyHeaders('ws://localhost:8090/api/livemode/session'), isNotEmpty);
++    for (final other in ['http://192.168.1.5:8090', 'https://memo.example.ts.net', 'http://127.0.0.1.example.org']) {
++      expect(localKeyHeaders(other), isEmpty, reason: other);
++    }
++    inFile = '';
++    expect(localKeyHeaders('http://127.0.0.1:8090'), isEmpty);
++  });
++
++  test('the file with the key', () {
++    final dir = Directory.systemTemp.createTempSync('memo-key');
++    addTearDown(() => dir.deleteSync(recursive: true));
++    final file = File('${dir.path}/memo/token')..createSync(recursive: true);
++    final session = {'XDG_RUNTIME_DIR': dir.path};
++    file.writeAsStringSync(_keyOf('c'));
++    expect(here.readLocalKey(environment: session), _keyOf('c'));
++    expect(here.readLocalKey(environment: {'MEMO_LOCAL_TOKEN_FILE': file.path}), _keyOf('c'));
++    expect(here.readLocalKey(environment: {'MEMO_LOCAL_TOKEN_FILE': '${dir.path}/none', ...session}), '');
++    expect(here.readLocalKey(environment: {}), '');
++    for (final odd in ['', 'short', '${_keyOf('c')}0', 'x' * 64, '${_keyOf('c')}\r\nX: y']) {
++      file.writeAsStringSync(odd);
++      expect(here.readLocalKey(environment: session), '', reason: odd);
++    }
++  });
++}

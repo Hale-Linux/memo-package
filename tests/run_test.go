@@ -173,7 +173,10 @@ func (p *person) command(t testing.TB) *exec.Cmd {
 	}
 	command := strings.Fields(service["Service.ExecStart"][0])
 	cmd := p.as(exec.Command(filepath.Join(p.root, command[0]), command[1:]...))
-	cmd.Env = append(append([]string{}, p.env...), service["Service.Environment"]...)
+	cmd.Env = append([]string{}, p.env...)
+	for _, set := range service["Service.Environment"] {
+		cmd.Env = append(cmd.Env, strings.ReplaceAll(set, "%t", p.runtime))
+	}
 	return cmd
 }
 
@@ -227,6 +230,26 @@ func (p *person) start(t *testing.T, more ...string) *memo {
 
 func (m *memo) address() string { return filepath.Join(m.person.runtime, "memo/address") }
 
+// key is read for every request, as everybody has to who talks to Memo.
+func (p *person) key() string {
+	raw, _ := os.ReadFile(filepath.Join(p.runtime, "memo/token"))
+	return string(raw)
+}
+
+// request is one with the key.
+func (m *memo) request(ctx context.Context, method, path string, body any) (*http.Request, error) {
+	raw, _ := json.Marshal(body)
+	req, err := http.NewRequestWithContext(ctx, method, m.url+path, bytes.NewReader(raw))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if key := m.person.key(); key != "" {
+		req.Header.Set("Authorization", "Bearer "+key)
+	}
+	return req, nil
+}
+
 // stop ends Memo as systemd does and returns how long that took.
 func (m *memo) stop() time.Duration {
 	begin := time.Now()
@@ -244,12 +267,10 @@ func (m *memo) stop() time.Duration {
 // call sends one request; out may be nil.
 func (m *memo) call(method, path string, body, out any) {
 	m.Helper()
-	raw, _ := json.Marshal(body)
-	req, err := http.NewRequest(method, m.url+path, bytes.NewReader(raw))
+	req, err := m.request(m.Context(), method, path, body)
 	if err != nil {
 		m.Fatal(err)
 	}
-	req.Header.Set("Content-Type", "application/json")
 	resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
 	if err != nil {
 		m.Fatal(err)
@@ -268,12 +289,10 @@ func (m *memo) call(method, path string, body, out any) {
 
 // events reads server-sent events until the stream ends or each returns false.
 func (m *memo) events(ctx context.Context, method, path string, body any, each func(data []byte) bool) error {
-	raw, _ := json.Marshal(body)
-	req, err := http.NewRequestWithContext(ctx, method, m.url+path, bytes.NewReader(raw))
+	req, err := m.request(ctx, method, path, body)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		return err

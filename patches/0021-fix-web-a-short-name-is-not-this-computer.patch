@@ -1,0 +1,98 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 08:19:50 +0300
+Subject: [PATCH] fix(web): a short name is not this computer
+
+A name without a dot counted as this computer, because only the own network can
+give it out. But whoever runs that network, a guest Wi-Fi for example, can point
+"login" at 127.0.0.1 after the person has opened a page there, and the page then
+reads every answer of Memo. Now a request has to name localhost, one of the
+addresses of this computer, or its host name.
+---
+ internal/webserver/foreign_page_test.go | 13 ++++++++++---
+ internal/webserver/handlers_auth.go     | 23 +++++++++++++++++++----
+ 2 files changed, 29 insertions(+), 7 deletions(-)
+
+diff --git a/internal/webserver/foreign_page_test.go b/internal/webserver/foreign_page_test.go
+index 7195b47b..d5c499df 100644
+--- a/internal/webserver/foreign_page_test.go
++++ b/internal/webserver/foreign_page_test.go
+@@ -24,15 +24,22 @@ func TestNamesThisComputer(t *testing.T) {
+ 		"[::1]":                  true,
+ 		"localhost:8090":         true,
+ 		"LOCALHOST.":             true,
+-		"192.168.1.5:8090":       true,
+-		"nas:8090":               true,
++		"192.0.2.7:8090":         false, // the address of another computer
++		"0.0.0.0:8090":           false,
++		"nas:8090":               false, // whoever runs the network can point it here
++		"login":                  false,
++		"foo.localhost:8090":     false,
+ 		"evil.example:8090":      false,
+ 		"evil.example.":          false,
+ 		"localhost.evil.example": false,
+ 		"127.0.0.1.evil.example": false,
+ 	}
+ 	if own, err := os.Hostname(); err == nil {
+-		cases[own+":8090"] = true
++		cases[own+":8090"], cases[strings.ToUpper(own)] = true, true
++		cases[own+"x"], cases["x"+own] = false, false
++	}
++	for _, ip := range lanIPs() {
++		cases[ip+":8090"] = true
+ 	}
+ 	for host, want := range cases {
+ 		if got := namesThisComputer(host); got != want {
+diff --git a/internal/webserver/handlers_auth.go b/internal/webserver/handlers_auth.go
+index b5dc360b..2fa6c99f 100644
+--- a/internal/webserver/handlers_auth.go
++++ b/internal/webserver/handlers_auth.go
+@@ -9,6 +9,7 @@ import (
+ 	"net/http"
+ 	"net/url"
+ 	"os"
++	"slices"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -513,22 +514,36 @@ func fromThisComputer(r *http.Request) bool {
+ }
+ 
+ // namesThisComputer reports whether a Host header can only mean the computer it
+-// arrived at: an IP address, a name without a dot such as localhost, or this
+-// computer's own name. Anybody can register any other name and point it at
+-// 127.0.0.1 after the person has opened a page there (DNS rebinding). The browser
++// arrived at: one of its IP addresses, localhost, or its own name. Any other name
++// can be pointed at 127.0.0.1 after the person has opened a page there (DNS
++// rebinding), a short one such as "login" by whoever runs the network. The browser
+ // then takes the page for Memo's own and would let it read every answer.
+ func namesThisComputer(host string) bool {
+ 	if h, _, err := net.SplitHostPort(host); err == nil {
+ 		host = h
+ 	}
+ 	host = strings.TrimSuffix(strings.Trim(host, "[]"), ".")
+-	if !strings.Contains(host, ".") || net.ParseIP(host) != nil {
++	if host == "" || strings.EqualFold(host, "localhost") { // a browser always sends a name
+ 		return true
+ 	}
++	if ip := net.ParseIP(host); ip != nil {
++		return isOwnIP(ip)
++	}
+ 	own, err := os.Hostname()
+ 	return err == nil && strings.EqualFold(host, own)
+ }
+ 
++func isOwnIP(ip net.IP) bool {
++	if ip.IsLoopback() {
++		return true
++	}
++	addrs, _ := net.InterfaceAddrs()
++	return slices.ContainsFunc(addrs, func(a net.Addr) bool {
++		n, ok := a.(*net.IPNet)
++		return ok && n.IP.Equal(ip)
++	})
++}
++
+ // fromForeignPage reports whether a web page that is not Memo's own sent r. The
+ // browser names the page in Origin whenever a request could change something;
+ // programs send none. Without this check any page could have started the agent or

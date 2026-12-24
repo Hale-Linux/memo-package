@@ -37,7 +37,7 @@ func TestTwoPeople(t *testing.T) {
 	}
 	ayse, deniz := loginAs(t, 1000), loginAs(t, 1001)
 	ask := func(p *person, url string) string {
-		out, err := p.as(exec.Command("curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", url+"/api/chats")).Output()
+		out, err := p.as(exec.Command("curl", "-s", "-o", "/dev/null", "-w", "%{http_code}", "-H", "Authorization: Bearer "+p.key(), url+"/api/chats")).Output()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -76,6 +76,9 @@ func TestTwoPeople(t *testing.T) {
 	}
 	if own, other := ask(ayse, one.url), ask(deniz, one.url); own != "200" || other != "401" {
 		t.Errorf("the owner gets %s, the other person %s", own, other)
+	}
+	if out, err := deniz.as(exec.Command("cat", filepath.Join(ayse.runtime, "memo/token"))).CombinedOutput(); err == nil {
+		t.Errorf("the other person reads the key: %s", out)
 	}
 	two.stop()
 	if got := ask(ayse, one.url); got != "200" {
