@@ -1,0 +1,6 @@
+# The first settings of everybody's Memo on Hale. Each person's own are in ~/.memo/config/config.yaml
+# and are changed in Memo's settings. What is not named here is Memo's default.
+memory:
+  # The model that finds memories by their meaning is an 84 MB download and takes memory at rest.
+  # Without it Memo finds them by their words. Settings > Memory turns it on.
+  embedding_auto_start: false
