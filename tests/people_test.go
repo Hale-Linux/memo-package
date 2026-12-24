@@ -2,10 +2,12 @@ package tests
 
 import (
 	"bufio"
+	"errors"
 	"io"
 	"net"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -43,11 +45,7 @@ func TestTwoPeople(t *testing.T) {
 	}
 
 	// Deniz has a program at the port where Memo looks for the model that finds memories.
-	self, err := os.Executable()
-	if err != nil {
-		t.Fatal(err)
-	}
-	spy := deniz.as(exec.Command(self, "-test.run=^TestListenHelper$"))
+	spy := deniz.as(exec.Command(deniz.copyOfThisProgram(t), "-test.run=^TestListenHelper$"))
 	spy.Env = append(spy.Env, "LISTEN=127.0.0.1:8081")
 	heard, _ := spy.StdoutPipe()
 	if err := spy.Start(); err != nil {
@@ -67,7 +65,7 @@ func TestTwoPeople(t *testing.T) {
 		t.Errorf("answer = %q", answer)
 	}
 	time.Sleep(time.Second)
-	_ = spy.Process.Signal(os.Interrupt)
+	_ = spy.Process.Kill()
 	if rest, _ := io.ReadAll(said); len(rest) > 0 {
 		t.Errorf("the other person's program was called: %s", rest)
 	}
@@ -86,6 +84,25 @@ func TestTwoPeople(t *testing.T) {
 	if _, err := os.Stat(one.address()); err != nil {
 		t.Error(err)
 	}
+}
+
+// copyOfThisProgram puts it where the person may start it; go test keeps it in a folder that
+// only root can enter.
+func (p *person) copyOfThisProgram(t *testing.T) string {
+	t.Helper()
+	self, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(self)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(p.home, "listen")
+	if err := errors.Join(os.WriteFile(path, raw, 0o755), os.Chown(path, p.uid, -1)); err != nil {
+		t.Fatal(err)
+	}
+	return path
 }
 
 // TestListenHelper is a program of TestTwoPeople: it prints what it is sent.
