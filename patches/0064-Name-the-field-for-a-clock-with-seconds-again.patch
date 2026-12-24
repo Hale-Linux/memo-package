@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 19:30:14 +0300
+Subject: [PATCH] Name the field for a clock with seconds again
+
+The runner of the widgets honours "seconds" in widget.json now and hale-design
+keeps it, so hale.now comes every second and a widget needs no timer for it.
+---
+ internal/agent/tools_os_widget.go | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/internal/agent/tools_os_widget.go b/internal/agent/tools_os_widget.go
+index 4a81a2f9..88655576 100644
+--- a/internal/agent/tools_os_widget.go
++++ b/internal/agent/tools_os_widget.go
+@@ -45,11 +45,12 @@ widget.json has only these fields:
+ - "title": {"tr", "en"}, at most 40 letters each
+ - "data": what it shows, from the list below; leave it out if it needs none
+ - "every": seconds between two measurements, a whole number from 1 to 3600, usually 2
++- "seconds": true only if a clock shows seconds
+ - "clicks": true if there is something in it to press; without anything to press leave it out, then the person can simply drag it
+ - "size": {"width", "height", "least": {"width", "height"}} in pixels
+ 
+ main.qml: Qt 6. The outermost thing is an Item; it is made as large as the widget and has no background of its own, because ground, corners and shadow come from "place". Imports: only QtQuick and QtQuick.Shapes; another .qml or picture of the widget is used by its name. No network, no files of the person, no programs, no keyboard (so no text field), no QtQuick.Controls, no effects. Everything about the computer comes through "hale", which is there without an import:
+-- hale.now is the time, with "time" in "data", new every minute. hale.clock(hale.now) writes it the way the person has it. Only a clock with seconds counts them itself: property date now: new Date() in the Item, Timer { interval: 1000; running: true; repeat: true; onTriggered: clock.now = new Date() }, and clock.now.toLocaleTimeString(Qt.locale(), "HH:mm:ss") as its text.
++- hale.now is the time, with "time" in "data", new every minute, or every second with "seconds": true. hale.clock(hale.now) writes hours and minutes the way the person has it; with seconds write hale.now.toLocaleTimeString(Qt.locale(), "HH:mm:ss").
+ - hale.data.battery {present, percent, charging}, .cpu {percent, cores}, .memory and .disk {used, total, percent}, .volume {percent, muted}, .net {down, up} in bytes a second. Each is missing until it is first known: hale.data.cpu?.percent ?? 0
+ - hale.look.text, .text2, .text3, .accent, .red, .green are colours and hale.look.headingFont, .textFont, .monoFont are fonts of the person's design. Every Text needs both, otherwise it is black. Take fixed colours only if the person named one. hale.size(14) is a size of letters.
+ - hale.words("Yapılacaklar", "To do") takes the language of the person. Write both.
