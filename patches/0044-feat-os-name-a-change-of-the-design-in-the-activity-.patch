@@ -1,0 +1,214 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 14:15:08 +0300
+Subject: [PATCH] feat(os): name a change of the design in the activity and
+ when asking
+
+---
+ frontend/lib/core/l10n.dart                     | 10 ++++++++++
+ frontend/lib/screens/app_shell.dart             |  2 +-
+ frontend/lib/utils/tool_names.dart              | 17 ++++++++++++++++-
+ frontend/lib/widgets/agent/agent_chat_card.dart |  2 +-
+ frontend/lib/widgets/agent/agent_timeline.dart  |  6 +++---
+ .../lib/widgets/agent/permission_dialog.dart    |  2 +-
+ frontend/lib/widgets/stream_progress.dart       |  6 +++---
+ frontend/test/models/agent_timeline_test.dart   | 16 ++++++++++++++++
+ 8 files changed, 51 insertions(+), 10 deletions(-)
+
+diff --git a/frontend/lib/core/l10n.dart b/frontend/lib/core/l10n.dart
+index e9e5e409..d5777de6 100644
+--- a/frontend/lib/core/l10n.dart
++++ b/frontend/lib/core/l10n.dart
+@@ -3930,6 +3930,11 @@ class L10n {
+     'tool_sys_systemd_manage_desc': 'Bir hizmetin durumuna bakar, onu başlatır ya da durdurur',
+     'tool_sys_package_env': 'Uygulama ve güncelleme',
+     'tool_sys_package_env_desc': 'Uygulama kurar ya da kaldırır, sistem güncellemesini hazırlar',
++    'tool_design_look': 'Tasarıma bakma',
++    'tool_design_palette': 'Resmin renkleri',
++    'tool_design_apply': 'Masaüstünün tasarımı',
++    'tool_design_undo': 'Önceki tasarıma dönüş',
++    'tool_design_reset': 'İlk tasarıma dönüş',
+     'tool_sys_kde_control': 'Masaüstü ayarı',
+     'tool_sys_kde_control_desc': 'Ekranı, sesi, güç kipini ve görünümü ayarlar',
+     'tool_sys_gpu_model_orchestrator': 'Ekran kartı',
+@@ -8079,6 +8084,11 @@ class L10n {
+     'tool_sys_systemd_manage_desc': 'Checks, starts or stops a service',
+     'tool_sys_package_env': 'Apps and updates',
+     'tool_sys_package_env_desc': 'Installs or removes apps and prepares system updates',
++    'tool_design_look': 'Looking at the design',
++    'tool_design_palette': 'Colours of the picture',
++    'tool_design_apply': 'Design of the desktop',
++    'tool_design_undo': 'Back to the design before',
++    'tool_design_reset': 'Back to the first design',
+     'tool_sys_kde_control': 'Desktop setting',
+     'tool_sys_kde_control_desc': 'Adjusts the display, sound, power mode and look',
+     'tool_sys_gpu_model_orchestrator': 'Graphics card',
+diff --git a/frontend/lib/screens/app_shell.dart b/frontend/lib/screens/app_shell.dart
+index 2a325820..000895fb 100644
+--- a/frontend/lib/screens/app_shell.dart
++++ b/frontend/lib/screens/app_shell.dart
+@@ -337,7 +337,7 @@ class _AppShellState extends ConsumerState<AppShell> {
+           final waiting = ref.read(waitingPermissionsProvider.notifier);
+           waiting.state++;
+           unawaited(NotificationService.showPermissionWaiting(
+-            ToolNames.displayName(event.toolName),
++            ToolNames.displayName(event.toolName, event.args),
+           ));
+           unawaited(showDialog<void>(
+             context: context,
+diff --git a/frontend/lib/utils/tool_names.dart b/frontend/lib/utils/tool_names.dart
+index fb267b77..a8c973a7 100644
+--- a/frontend/lib/utils/tool_names.dart
++++ b/frontend/lib/utils/tool_names.dart
+@@ -1,6 +1,7 @@
+ import 'package:flutter/material.dart';
+ 
+ import '../core/l10n.dart';
++import '../models/agent_timeline.dart' show toolArgsAsMap;
+ 
+ class ToolNames {
+   /// Tool id → (name key, description key, icon).
+@@ -65,8 +66,22 @@ class ToolNames {
+     'sys_network_security': _ToolMeta('tool_sys_network_security', 'tool_sys_network_security_desc', Icons.security_outlined),
+   };
+ 
+-  static String displayName(String? toolName) {
++  /// Things that sys_kde_control does and that are more than a setting.
++  static const _designActions = {
++    'design_show': 'tool_design_look',
++    'design_help': 'tool_design_look',
++    'design_palette': 'tool_design_palette',
++    'design_apply': 'tool_design_apply',
++    'design_undo': 'tool_design_undo',
++    'design_reset': 'tool_design_reset',
++  };
++
++  static String displayName(String? toolName, [dynamic args]) {
+     if (toolName == null) return L10n.t('unknown_tool');
++    if (toolName == 'sys_kde_control') {
++      final design = _designActions[toolArgsAsMap(args)?['action']];
++      if (design != null) return L10n.t(design);
++    }
+     final meta = _tools[toolName];
+     if (meta == null) return toolName;
+     return L10n.t(meta.nameKey);
+diff --git a/frontend/lib/widgets/agent/agent_chat_card.dart b/frontend/lib/widgets/agent/agent_chat_card.dart
+index 8fc1429c..eb62823e 100644
+--- a/frontend/lib/widgets/agent/agent_chat_card.dart
++++ b/frontend/lib/widgets/agent/agent_chat_card.dart
+@@ -47,7 +47,7 @@ class AgentChatCard extends StatelessWidget {
+           const SizedBox(width: 4),
+           Expanded(
+             child: Text(
+-              ToolNames.displayName(event.toolName),
++              ToolNames.displayName(event.toolName, event.args),
+               style: TextStyle(
+                 fontSize: 12,
+                 color: iconColor,
+diff --git a/frontend/lib/widgets/agent/agent_timeline.dart b/frontend/lib/widgets/agent/agent_timeline.dart
+index a25c3128..9fd4e7b0 100644
+--- a/frontend/lib/widgets/agent/agent_timeline.dart
++++ b/frontend/lib/widgets/agent/agent_timeline.dart
+@@ -172,7 +172,7 @@ class _ToolGroupTile extends StatelessWidget {
+     final running = group.running;
+     if (running != null) {
+       final what = running.summary;
+-      final label = toolLabel(running.tool);
++      final label = toolLabel(running.tool, running.args);
+       return what.isEmpty
+           ? L10n.t('agent_status_running', {'tool': label})
+           : '${L10n.t('agent_status_running', {'tool': label})} $what';
+@@ -184,7 +184,7 @@ class _ToolGroupTile extends StatelessWidget {
+       // What the system did for Memo is no command: say what it was about.
+       base = n > 1
+           ? L10n.t('agent_system_many', {'n': '$n'})
+-          : [toolLabel(one.tool), one.summary].where((s) => s.isNotEmpty).join(' · ');
++          : [toolLabel(one.tool, one.args), one.summary].where((s) => s.isNotEmpty).join(' · ');
+     } else {
+       base = n == 1
+           ? L10n.t('agent_ran_one')
+@@ -318,7 +318,7 @@ class _ToolCallRowState extends State<_ToolCallRow> {
+                       TextSpan(
+                         children: [
+                           TextSpan(
+-                            text: toolLabel(call.tool),
++                            text: toolLabel(call.tool, call.args),
+                             style: TextStyle(
+                               fontSize: 12,
+                               fontWeight: FontWeight.w500,
+diff --git a/frontend/lib/widgets/agent/permission_dialog.dart b/frontend/lib/widgets/agent/permission_dialog.dart
+index 50068e22..453e530b 100644
+--- a/frontend/lib/widgets/agent/permission_dialog.dart
++++ b/frontend/lib/widgets/agent/permission_dialog.dart
+@@ -210,7 +210,7 @@ class _PermissionDialogState extends ConsumerState<PermissionDialog>
+     }
+ 
+     final event = widget.event;
+-    final toolName = ToolNames.displayName(event.toolName);
++    final toolName = ToolNames.displayName(event.toolName, event.args);
+     final toolIcon = ToolNames.icon(event.toolName);
+     final left = _secondsLeft;
+     final timerLabel = '${left ~/ 60}:${(left % 60).toString().padLeft(2, '0')}';
+diff --git a/frontend/lib/widgets/stream_progress.dart b/frontend/lib/widgets/stream_progress.dart
+index c02e65e0..f177dfde 100644
+--- a/frontend/lib/widgets/stream_progress.dart
++++ b/frontend/lib/widgets/stream_progress.dart
+@@ -14,7 +14,7 @@ import '../utils/tool_names.dart';
+ const kStreamSilenceWarning = Duration(seconds: 30);
+ 
+ /// Short, localized name for a tool, as used in progress and status lines.
+-String toolLabel(String? toolName) {
++String toolLabel(String? toolName, [dynamic args]) {
+   switch (toolName) {
+     case 'read_file':
+       return L10n.t('tool_label_file');
+@@ -44,7 +44,7 @@ String toolLabel(String? toolName) {
+     default:
+       // The tools that change a Hale computer.
+       if (toolName != null && toolName.startsWith('sys_')) {
+-        return ToolNames.displayName(toolName);
++        return ToolNames.displayName(toolName, args);
+       }
+       return toolName ?? L10n.t('tool_label_generic');
+   }
+@@ -64,7 +64,7 @@ String streamPhaseLabel({
+ }) {
+   final last = (events != null && events.isNotEmpty) ? events.last : null;
+   if (last?.type == 'tool_executing') {
+-    return L10n.t('progress_running_tool', {'tool': toolLabel(last!.toolName)});
++    return L10n.t('progress_running_tool', {'tool': toolLabel(last!.toolName, last.args)});
+   }
+   if (last?.type == 'permission_request') {
+     return L10n.t('progress_waiting_permission');
+diff --git a/frontend/test/models/agent_timeline_test.dart b/frontend/test/models/agent_timeline_test.dart
+index bd63e083..30dab121 100644
+--- a/frontend/test/models/agent_timeline_test.dart
++++ b/frontend/test/models/agent_timeline_test.dart
+@@ -1,4 +1,5 @@
+ import 'package:flutter_test/flutter_test.dart';
++import 'package:memo_flutter/core/l10n.dart';
+ import 'package:memo_flutter/models/agent.dart';
+ import 'package:memo_flutter/models/agent_timeline.dart';
+ import 'package:memo_flutter/widgets/stream_progress.dart';
+@@ -132,6 +133,21 @@ void main() {
+     }
+   });
+ 
++  test('a change of the design is named as one, in both languages', () {
++    final names = <String>{};
++    for (final locale in MemoLocale.values) {
++      L10n.setLocale(locale);
++      final other = toolLabel('sys_kde_control', '{"action":"theme_apply"}');
++      for (final action in ['show', 'palette', 'apply', 'undo', 'reset']) {
++        final name = toolLabel('sys_kde_control', '{"action":"design_$action"}');
++        expect(name, isNot(anyOf(contains('_'), other)));
++        names.add(name);
++      }
++      expect(toolLabel('sys_kde_control', 'broken'), other);
++    }
++    expect(names, hasLength(10));
++  });
++
+   test('a use_skill call reads as the skill name', () {
+       expect(toolArgSummary('use_skill', {'name': 'pair-programming'}), 'pair-programming');
+     });
