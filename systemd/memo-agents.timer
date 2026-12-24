@@ -1,0 +1,13 @@
+# Looks for new agents while somebody is logged in.
+[Unit]
+Description=Look for new agents
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Timer]
+OnActiveSec=40
+OnUnitInactiveSec=45
+AccuracySec=10s
+
+[Install]
+WantedBy=graphical-session.target

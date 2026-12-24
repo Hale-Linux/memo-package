@@ -1,0 +1,17 @@
+# Fetches a newer Memo, if one is published. It is used from the next start of the computer.
+[Unit]
+Description=Fetch the newest Memo
+Wants=network-online.target
+After=network-online.target hale-memo.service
+ConditionPathExists=/usr/share/pki/hale/memo.pub
+
+[Service]
+Type=oneshot
+ExecStart=/usr/libexec/hale/hale-memo-update
+TimeoutStartSec=2h
+Nice=15
+IOSchedulingClass=idle
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
+StateDirectory=hale/memo

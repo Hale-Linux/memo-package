@@ -1,0 +1,17 @@
+# Puts a newer Memo that was fetched in the place of the one of the image, before anybody
+# can log in and before the first start sets Memo up. Without one it does nothing.
+[Unit]
+Description=Use the newest Memo
+RequiresMountsFor=/var/lib/hale/memo /usr/lib/memo
+ConditionDirectoryNotEmpty=/var/lib/hale/memo
+Before=hale-firstboot.service systemd-user-sessions.service display-manager.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/libexec/hale/hale-memo-update use
+# Whatever happens here, the login must not wait for long: the one of the image is there.
+TimeoutStartSec=4min
+
+[Install]
+WantedBy=multi-user.target

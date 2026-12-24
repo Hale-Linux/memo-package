@@ -1,0 +1,18 @@
+# Fetches the agents chosen in the setup from their makers, and connects every new agent to
+# Memo, once: whoever disconnects one is not contradicted.
+[Unit]
+Description=Connect agents to Memo
+
+[Service]
+Type=oneshot
+ExecStart=/usr/lib/memo/memo-backend mcp follow
+TimeoutStartSec=45min
+Environment=KORTEKS_OS_MODE=1
+Environment=MEMO_TELEMETRY=off
+UMask=0077
+NoNewPrivileges=yes
+Slice=background.slice
+Nice=10
+IOSchedulingClass=idle
+# It runs every minute; the journal keeps what it says, not that it ran.
+LogLevelMax=notice
