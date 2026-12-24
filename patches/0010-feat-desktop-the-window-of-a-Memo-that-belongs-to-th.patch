@@ -34,9 +34,10 @@ that has none. Every other Memo behaves as before.
  frontend/lib/core/system_install_io.dart      |  10 ++
  frontend/lib/core/system_install_stub.dart    |   2 +
  frontend/lib/main.dart                        |   2 +
- frontend/lib/providers/settings_provider.dart |   3 +-
- frontend/lib/screens/app_shell.dart           |  43 +++++++-
+ frontend/lib/providers/settings_provider.dart |   8 +-
+ frontend/lib/screens/app_shell.dart           |  44 +++++++-
  .../lib/widgets/backend_unreachable_view.dart | 104 ++++++++++--------
+ frontend/lib/widgets/engine_strip.dart        |  11 +-
  frontend/lib/widgets/setup_wizard_view.dart   |   6 +-
  frontend/linux/runner/CMakeLists.txt          |   1 +
  frontend/linux/runner/main.cc                 |   6 +-
@@ -45,7 +46,10 @@ that has none. Every other Memo behaves as before.
  frontend/linux/runner/system_install.h        |  14 +++
  frontend/test/core/backend_url_test.dart      |  28 +++++
  frontend/test/core/desktop_link_test.dart     |  55 +++++++++
+ .../providers/settings_provider_test.dart     |  17 +++
+ .../widgets/app_shell_lazy_tabs_test.dart     |  36 ++++++
  .../backend_unreachable_view_test.dart        |  42 +++++++
+ frontend/test/widgets/engine_strip_test.dart  |  16 +++
  frontend/test/widgets/setup_wizard_test.dart  |  33 ++++++
  frontend/third_party/README.md                |   4 +-
  .../tray_manager/linux/CMakeLists.txt         |  40 ++++---
@@ -54,7 +58,7 @@ that has none. Every other Memo behaves as before.
  main.go                                       |   4 +-
  main_unix.go                                  |   4 +-
  main_windows.go                               |   4 +-
- 31 files changed, 592 insertions(+), 99 deletions(-)
+ 35 files changed, 673 insertions(+), 104 deletions(-)
  create mode 100644 cli_system_test.go
  create mode 100644 frontend/lib/core/desktop_link.dart
  create mode 100644 frontend/linux/runner/system_install.cc
@@ -345,10 +349,10 @@ index 00000000..887946db
 +        });
 +}
 diff --git a/frontend/lib/core/l10n.dart b/frontend/lib/core/l10n.dart
-index 11e63c7c..b4d4b96f 100644
+index 5c87fb1e..baba1437 100644
 --- a/frontend/lib/core/l10n.dart
 +++ b/frontend/lib/core/l10n.dart
-@@ -2725,6 +2725,9 @@ class L10n {
+@@ -2726,6 +2726,9 @@ class L10n {
      'skip': 'Şimdilik Atla (Daha Sonra Ayarlardan Kur)',
  
      // Backend unreachable
@@ -358,7 +362,7 @@ index 11e63c7c..b4d4b96f 100644
      'backend_unreachable_title': 'Sunucuya bağlanılamıyor',
      'backend_unreachable_desc':
          'Memo şu adrese bağlanmaya çalışıyor ama yanıt alamıyor:\n\${url}\n\nSunucu kapalı olabilir ya da bu adres artık geçerli değil.',
-@@ -6839,6 +6842,9 @@ class L10n {
+@@ -6841,6 +6844,9 @@ class L10n {
      'installing': 'Installing...',
      'skip': 'Skip (Install Later from Settings)',
  
@@ -432,7 +436,7 @@ index a3bfcdc6..cff406d5 100644
    StartupTiming.instance.mark('dart_main');
    WidgetsFlutterBinding.ensureInitialized();
 diff --git a/frontend/lib/providers/settings_provider.dart b/frontend/lib/providers/settings_provider.dart
-index 75da5484..58442022 100644
+index 75da5484..5fc76c57 100644
 --- a/frontend/lib/providers/settings_provider.dart
 +++ b/frontend/lib/providers/settings_provider.dart
 @@ -12,6 +12,7 @@ import '../core/backend_url.dart';
@@ -452,8 +456,21 @@ index 75da5484..58442022 100644
          _retry?.cancel();
          _retry = Timer(const Duration(seconds: 5), _init);
        }
+@@ -1226,8 +1227,11 @@ final themeModeProvider = StateNotifierProvider<ThemeModeNotifier, String>(
+ class ThemeModeNotifier extends StateNotifier<String> {
+   final SharedPreferences _prefs;
+ 
++  // The Memo of an operating system is light or dark together with the desktop
++  // until the person decides otherwise.
+   ThemeModeNotifier(this._prefs)
+-      : super(_prefs.getString('memo_theme_mode') ?? 'light');
++      : super(_prefs.getString('memo_theme_mode') ??
++            (partOfSystem ? 'system' : 'light'));
+ 
+   Future<void> setMode(String mode) async {
+     await _prefs.setString('memo_theme_mode', mode);
 diff --git a/frontend/lib/screens/app_shell.dart b/frontend/lib/screens/app_shell.dart
-index e4426529..a14342e4 100644
+index e4426529..e723d99e 100644
 --- a/frontend/lib/screens/app_shell.dart
 +++ b/frontend/lib/screens/app_shell.dart
 @@ -7,11 +7,13 @@ import 'package:flutter/services.dart';
@@ -478,7 +495,7 @@ index e4426529..a14342e4 100644
      super.dispose();
    }
  
-@@ -179,18 +182,42 @@ class _AppShellState extends ConsumerState<AppShell> {
+@@ -179,18 +182,43 @@ class _AppShellState extends ConsumerState<AppShell> {
    void initState() {
      super.initState();
      HardwareKeyboard.instance.addHandler(_handleKey);
@@ -507,6 +524,7 @@ index e4426529..a14342e4 100644
 +  /// Shows a chat the desktop asked for, where the person already wrote with Memo.
 +  /// The first-run overview would cover it, so it is over.
 +  Future<void> _openChat(String id) async {
++    setState(() => _showLaunchpad = _showTour = false);
 +    _handleTabChange(0);
 +    if (!ref.read(launchpadSeenProvider)) {
 +      unawaited(ref.read(launchpadSeenProvider.notifier).markSeen());
@@ -525,7 +543,7 @@ index e4426529..a14342e4 100644
    /// Every cold start opens a brand-new, empty chat instead of silently
    /// resuming whatever chat — possibly still in Claude Code CLI / Codex CLI
    /// mode — was last active. Mirrors internal/replcli's Run(), which already
-@@ -342,6 +369,9 @@ class _AppShellState extends ConsumerState<AppShell> {
+@@ -342,6 +370,9 @@ class _AppShellState extends ConsumerState<AppShell> {
            _consecutiveBackendFailures = 0;
          } else if (_hasEverConnectedToBackend) {
            _consecutiveBackendFailures++;
@@ -535,7 +553,7 @@ index e4426529..a14342e4 100644
            if (_consecutiveBackendFailures >= 3 && !_backendDeadDialogShown && mounted) {
              _backendDeadDialogShown = true;
              WidgetsBinding.instance.addPostFrameCallback((_) {
-@@ -646,6 +676,11 @@ class _AppShellState extends ConsumerState<AppShell> {
+@@ -646,6 +677,11 @@ class _AppShellState extends ConsumerState<AppShell> {
  
    void _afterSetup() {
      if (!mounted) return;
@@ -714,6 +732,47 @@ index 5eb36460..40e08516 100644
              ],
            ),
          ),
+diff --git a/frontend/lib/widgets/engine_strip.dart b/frontend/lib/widgets/engine_strip.dart
+index 21b14ee0..0c91477e 100644
+--- a/frontend/lib/widgets/engine_strip.dart
++++ b/frontend/lib/widgets/engine_strip.dart
+@@ -4,6 +4,7 @@ import 'package:path/path.dart' as p;
+ 
+ import '../core/friendly_error.dart';
+ import '../core/l10n.dart';
++import '../core/system_install.dart';
+ import '../core/theme.dart';
+ import '../models/local_model.dart';
+ import '../models/model_display.dart';
+@@ -694,6 +695,9 @@ class _MemoryWarningIndicator extends StatelessWidget {
+ 
+   @override
+   Widget build(BuildContext context) {
++    // A system leaves the model out on purpose: that is no fault to warn about.
++    final asDelivered = partOfSystem && !hasModel;
++    final color = asDelivered ? MemoTheme.of(context).textMuted : MemoTheme.warningOrange;
+     return MouseRegion(
+       cursor: _cursorFor(onTap),
+       child: GestureDetector(
+@@ -704,15 +708,14 @@ class _MemoryWarningIndicator extends StatelessWidget {
+             Container(
+               width: 7,
+               height: 7,
+-              decoration: BoxDecoration(
+-                  color: MemoTheme.warningOrange, shape: BoxShape.circle),
++              decoration: BoxDecoration(color: color, shape: BoxShape.circle),
+             ),
+             const SizedBox(width: 8),
+             Text(
+-              hasModel
++              hasModel || asDelivered
+                   ? L10n.t('engine_memory_stopped')
+                   : L10n.t('engine_memory_missing'),
+-              style: TextStyle(fontSize: 12, color: MemoTheme.warningOrange),
++              style: TextStyle(fontSize: 12, color: color),
+             ),
+             if (onTap != null) ...[
+               const SizedBox(width: 10),
 diff --git a/frontend/lib/widgets/setup_wizard_view.dart b/frontend/lib/widgets/setup_wizard_view.dart
 index 573e7620..e17a246b 100644
 --- a/frontend/lib/widgets/setup_wizard_view.dart
@@ -1077,6 +1136,95 @@ index 00000000..5a6e0d5b
 +    });
 +  });
 +}
+diff --git a/frontend/test/providers/settings_provider_test.dart b/frontend/test/providers/settings_provider_test.dart
+index 8279e2e9..1ac929d2 100644
+--- a/frontend/test/providers/settings_provider_test.dart
++++ b/frontend/test/providers/settings_provider_test.dart
+@@ -7,6 +7,7 @@ import 'package:flutter_test/flutter_test.dart';
+ import 'package:shared_preferences/shared_preferences.dart';
+ 
+ import 'package:memo_flutter/core/l10n.dart';
++import 'package:memo_flutter/core/system_install.dart';
+ import 'package:memo_flutter/providers/settings_provider.dart';
+ 
+ /// Builds a ProviderContainer wired to a fresh, in-memory SharedPreferences
+@@ -59,6 +60,22 @@ void main() {
+     });
+   });
+ 
++  test('light by default, like the desktop for the Memo of an operating system, '
++      'and a choice always wins', () async {
++    addTearDown(() => debugPartOfSystem = null);
++    Future<String> first(Map<String, Object> saved) async {
++      final container = await _containerWith(saved);
++      addTearDown(container.dispose);
++      return container.read(themeModeProvider);
++    }
++
++    debugPartOfSystem = false;
++    expect(await first({}), 'light');
++    debugPartOfSystem = true;
++    expect(await first({}), 'system');
++    expect(await first({'memo_theme_mode': 'light'}), 'light');
++  });
++
+   group('SetupCompleteNotifier', () {
+     test('defaults to false when nothing stored', () async {
+       final container = await _containerWith({});
+diff --git a/frontend/test/widgets/app_shell_lazy_tabs_test.dart b/frontend/test/widgets/app_shell_lazy_tabs_test.dart
+index a7892cdf..41b96155 100644
+--- a/frontend/test/widgets/app_shell_lazy_tabs_test.dart
++++ b/frontend/test/widgets/app_shell_lazy_tabs_test.dart
+@@ -13,6 +13,7 @@ import 'package:memo_flutter/core/api_client.dart';
+ import 'package:memo_flutter/core/desktop_alert.dart';
+ import 'package:memo_flutter/core/l10n.dart';
+ import 'package:memo_flutter/core/notification_service.dart';
++import 'package:memo_flutter/core/system_install.dart';
+ import 'package:memo_flutter/providers/auth_gate_provider.dart';
+ import 'package:memo_flutter/providers/chat_provider.dart';
+ import 'package:memo_flutter/providers/learning_provider.dart';
+@@ -393,6 +394,41 @@ void main() {
+     variant: TargetPlatformVariant.only(TargetPlatform.linux),
+   );
+ 
++  // A desktop hands over the chat it wrote in, also when Memo's window was opened
++  // for the first time and still shows the overview.
++  testWidgets('a chat of the desktop is not hidden by the first-run overview', (tester) async {
++    tester.view.physicalSize = const Size(1280, 800);
++    tester.view.devicePixelRatio = 1.0;
++    addTearDown(tester.view.reset);
++    debugPartOfSystem = true;
++    addTearDown(() => debugPartOfSystem = null);
++    final (adapter, api, container) = await createHarness();
++    await container.read(launchpadSeenProvider.notifier).reset();
++    await tester.pumpWidget(
++      UncontrolledProviderScope(
++        container: container,
++        child: const MaterialApp(home: AppShell()),
++      ),
++    );
++    await tester.pump();
++    await tester.pump(const Duration(milliseconds: 200));
++    expect(find.byType(LaunchpadView), findsOneWidget);
++
++    // Its answer comes after the requests, which need the pumps below.
++    unawaited(tester.binding.defaultBinaryMessenger.handlePlatformMessage(
++      'memo/desktop',
++      const StandardMethodCodec().encodeMethodCall(const MethodCall('openChat', 'a-1')),
++      (_) {},
++    ));
++    await tester.pump();
++    await tester.pump(const Duration(milliseconds: 200));
++    expect(find.byType(LaunchpadView), findsNothing);
++    expect(container.read(launchpadSeenProvider), isTrue);
++    expect(adapter.requestedPaths, contains('/api/chats/switch'));
++
++    await disposeHarness(tester, api, container);
++  });
++
+   // The backend refuses what these pages show, so a button would lead to an error.
+   const pages = {
+     'model_store': 2,
 diff --git a/frontend/test/widgets/backend_unreachable_view_test.dart b/frontend/test/widgets/backend_unreachable_view_test.dart
 index 33788d92..825bf56f 100644
 --- a/frontend/test/widgets/backend_unreachable_view_test.dart
@@ -1137,6 +1285,40 @@ index 33788d92..825bf56f 100644
      testWidgets(
        'desktop address changes reconnect in place without closing the app',
        (tester) async {
+diff --git a/frontend/test/widgets/engine_strip_test.dart b/frontend/test/widgets/engine_strip_test.dart
+index 16a42f1b..217eb5a4 100644
+--- a/frontend/test/widgets/engine_strip_test.dart
++++ b/frontend/test/widgets/engine_strip_test.dart
+@@ -3,6 +3,8 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:flutter_test/flutter_test.dart';
+ 
+ import 'package:memo_flutter/core/l10n.dart';
++import 'package:memo_flutter/core/system_install.dart';
++import 'package:memo_flutter/core/theme.dart';
+ import 'package:memo_flutter/models/gpu_info.dart';
+ import 'package:memo_flutter/models/local_model.dart';
+ import 'package:memo_flutter/models/orchestra_config.dart';
+@@ -278,6 +280,20 @@ void main() {
+     expect(find.text(L10n.t('engine_memory_stopped')), findsNothing);
+   });
+ 
++  testWidgets('a system that left the memory model out is not warned about', (tester) async {
++    debugPartOfSystem = true;
++    addTearDown(() => debugPartOfSystem = null);
++    await _pumpEngineStrip(
++      tester,
++      overrides: baseline(memoryEnabled: true, localModels: const []),
++    );
++    await tester.pumpAndSettle();
++
++    expect(find.text(L10n.t('engine_memory_missing')), findsNothing);
++    final said = tester.widget<Text>(find.text(L10n.t('engine_memory_stopped')));
++    expect(said.style!.color, isNot(MemoTheme.warningOrange));
++  });
++
+   testWidgets(
+       'says that memory searches by keyword only (not "no model") when an '
+       'embedding model exists but just isn\'t running', (tester) async {
 diff --git a/frontend/test/widgets/setup_wizard_test.dart b/frontend/test/widgets/setup_wizard_test.dart
 index 66793952..e134c9aa 100644
 --- a/frontend/test/widgets/setup_wizard_test.dart

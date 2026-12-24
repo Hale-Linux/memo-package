@@ -8,19 +8,29 @@ names, in the steps, in the history and in the question for permission.
 The steps now also name what is changed (the service, the app) and never
 the name of the action.
 ---
- frontend/lib/core/l10n.dart                   | 26 +++++++++++++++++++
+ frontend/lib/core/l10n.dart                   | 28 +++++++++++++++++++
  frontend/lib/models/agent_timeline.dart       |  4 +++
- frontend/lib/utils/tool_names.dart            |  6 +++++
+ frontend/lib/utils/tool_names.dart            |  6 ++++
+ .../lib/widgets/agent/agent_timeline.dart     | 15 ++++++++--
  frontend/lib/widgets/stream_progress.dart     |  7 +++++
  frontend/test/models/agent_timeline_test.dart | 14 +++++++++-
- .../communication_tool_names_test.dart        |  6 +++++
- 6 files changed, 62 insertions(+), 1 deletion(-)
+ .../chat_message_list_tool_timeline_test.dart | 20 +++++++++++++
+ .../communication_tool_names_test.dart        |  6 ++++
+ 8 files changed, 96 insertions(+), 4 deletions(-)
 
 diff --git a/frontend/lib/core/l10n.dart b/frontend/lib/core/l10n.dart
-index f6472eb0..11e63c7c 100644
+index f6472eb0..5c87fb1e 100644
 --- a/frontend/lib/core/l10n.dart
 +++ b/frontend/lib/core/l10n.dart
-@@ -699,6 +699,7 @@ class L10n {
+@@ -688,6 +688,7 @@ class L10n {
+     'suggest_agent_docs_hint': 'README ve kullanım notları',
+     'suggest_agent_docs_starter': 'Bu proje için anlaşılır bir README yaz: ne işe yarar, nasıl kurulur, nasıl çalıştırılır.',
+     'agent_ran_many': '\${n} komut çalıştırdı',
++    'agent_system_many': 'Sistemde \${n} adım attı',
+     'agent_group_errors': '\${n} hata',
+     'thinking_show': 'Düşünmeyi göster',
+     'thinking_hide': 'Düşünmeyi gizle',
+@@ -699,6 +700,7 @@ class L10n {
      'tool_label_message': 'Mesaj',
      'tool_label_message_search': 'Mesaj arama',
      'tool_label_generic': 'Araç',
@@ -28,7 +38,7 @@ index f6472eb0..11e63c7c 100644
      'progress_thinking': 'Model düşünüyor',
      'progress_writing': 'Yazıyor',
      'progress_running_tool': '\${tool} çalışıyor',
-@@ -3874,6 +3875,18 @@ class L10n {
+@@ -3874,6 +3876,18 @@ class L10n {
      'tool_list_directory_desc': 'Klasör içeriğini listeler',
      'tool_run_command': 'Komut Çalıştır',
      'tool_run_command_desc': 'Sistemde komut çalıştırır',
@@ -47,7 +57,15 @@ index f6472eb0..11e63c7c 100644
      'tool_open_app': 'Uygulama Aç',
      'tool_open_app_desc': 'Bilgisayarda bir uygulama veya tarayıcı başlatır',
      'tool_browser_navigate': 'Tarayıcıda Sayfa Aç',
-@@ -4825,6 +4838,7 @@ class L10n {
+@@ -4814,6 +4828,7 @@ class L10n {
+     'suggest_agent_docs_hint': 'README and usage notes',
+     'suggest_agent_docs_starter': 'Write a clear README for this project: what it does, how to install it, how to run it.',
+     'agent_ran_many': 'Ran \${n} commands',
++    'agent_system_many': 'Took \${n} steps on the system',
+     'agent_group_errors': '\${n} failed',
+     'thinking_show': 'Show thinking',
+     'thinking_hide': 'Hide thinking',
+@@ -4825,6 +4840,7 @@ class L10n {
      'tool_label_message': 'Message',
      'tool_label_message_search': 'Message search',
      'tool_label_generic': 'Tool',
@@ -55,7 +73,7 @@ index f6472eb0..11e63c7c 100644
      'progress_thinking': 'The model is thinking',
      'progress_writing': 'Writing',
      'progress_running_tool': 'Running \${tool}',
-@@ -7961,6 +7975,18 @@ class L10n {
+@@ -7961,6 +7977,18 @@ class L10n {
      'tool_list_directory_desc': 'Lists folder contents',
      'tool_run_command': 'Run Command',
      'tool_run_command_desc': 'Runs a system command',
@@ -106,6 +124,32 @@ index c26e5bc9..bad90044 100644
    };
  
    static String displayName(String? toolName) {
+diff --git a/frontend/lib/widgets/agent/agent_timeline.dart b/frontend/lib/widgets/agent/agent_timeline.dart
+index 06c43109..a25c3128 100644
+--- a/frontend/lib/widgets/agent/agent_timeline.dart
++++ b/frontend/lib/widgets/agent/agent_timeline.dart
+@@ -178,9 +178,18 @@ class _ToolGroupTile extends StatelessWidget {
+           : '${L10n.t('agent_status_running', {'tool': label})} $what';
+     }
+     final n = group.calls.length;
+-    final base = n == 1
+-        ? L10n.t('agent_ran_one')
+-        : L10n.t('agent_ran_many', {'n': '$n'});
++    final one = group.calls.first;
++    final String base;
++    if (group.calls.every((c) => c.tool.startsWith('sys_'))) {
++      // What the system did for Memo is no command: say what it was about.
++      base = n > 1
++          ? L10n.t('agent_system_many', {'n': '$n'})
++          : [toolLabel(one.tool), one.summary].where((s) => s.isNotEmpty).join(' · ');
++    } else {
++      base = n == 1
++          ? L10n.t('agent_ran_one')
++          : L10n.t('agent_ran_many', {'n': '$n'});
++    }
+     final errors = group.errorCount;
+     return errors > 0
+         ? '$base · ${L10n.t('agent_group_errors', {'n': '$errors'})}'
 diff --git a/frontend/lib/widgets/stream_progress.dart b/frontend/lib/widgets/stream_progress.dart
 index 2f5b3261..c02e65e0 100644
 --- a/frontend/lib/widgets/stream_progress.dart
@@ -164,6 +208,37 @@ index 0ccf637c..bd63e083 100644
        expect(toolArgSummary('use_skill', {'name': 'pair-programming'}), 'pair-programming');
      });
    });
+diff --git a/frontend/test/widgets/chat_message_list_tool_timeline_test.dart b/frontend/test/widgets/chat_message_list_tool_timeline_test.dart
+index 1c83b083..5a31054b 100644
+--- a/frontend/test/widgets/chat_message_list_tool_timeline_test.dart
++++ b/frontend/test/widgets/chat_message_list_tool_timeline_test.dart
+@@ -51,6 +51,26 @@ void main() {
+     expect(find.byIcon(Icons.check_circle_outline), findsOneWidget);
+   });
+ 
++  testWidgets('a step of the system says what it was about and is no command', (tester) async {
++    AgentEvent step(String type, String unit) =>
++        AgentEvent(type: type, toolName: 'sys_systemd_manage', args: {'action': 'restart', 'unit': unit});
++    await tester.pumpWidget(harness([
++      step('tool_executing', 'cups.service'),
++      step('tool_result', 'cups.service'),
++    ]));
++    await tester.pumpAndSettle();
++    expect(header('${L10n.t('tool_sys_systemd_manage')} · cups.service'), findsOneWidget);
++
++    await tester.pumpWidget(harness([
++      for (final unit in ['cups.service', 'bluetooth.service']) ...[
++        step('tool_executing', unit),
++        step('tool_result', unit),
++      ],
++    ]));
++    await tester.pumpAndSettle();
++    expect(header(L10n.t('agent_system_many', {'n': '2'})), findsOneWidget);
++  });
++
+   testWidgets('two paired, both-erroring calls are two rows (not four) and both read as errors',
+       (tester) async {
+     await tester.pumpWidget(harness(const [
 diff --git a/frontend/test/widgets/communication_tool_names_test.dart b/frontend/test/widgets/communication_tool_names_test.dart
 index 80403d39..732124b6 100644
 --- a/frontend/test/widgets/communication_tool_names_test.dart

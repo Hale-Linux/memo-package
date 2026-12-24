@@ -1,0 +1,873 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 03:53:31 +0300
+Subject: [PATCH] feat(system): reminders reach the person while the window is
+ closed
+
+Memo's window says what is due and puts it on the desktop when the person
+looks elsewhere. The Memo of an operating system goes on working after its
+window was closed, and then nobody said it: a reminder came and went.
+
+Now such a Memo shows a message on the desktop itself while its window is
+closed: for a reminder of the calendar, which can be put off for ten minutes
+or answered there, and for a routine whose result went nowhere else or that
+gave up. A click opens the window. While the window is open it speaks, as
+before, and what was answered in one place disappears in the other.
+
+The connection to the message bus exists only while there is something to
+show. Nothing changes for any other Memo.
+---
+ go.mod                                   |   2 +-
+ internal/app/app.go                      |   1 +
+ internal/app/desktop_notes_linux.go      | 214 +++++++++++++++++++++++
+ internal/app/desktop_notes_linux_test.go | 170 ++++++++++++++++++
+ internal/app/desktop_notes_other.go      |  10 ++
+ internal/bysystem/service.go             |  25 +++
+ internal/deskbus/deskbus.go              | 173 ++++++++++++++++++
+ internal/deskbus/deskbus_test.go         | 174 ++++++++++++++++++
+ 8 files changed, 768 insertions(+), 1 deletion(-)
+ create mode 100644 internal/app/desktop_notes_linux.go
+ create mode 100644 internal/app/desktop_notes_linux_test.go
+ create mode 100644 internal/app/desktop_notes_other.go
+ create mode 100644 internal/deskbus/deskbus.go
+ create mode 100644 internal/deskbus/deskbus_test.go
+
+diff --git a/go.mod b/go.mod
+index f7903b51..2d0f7d34 100644
+--- a/go.mod
++++ b/go.mod
+@@ -9,6 +9,7 @@ require (
+ 	github.com/chromedp/cdproto v0.0.0-20260321001828-e3e3800016bc
+ 	github.com/chromedp/chromedp v0.15.1
+ 	github.com/coder/websocket v1.8.14
++	github.com/godbus/dbus/v5 v5.1.1-0.20230522191255-76236955d466
+ 	github.com/golang-jwt/jwt/v5 v5.3.1
+ 	github.com/google/uuid v1.6.0
+ 	github.com/ledongthuc/pdf v0.0.0-20261209143936-5d80f2d4399e
+@@ -49,7 +50,6 @@ require (
+ 	github.com/go-logr/stdr v1.2.2 // indirect
+ 	github.com/gobwas/httphead v0.1.0 // indirect
+ 	github.com/gobwas/ws v1.5.0 // indirect
+-	github.com/godbus/dbus/v5 v5.1.1-0.20230522191255-76236955d466 // indirect
+ 	github.com/golang/groupcache v0.0.0-20241129210726-2c02b8208cf8 // indirect
+ 	github.com/google/btree v1.1.3 // indirect
+ 	github.com/google/go-cmp v0.7.0 // indirect
+diff --git a/internal/app/app.go b/internal/app/app.go
+index 52d3b58c..ae27cc73 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -842,6 +842,7 @@ func (a *App) Startup(ctx context.Context) {
+ 	// The local chat model of the last session, once it is known who answers.
+ 	goRecover("autoStartLocalModel", a.autoStartLocalModel)
+ 	goRecover("bringChosenModel", a.bringChosenModel)
++	goRecover("followDeskNotes", func() { a.followDeskNotes(a.lifecycle()) })
+ 	// Subscriptions: if a vendor account is already signed in, bring the
+ 	// bundled CLIProxyAPI sidecar up in the background and (re)register its
+ 	// provider with the sidecar's current port/key. Never blocks startup.
+diff --git a/internal/app/desktop_notes_linux.go b/internal/app/desktop_notes_linux.go
+new file mode 100644
+index 00000000..2a3e4327
+--- /dev/null
++++ b/internal/app/desktop_notes_linux.go
+@@ -0,0 +1,214 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"context"
++	"fmt"
++	"time"
++
++	"memo/internal/bysystem"
++	"memo/internal/calendar"
++	"memo/internal/deskbus"
++	"memo/internal/logx"
++	"memo/internal/routine"
++)
++
++// Memo's window says what is due, and puts it on the desktop when the person looks
++// elsewhere (frontend/lib/core/desktop_alert.dart). The Memo of an operating
++// system goes on working when the window is closed. Then it says it itself.
++
++const (
++	deskNotesEvery = 30 * time.Second
++	deskNotesMost  = 3 // new ones at a time
++	snoozeFor      = 10 * time.Minute
++)
++
++type deskNote struct {
++	key string // what it is about, so that it is said once
++	deskbus.Message
++}
++
++// desk is the part of deskbus.Desktop used here.
++type desk interface {
++	Connected() bool
++	Running(name string) bool
++	Show(ctx context.Context, m deskbus.Message) (uint32, error)
++	Take(id uint32)
++	Close()
++}
++
++func (a *App) followDeskNotes(ctx context.Context) {
++	if !bysystem.Installed() {
++		return
++	}
++	n := deskNotes{told: map[string]uint32{}, connect: func() (desk, error) {
++		return deskbus.Connect(deskbus.Program{Name: "Memo", Icon: "memo", Entry: bysystem.Window})
++	}}
++	defer n.leave()
++	for {
++		n.tell(ctx, a.dueDeskNotes())
++		select {
++		case <-ctx.Done():
++			return
++		case <-time.After(deskNotesEvery):
++		}
++	}
++}
++
++type deskNotes struct {
++	connect func() (desk, error)
++	desk    desk              // nil while there is nothing to say
++	told    map[string]uint32 // the number of the message, 0 when the window said it
++	broken  bool
++}
++
++// tell shows what is new in due and takes away what was answered elsewhere.
++func (n *deskNotes) tell(ctx context.Context, due []deskNote) {
++	open := map[string]bool{}
++	for _, d := range due {
++		open[d.key] = true
++	}
++	for key, id := range n.told {
++		if !open[key] {
++			if id != 0 && n.desk != nil {
++				n.desk.Take(id)
++			}
++			delete(n.told, key)
++		}
++	}
++	said := 0
++	for _, d := range due {
++		if _, known := n.told[d.key]; known {
++			continue
++		}
++		if said++; said > deskNotesMost {
++			break
++		}
++		id, err := n.say(ctx, d.Message)
++		if err != nil {
++			// The desktop may still be starting: the next round tries again.
++			if !n.broken {
++				logx.Printf("desktop: could not show a message: %v", err)
++			}
++			n.broken = true
++			break
++		}
++		n.told[d.key], n.broken = id, false
++	}
++	if len(n.told) == 0 {
++		n.leave()
++	}
++}
++
++func (n *deskNotes) say(ctx context.Context, m deskbus.Message) (uint32, error) {
++	if n.desk != nil && !n.desk.Connected() {
++		n.leave()
++	}
++	if n.desk == nil {
++		d, err := n.connect()
++		if err != nil {
++			return 0, err
++		}
++		n.desk = d
++	}
++	if n.desk.Running(bysystem.Window) {
++		return 0, nil
++	}
++	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
++	defer cancel()
++	return n.desk.Show(ctx, m)
++}
++
++func (n *deskNotes) leave() {
++	if n.desk != nil {
++		n.desk.Close()
++		n.desk = nil
++	}
++}
++
++// dueDeskNotes is what the window would show on a card now.
++func (a *App) dueDeskNotes() []deskNote {
++	var notes []deskNote
++	if a.calendarStore != nil {
++		due, err := a.CalendarReminders()
++		if err != nil {
++			logx.Printf("desktop: reminders: %v", err)
++		}
++		for _, r := range due {
++			notes = append(notes, a.reminderNote(r))
++		}
++	}
++	for _, r := range a.ListRoutines() {
++		if r.Notice != "" {
++			notes = append(notes, a.routineNote(r))
++		}
++	}
++	return notes
++}
++
++func (a *App) reminderNote(r calendar.DueReminder) deskNote {
++	title := r.Title
++	if title == "" {
++		title = a.t("Hatırlatma", "Reminder")
++	}
++	return deskNote{
++		key: fmt.Sprintf("%s@%d", r.ID, r.StartTime.Unix()), // moved to another time it is another one
++		Message: deskbus.Message{Title: title, Text: a.reminderWhen(r), Stay: true,
++			Choices: []deskbus.Choice{
++				{Key: deskbus.Open},
++				{Key: "later", Label: a.t("10 dk sonra hatırlat", "Remind me in 10 min")},
++				{Key: "done", Label: a.t("Tamam", "OK")},
++			},
++			Chosen: func(key, token string) {
++				var err error
++				switch key {
++				case "later":
++					err = a.AnswerCalendarReminder(r.ID, r.StartTime, snoozeFor)
++				case "done":
++					err = a.AnswerCalendarReminder(r.ID, r.StartTime, 0)
++				default:
++					err = bysystem.OpenWindow(token)
++				}
++				if err != nil {
++					logx.Printf("desktop: reminder: %v", err)
++				}
++			}},
++	}
++}
++
++func (a *App) reminderWhen(r calendar.DueReminder) string {
++	at := r.StartTime.Local().Format("15:04")
++	switch {
++	case r.AllDay:
++		return a.t("Bugün", "Today")
++	case r.MinutesLeft > 0:
++		return fmt.Sprintf(a.t("%d dk sonra · %s", "In %d min · %s"), r.MinutesLeft, at)
++	case r.MinutesLeft > -2:
++		return a.t("Şimdi · ", "Now · ") + at
++	}
++	return a.t("Başladı · ", "Began at ") + at
++}
++
++func (a *App) routineNote(r routine.Routine) deskNote {
++	title, text := a.t("Rutinin hazır: ", "Your routine is ready: "), r.LastGeneratedContent
++	if r.Notice == routine.NoticeFailed {
++		title, text = a.t("Rutin çalışamadı: ", "A routine did not work: "), r.LastError
++	}
++	return deskNote{
++		key: fmt.Sprintf("%s@%d@%s", r.ID, r.LastAttemptAt.Unix(), r.Notice), // the next run is news again
++		Message: deskbus.Message{Title: title + r.Prompt, Text: text,
++			Choices: []deskbus.Choice{{Key: deskbus.Open}, {Key: "done", Label: a.t("Tamam", "OK")}},
++			Chosen: func(key, token string) {
++				var err error
++				if key == "done" {
++					err = a.RoutineNoticeSeen(r.ID)
++				} else {
++					err = bysystem.OpenWindow(token)
++				}
++				if err != nil {
++					logx.Printf("desktop: routine: %v", err)
++				}
++			}},
++	}
++}
+diff --git a/internal/app/desktop_notes_linux_test.go b/internal/app/desktop_notes_linux_test.go
+new file mode 100644
+index 00000000..9ab00e2b
+--- /dev/null
++++ b/internal/app/desktop_notes_linux_test.go
+@@ -0,0 +1,170 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"slices"
++	"testing"
++	"time"
++
++	"memo/internal/calendar"
++	"memo/internal/config"
++	"memo/internal/deskbus"
++	"memo/internal/routine"
++)
++
++// fakeDesk writes down what it is told.
++type fakeDesk struct {
++	log    []string
++	shown  []deskbus.Message
++	window bool
++	gone   bool
++	err    error
++}
++
++func (d *fakeDesk) Connected() bool     { return !d.gone }
++func (d *fakeDesk) Running(string) bool { return d.window }
++func (d *fakeDesk) Take(id uint32)      { d.log = append(d.log, fmt.Sprintf("take %d", id)) }
++func (d *fakeDesk) Close()              { d.log = append(d.log, "leave") }
++func (d *fakeDesk) Show(_ context.Context, m deskbus.Message) (uint32, error) {
++	if d.err != nil {
++		return 0, d.err
++	}
++	d.shown = append(d.shown, m)
++	d.log = append(d.log, "show "+m.Title)
++	return uint32(len(d.shown)), nil
++}
++
++func (d *fakeDesk) told(t *testing.T, want ...string) {
++	t.Helper()
++	if !slices.Equal(d.log, want) {
++		t.Errorf("the desktop was told %q, not %q", d.log, want)
++	}
++	d.log = nil
++}
++
++func TestDeskNotes(t *testing.T) {
++	d, connected := &fakeDesk{}, 0
++	n := deskNotes{told: map[string]uint32{}, connect: func() (desk, error) {
++		connected++
++		d.gone = false
++		return d, nil
++	}}
++	note := func(key string) deskNote { return deskNote{key: key, Message: deskbus.Message{Title: key}} }
++	tell := func(keys ...string) {
++		var due []deskNote
++		for _, k := range keys {
++			due = append(due, note(k))
++		}
++		n.tell(t.Context(), due)
++	}
++
++	tell()
++	if connected != 0 {
++		t.Error("connected although there is nothing to say")
++	}
++	tell("a", "b")
++	d.told(t, "show a", "show b")
++	tell("a", "b")
++	d.told(t)
++	tell("b", "c") // a was answered in the window or on a phone
++	d.told(t, "take 1", "show c")
++	tell("c")
++	d.told(t, "take 2")
++	tell()
++	d.told(t, "take 3", "leave")
++
++	d.window = true // the window says it itself
++	tell("a")
++	d.told(t)
++	d.window = false // and closing it does not repeat it
++	tell("a")
++	d.told(t)
++	tell()
++	d.told(t, "leave")
++
++	d.err = errors.New("nobody shows messages yet")
++	tell("a")
++	d.err = nil
++	d.told(t, "leave")
++	tell("a", "b", "c", "d", "e")
++	d.told(t, "show a", "show b", "show c")
++	d.gone = true
++	tell("a", "b", "c", "d", "e")
++	d.told(t, "leave", "show d", "show e")
++}
++
++func TestDeskNotes_WhatIsDue(t *testing.T) {
++	config.ResetForTests()
++	t.Cleanup(config.ResetForTests)
++	cal, err := calendar.NewStore(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = cal.Close() })
++	routines, err := routine.NewStore(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	a := &App{cfg: &config.AppConfig{}, lifecycleCtx: t.Context(), calendarStore: cal, routineStore: routines}
++	a.cfg.Calendar.ReminderLeadMinutes = 30
++	if notes := a.dueDeskNotes(); len(notes) != 0 {
++		t.Fatalf("%+v", notes)
++	}
++
++	now := time.Now()
++	for title, start := range map[string]time.Time{"Dişçi": now.Add(20*time.Minute + 10*time.Second), "Toplantı": now.Add(3 * time.Hour)} {
++		if _, err := cal.Add(t.Context(), calendar.Event{Title: title, StartTime: start, CreatedAt: now.Add(-time.Hour)}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	r, err := routines.Create(routine.Routine{Prompt: "haberler", Enabled: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := routines.Modify(r.ID, func(r *routine.Routine) {
++		r.Notice, r.LastGeneratedContent = routine.NoticeReady, "Bugün hava güzel."
++	}); err != nil {
++		t.Fatal(err)
++	}
++
++	notes := a.dueDeskNotes()
++	if len(notes) != 2 {
++		t.Fatalf("%+v", notes)
++	}
++	reminder, ready := notes[0], notes[1]
++	if want := "In 20 min · " + now.Add(20*time.Minute+10*time.Second).Format("15:04"); reminder.Title != "Dişçi" || reminder.Text != want || !reminder.Stay {
++		t.Errorf("%+v, not %q", reminder, want)
++	}
++	if ready.Title != "Your routine is ready: haberler" || ready.Text != "Bugün hava güzel." || ready.Stay {
++		t.Errorf("%+v", ready)
++	}
++
++	reminder.Chosen("later", "")
++	if notes := a.dueDeskNotes(); len(notes) != 1 {
++		t.Errorf("the reminder is not put off: %+v", notes)
++	}
++	ready.Chosen("done", "")
++	if notes := a.dueDeskNotes(); len(notes) != 0 {
++		t.Errorf("the routine is not answered: %+v", notes)
++	}
++}
++
++func TestReminderWhen(t *testing.T) {
++	a := &App{cfg: &config.AppConfig{}}
++	at := time.Date(2026, 12, 24, 9, 5, 0, 0, time.Local)
++	for want, r := range map[string]calendar.DueReminder{
++		"In 5 min · 09:05": {MinutesLeft: 5},
++		"Now · 09:05":      {MinutesLeft: -1},
++		"Began at 09:05":   {MinutesLeft: -2},
++		"Today":            {Event: calendar.Event{AllDay: true}, MinutesLeft: -300},
++	} {
++		r.StartTime = at
++		if got := a.reminderWhen(r); got != want {
++			t.Errorf("%q, not %q", got, want)
++		}
++	}
++}
+diff --git a/internal/app/desktop_notes_other.go b/internal/app/desktop_notes_other.go
+new file mode 100644
+index 00000000..5d1d5573
+--- /dev/null
++++ b/internal/app/desktop_notes_other.go
+@@ -0,0 +1,10 @@
++//go:build !linux
++
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import "context"
++
++// followDeskNotes is for the Memo of an operating system, which exists on Linux.
++func (a *App) followDeskNotes(context.Context) {}
+diff --git a/internal/bysystem/service.go b/internal/bysystem/service.go
+index 79c38c4a..16469d03 100644
+--- a/internal/bysystem/service.go
++++ b/internal/bysystem/service.go
+@@ -109,6 +109,31 @@ func notify(state string) {
+ // Service is the unit the system runs the backend as.
+ const Service = "memo.service"
+ 
++// Window is what the desktop knows Memo's window as: its desktop file, and its name
++// on the message bus while it is open (frontend/linux/CMakeLists.txt).
++const Window = "com.memo.memo_flutter"
++
++// OpenWindow shows the window. It becomes a program of its own like any other the
++// person starts, so it stays when the service ends. token brings it to the front.
++func OpenWindow(token string) error {
++	exe, err := os.Executable()
++	if err != nil {
++		return err
++	}
++	args := []string{"--user", "--quiet", "--collect", "--slice=app.slice",
++		fmt.Sprintf("--unit=app-%s@%d.service", Window, time.Now().UnixNano())}
++	if token != "" {
++		args = append(args, "--setenv=XDG_ACTIVATION_TOKEN="+token)
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	defer cancel()
++	out, err := exec.CommandContext(ctx, "systemd-run", append(args, "--", exe, "gui")...).CombinedOutput()
++	if err != nil {
++		return fmt.Errorf("systemd-run: %w %s", err, strings.TrimSpace(string(out)))
++	}
++	return nil
++}
++
+ // StartService starts the backend as the service of the session and waits until
+ // it answers. An error means that this session has no such service.
+ func StartService() error {
+diff --git a/internal/deskbus/deskbus.go b/internal/deskbus/deskbus.go
+new file mode 100644
+index 00000000..130bf749
+--- /dev/null
++++ b/internal/deskbus/deskbus.go
+@@ -0,0 +1,173 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++// Package deskbus shows messages on the desktop that the person is logged in to,
++// in the way the notification specification of freedesktop.org describes.
++package deskbus
++
++import (
++	"context"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++
++	"github.com/godbus/dbus/v5"
++)
++
++const (
++	service = "org.freedesktop.Notifications"
++	object  = dbus.ObjectPath("/org/freedesktop/Notifications")
++)
++
++// Open is the choice of a click on the message itself.
++const Open = "default"
++
++// Choice is something the person can do about a message.
++type Choice struct{ Key, Label string }
++
++// Message is what the desktop shows.
++type Message struct {
++	Title, Text string // plain text
++	Choices     []Choice
++	Stay        bool // until the person or Take ends it; the desktop decides otherwise
++	// Chosen is called at most once. A window that opens because of the choice
++	// comes to the front with token.
++	Chosen func(key, token string)
++}
++
++// Program is what the desktop knows the sender as.
++type Program struct {
++	Name, Icon string
++	Entry      string // the desktop file without its ending
++}
++
++// Desktop is the connection to it.
++type Desktop struct {
++	conn *dbus.Conn
++	from Program
++
++	mu      sync.Mutex
++	waiting map[uint32]func(key, token string)
++	tokens  map[uint32]string
++}
++
++// Connect reaches the desktop of the session that this program belongs to.
++func Connect(from Program) (*Desktop, error) {
++	address := os.Getenv("DBUS_SESSION_BUS_ADDRESS")
++	if address == "" {
++		dir := os.Getenv("XDG_RUNTIME_DIR")
++		if dir == "" {
++			return nil, errors.New("there is no session")
++		}
++		address = "unix:path=" + filepath.Join(dir, "bus")
++	}
++	conn, err := dbus.Connect(address)
++	if err != nil {
++		return nil, err
++	}
++	d := &Desktop{conn: conn, from: from, waiting: map[uint32]func(string, string){}, tokens: map[uint32]string{}}
++	for _, member := range []string{"ActivationToken", "ActionInvoked", "NotificationClosed"} {
++		if err := conn.AddMatchSignal(dbus.WithMatchSender(service), dbus.WithMatchObjectPath(object),
++			dbus.WithMatchInterface(service), dbus.WithMatchMember(member)); err != nil {
++			_ = conn.Close()
++			return nil, err
++		}
++	}
++	signals := make(chan *dbus.Signal, 16)
++	conn.Signal(signals)
++	go d.hear(signals)
++	return d, nil
++}
++
++// Connected reports whether the desktop is still there.
++func (d *Desktop) Connected() bool { return d.conn.Connected() }
++
++// Close ends the connection. Messages stay, but their choices do nothing.
++func (d *Desktop) Close() { _ = d.conn.Close() }
++
++// Running reports whether a program that has this name on the session bus runs.
++func (d *Desktop) Running(name string) bool {
++	var there bool
++	err := d.conn.BusObject().Call("org.freedesktop.DBus.NameHasOwner", 0, name).Store(&there)
++	return err == nil && there
++}
++
++// Show puts m on the desktop and returns its number for Take.
++func (d *Desktop) Show(ctx context.Context, m Message) (id uint32, err error) {
++	choices := []string{}
++	for _, c := range m.Choices {
++		choices = append(choices, c.Key, c.Label)
++	}
++	expires := int32(-1) // as the desktop likes
++	if m.Stay {
++		expires = 0
++	}
++	// Held until the number is known: the choice may come very soon.
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	err = d.conn.Object(service, object).CallWithContext(ctx, service+".Notify", 0, d.from.Name, uint32(0), d.from.Icon,
++		short(m.Title, 120), markup.Replace(short(m.Text, 300)), choices,
++		map[string]dbus.Variant{"desktop-entry": dbus.MakeVariant(d.from.Entry)}, expires).Store(&id)
++	if err == nil && m.Chosen != nil {
++		d.waiting[id] = m.Chosen
++	}
++	return id, err
++}
++
++// Take removes a message.
++func (d *Desktop) Take(id uint32) {
++	d.forget(id)
++	d.conn.Object(service, object).Call(service+".CloseNotification", dbus.FlagNoReplyExpected, id)
++}
++
++func (d *Desktop) forget(id uint32) (chosen func(key, token string), token string) {
++	d.mu.Lock()
++	defer d.mu.Unlock()
++	chosen, token = d.waiting[id], d.tokens[id]
++	delete(d.waiting, id)
++	delete(d.tokens, id)
++	return chosen, token
++}
++
++// hear ends with the connection.
++func (d *Desktop) hear(signals <-chan *dbus.Signal) {
++	for s := range signals {
++		if len(s.Body) != 2 {
++			continue
++		}
++		id, _ := s.Body[0].(uint32)
++		text, _ := s.Body[1].(string)
++		switch s.Name {
++		case service + ".ActivationToken":
++			d.mu.Lock()
++			if d.waiting[id] != nil {
++				d.tokens[id] = text
++			}
++			d.mu.Unlock()
++		case service + ".ActionInvoked":
++			if chosen, token := d.forget(id); chosen != nil {
++				go chosen(text, token)
++			}
++		case service + ".NotificationClosed":
++			d.forget(id)
++		}
++	}
++}
++
++// markup: a desktop may read tags in the text, and the text may be somebody else's.
++var markup = strings.NewReplacer("&", "&amp;", "<", "&lt;", ">", "&gt;")
++
++// short returns s as one line of at most limit characters that the bus accepts.
++func short(s string, limit int) string {
++	s = strings.Join(strings.Fields(strings.Map(func(r rune) rune {
++		if r == 0 {
++			return -1
++		}
++		return r
++	}, strings.ToValidUTF8(s, "\uFFFD"))), " ")
++	if r := []rune(s); len(r) > limit {
++		return strings.TrimSpace(string(r[:limit-1])) + "…"
++	}
++	return s
++}
+diff --git a/internal/deskbus/deskbus_test.go b/internal/deskbus/deskbus_test.go
+new file mode 100644
+index 00000000..17dde52c
+--- /dev/null
++++ b/internal/deskbus/deskbus_test.go
+@@ -0,0 +1,174 @@
++//go:build linux
++
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package deskbus
++
++import (
++	"bufio"
++	"os/exec"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/godbus/dbus/v5"
++)
++
++// server shows messages the way a desktop does.
++type server struct {
++	conn  *dbus.Conn
++	shown chan shown
++	taken chan uint32
++}
++
++type shown struct {
++	app, icon, title, text string
++	actions                []string
++	entry                  any
++	expires                int32
++}
++
++func (s *server) Notify(app string, _ uint32, icon, title, text string, actions []string, hints map[string]dbus.Variant, expires int32) (uint32, *dbus.Error) {
++	s.shown <- shown{app, icon, title, text, actions, hints["desktop-entry"].Value(), expires}
++	return 7, nil
++}
++
++func (s *server) CloseNotification(id uint32) *dbus.Error {
++	s.taken <- id
++	return nil
++}
++
++func (s *server) emit(t *testing.T, member string, values ...any) {
++	t.Helper()
++	if err := s.conn.Emit(object, service+"."+member, values...); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// session starts a message bus of its own with a desktop on it.
++func session(t *testing.T) *server {
++	t.Helper()
++	bus, err := exec.LookPath("dbus-daemon")
++	if err != nil {
++		t.Skip("needs dbus-daemon")
++	}
++	cmd := exec.Command(bus, "--session", "--nofork", "--print-address")
++	out, err := cmd.StdoutPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := cmd.Start(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
++	address, err := bufio.NewReader(out).ReadString('\n')
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("DBUS_SESSION_BUS_ADDRESS", strings.TrimSpace(address))
++
++	conn, err := dbus.Connect(strings.TrimSpace(address))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++	s := &server{conn: conn, shown: make(chan shown, 4), taken: make(chan uint32, 4)}
++	if err := conn.Export(s, object, service); err != nil {
++		t.Fatal(err)
++	}
++	if reply, err := conn.RequestName(service, dbus.NameFlagDoNotQueue); err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
++		t.Fatal(reply, err)
++	}
++	return s
++}
++
++func receive[T any](t *testing.T, what string, c <-chan T) T {
++	t.Helper()
++	select {
++	case v := <-c:
++		return v
++	case <-time.After(5 * time.Second):
++		t.Fatalf("no %s", what)
++	}
++	panic("unreachable")
++}
++
++func TestDesktop(t *testing.T) {
++	s := session(t)
++	d, err := Connect(Program{Name: "Memo", Icon: "memo", Entry: "org.example.Memo"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer d.Close()
++
++	type choice struct{ key, token string }
++	chosen := make(chan choice, 4)
++	id, err := d.Show(t.Context(), Message{Title: "Dişçi\nrandevusu", Text: "<b>30</b> dk & sonra", Stay: true,
++		Choices: []Choice{{Key: Open}, {"done", "Tamam"}}, Chosen: func(key, token string) { chosen <- choice{key, token} }})
++	if err != nil || id != 7 {
++		t.Fatal(id, err)
++	}
++	got := receive(t, "message", s.shown)
++	if got.app != "Memo" || got.icon != "memo" || got.entry != "org.example.Memo" || got.title != "Dişçi randevusu" ||
++		got.text != "&lt;b&gt;30&lt;/b&gt; dk &amp; sonra" || strings.Join(got.actions, "|") != "default||done|Tamam" || got.expires != 0 {
++		t.Errorf("%+v", got)
++	}
++
++	s.emit(t, "ActionInvoked", uint32(8), "done") // somebody else's message
++	s.emit(t, "ActivationToken", uint32(7), "tok")
++	s.emit(t, "ActionInvoked", uint32(7), "default")
++	s.emit(t, "NotificationClosed", uint32(7), uint32(2))
++	s.emit(t, "ActionInvoked", uint32(7), "done")
++	if c := receive(t, "choice", chosen); c != (choice{"default", "tok"}) {
++		t.Errorf("%+v", c)
++	}
++	select {
++	case c := <-chosen:
++		t.Errorf("a second choice: %+v", c)
++	case <-time.After(100 * time.Millisecond):
++	}
++
++	if d.Running("org.example.Memo") {
++		t.Error("a program that does not run")
++	}
++	if _, err := s.conn.RequestName("org.example.Memo", dbus.NameFlagDoNotQueue); err != nil {
++		t.Fatal(err)
++	}
++	if !d.Running("org.example.Memo") {
++		t.Error("a program that runs")
++	}
++
++	d.Take(7)
++	if id := receive(t, "end of the message", s.taken); id != 7 {
++		t.Error(id)
++	}
++	if d.Close(); d.Connected() {
++		t.Error("still connected")
++	}
++}
++
++func TestNoDesktop(t *testing.T) {
++	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
++	for _, dir := range []string{"", t.TempDir()} {
++		t.Setenv("XDG_RUNTIME_DIR", dir)
++		if d, err := Connect(Program{}); err == nil {
++			d.Close()
++			t.Errorf("connected with %q", dir)
++		}
++	}
++}
++
++func TestShort(t *testing.T) {
++	for in, want := range map[string]string{
++		" bir\n\tiki  üç ":  "bir iki üç",
++		"a\x00b\xff":        "ab\uFFFD",
++		"ığüşöçİIĞÜŞÖÇ":     "ığüşöçİIĞ…",
++		"on karakter":       "on karakt…",
++		"tam on kar":        "tam on kar",
++		"dokuz bur aa  bbb": "dokuz bur…",
++	} {
++		if got := short(in, 10); got != want {
++			t.Errorf("%q: %q, not %q", in, got, want)
++		}
++	}
++}

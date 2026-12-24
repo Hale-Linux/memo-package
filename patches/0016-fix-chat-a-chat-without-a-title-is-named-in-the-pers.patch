@@ -1,0 +1,80 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 04:32:30 +0300
+Subject: [PATCH] fix(chat): a chat without a title is named in the person's
+ language
+
+The names Memo gives such a chat are stored in English and were shown that
+way: the first thing in the list of a Turkish window was "New Chat".
+---
+ frontend/lib/models/chat.dart  | 14 ++++++++++++--
+ frontend/test/models_test.dart | 11 +++++++++++
+ 2 files changed, 23 insertions(+), 2 deletions(-)
+
+diff --git a/frontend/lib/models/chat.dart b/frontend/lib/models/chat.dart
+index 9b4be6ac..e05a67d6 100644
+--- a/frontend/lib/models/chat.dart
++++ b/frontend/lib/models/chat.dart
+@@ -1,5 +1,7 @@
+ import 'dart:typed_data';
+ 
++import '../core/l10n.dart';
++
+ /// Chat message model — mirrors Go `sessions.ChatMessage`
+ class ChatMessage {
+   final String role;
+@@ -183,6 +185,14 @@ class StreamChunk {
+       );
+ }
+ 
++/// Memo's own names for a chat without a title are stored in English; the person
++/// reads them in the language of the interface.
++String _chatTitle(Object? stored) => switch (stored) {
++      null || 'New Chat' => L10n.t('new_chat'),
++      'Agent Chat' => L10n.t('agent_chat'),
++      final title => title is String ? title : '',
++    };
++
+ /// Chat session info — mirrors Go `sessions.SessionInfo`
+ class ChatSession {
+   final String id;
+@@ -209,7 +219,7 @@ class ChatSession {
+ 
+   factory ChatSession.fromJson(Map<String, dynamic> json) => ChatSession(
+         id: json['id'] as String? ?? '',
+-        title: json['title'] as String? ?? 'New Chat',
++        title: _chatTitle(json['title']),
+         createdAt: json['created_at'] as String? ?? '',
+         updatedAt: json['updated_at'] as String? ?? '',
+         msgCount: json['msg_count'] as int? ?? 0,
+@@ -239,7 +249,7 @@ class ChatSearchHit {
+ 
+   factory ChatSearchHit.fromJson(Map<String, dynamic> json) => ChatSearchHit(
+         chatId: json['chat_id'] as String? ?? '',
+-        title: json['title'] as String? ?? '',
++        title: _chatTitle(json['title'] ?? ''),
+         updatedAt: json['updated_at'] as String? ?? '',
+         messageIndex: (json['message_index'] as num?)?.toInt() ?? 0,
+         snippet: json['snippet'] as String? ?? '',
+diff --git a/frontend/test/models_test.dart b/frontend/test/models_test.dart
+index ee35dca2..28899a8d 100644
+--- a/frontend/test/models_test.dart
++++ b/frontend/test/models_test.dart
+@@ -229,6 +229,17 @@ void main() {
+       expect(session.msgCount, 0);
+       expect(session.isAgentChat, false);
+     });
++
++    test('a chat without a title is named in the language of the interface', () {
++      final before = L10n.locale;
++      addTearDown(() => L10n.setLocale(before));
++      L10n.setLocale(MemoLocale.tr);
++      String titleOf(String stored) => ChatSession.fromJson({'id': 'x', 'title': stored}).title;
++      expect(titleOf('New Chat'), 'Yeni Sohbet');
++      expect(titleOf('Agent Chat'), 'Ajan Sohbeti');
++      expect(titleOf('Yazıcı'), 'Yazıcı');
++      expect(ChatSearchHit.fromJson({'title': 'New Chat'}).title, 'Yeni Sohbet');
++    });
+   });
+ 
+   group('AgentEvent', () {

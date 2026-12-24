@@ -1,0 +1,100 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 03:57:13 +0300
+Subject: [PATCH] fix(models): the effort chosen for a local model holds for
+ turns with tools
+
+The effort menu of the chat was obeyed only by a plain answer of the model
+on this computer. As soon as tools were offered, which is what most turns
+do, the setting was left out and a model that thinks first always did. On a
+computer without a graphics card that is a wait of minutes.
+---
+ internal/app/auto_route.go       |  4 ++--
+ internal/app/llm.go              | 10 ++++++----
+ internal/app/local_model_test.go | 23 +++++++++++++++++++++++
+ 3 files changed, 31 insertions(+), 6 deletions(-)
+
+diff --git a/internal/app/auto_route.go b/internal/app/auto_route.go
+index 59073f4d..68e96fff 100644
+--- a/internal/app/auto_route.go
++++ b/internal/app/auto_route.go
+@@ -183,7 +183,7 @@ func (a *App) autoRouteCandidates(ctx context.Context) []routeCandidate {
+ 	if a.llamaServer != nil && a.llamaServer.IsRunning() {
+ 		status := a.llamaServer.GetStatus()
+ 		loaded = status.ModelPath
+-		cfg := provider.ProviderConfig{Type: provider.ProviderLlamaCPP, Name: "local", Model: status.ModelName, Enabled: true, BaseURL: a.llamaServer.GetBaseURL(), ContextTokens: a.localContextWindow()}
++		cfg := provider.ProviderConfig{Type: provider.ProviderLlamaCPP, Name: "local", Model: status.ModelName, Enabled: true, BaseURL: a.llamaServer.GetBaseURL(), ContextTokens: a.localContextWindow(), EffortLevel: localCfg.EffortLevel}
+ 		out = append(out, routeCandidate{cfg: cfg, window: cfg.ContextTokens})
+ 	}
+ 	if a.modelStore != nil {
+@@ -210,7 +210,7 @@ func (a *App) autoRouteCandidates(ctx context.Context) []routeCandidate {
+ 				window = m.MaxContext
+ 			}
+ 			v := m.SupportsTools
+-			out = append(out, routeCandidate{cfg: provider.ProviderConfig{Type: provider.ProviderLlamaCPP, Name: "local", Model: m.Filename, Enabled: true, ContextTokens: window}, window: window, code: m.SupportsCode, vision: m.SupportsVision, tools: &v, localPath: m.Path})
++			out = append(out, routeCandidate{cfg: provider.ProviderConfig{Type: provider.ProviderLlamaCPP, Name: "local", Model: m.Filename, Enabled: true, ContextTokens: window, EffortLevel: localCfg.EffortLevel}, window: window, code: m.SupportsCode, vision: m.SupportsVision, tools: &v, localPath: m.Path})
+ 		}
+ 	}
+ 	return out
+diff --git a/internal/app/llm.go b/internal/app/llm.go
+index d1978f68..e5b2cbd1 100644
+--- a/internal/app/llm.go
++++ b/internal/app/llm.go
+@@ -264,9 +264,8 @@ func (a *App) ensureProviderRouter() (router *provider.Router, activeName string
+ }
+ 
+ // resolveAgentProvider returns the provider router, model name, and
+-// resolved EffortLevel (see activeProviderEffortLevel's doc comment; empty
+-// for the local llama.cpp fallback, which has no such stored setting) the
+-// agent pipeline should use.
++// resolved EffortLevel (see activeProviderEffortLevel's doc comment; the local
++// model has its own in the settings of the engine) the agent pipeline should use.
+ func (a *App) resolveAgentProvider() (*provider.Router, string, string, error) {
+ 	providerRouter, activeName, providerCfgMgr := a.ensureProviderRouter()
+ 
+@@ -324,7 +323,10 @@ func (a *App) resolveAgentProvider() (*provider.Router, string, string, error) {
+ 			// already budgets against for the *non*-agent chat path.
+ 			ContextTokens: a.llamaServer.CtxSize(),
+ 		}
+-		return provider.NewRouter([]provider.ProviderConfig{cfg}), modelName, "", nil
++		a.cfgMu.RLock()
++		effortLevel := a.cfg.Llama.EffortLevel
++		a.cfgMu.RUnlock()
++		return provider.NewRouter([]provider.ProviderConfig{cfg}), modelName, effortLevel, nil
+ 	}
+ 
+ 	return nil, "", "", errors.New(a.t("Agent modu için bir API sağlayıcısı seçin ya da yerel bir model başlatın (Modeller bölümünden).", "Select an API provider for Agent mode or start a local model (from the Models section)."))
+diff --git a/internal/app/local_model_test.go b/internal/app/local_model_test.go
+index afeba01d..6e3b142d 100644
+--- a/internal/app/local_model_test.go
++++ b/internal/app/local_model_test.go
+@@ -349,6 +349,29 @@ func TestStopLocalModel_EndsALoadAndIsRemembered(t *testing.T) {
+ 	}
+ }
+ 
++// The effort chosen for the model on this computer holds for a turn with tools too:
++// before, the model thought first however the menu of the chat was set.
++func TestLocalModel_EffortReachesATurnWithTools(t *testing.T) {
++	a, dir := newLocalModelApp(t)
++	if err := a.StartLocalModel(addModel(t, dir, "chat.gguf"), 0, 0, -1); err != nil {
++		t.Fatal(err)
++	}
++	a.cfg.Llama.EffortLevel = "none"
++	if _, _, effort, err := a.resolveAgentProvider(); err != nil || effort != "none" {
++		t.Errorf("effort = %q, %v", effort, err)
++	}
++	addModel(t, dir, "other.gguf")
++	candidates := a.autoRouteCandidates(t.Context())
++	if len(candidates) != 2 {
++		t.Fatalf("candidates = %+v", candidates)
++	}
++	for _, c := range candidates {
++		if c.cfg.EffortLevel != "none" {
++			t.Errorf("%s: effort = %q", c.cfg.Model, c.cfg.EffortLevel)
++		}
++	}
++}
++
+ func TestAutoStartLocalModel(t *testing.T) {
+ 	a, dir := newLocalModelApp(t)
+ 	chat := addModel(t, dir, "chat.gguf")

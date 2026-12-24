@@ -26,14 +26,14 @@ size of the package Memo publishes.
  cli_setup_test.go                      |  37 +++
  internal/app/app.go                    |   1 +
  internal/app/chosen_model.go           | 158 +++++++++++
- internal/app/engine_install.go         |  29 ++-
- internal/app/first_setup.go            | 345 +++++++++++++++++++++++++
- internal/app/first_setup_test.go       | 285 ++++++++++++++++++++
+ internal/app/engine_install.go         |  29 +-
+ internal/app/first_setup.go            | 361 +++++++++++++++++++++++++
+ internal/app/first_setup_test.go       | 309 +++++++++++++++++++++
  internal/app/local_model.go            |   6 +-
  internal/llama/gpu.go                  |   3 +
  internal/webserver/handlers_flutter.go |  51 ++--
  main.go                                |   5 +
- 12 files changed, 983 insertions(+), 33 deletions(-)
+ 12 files changed, 1023 insertions(+), 33 deletions(-)
  create mode 100644 cli_setup.go
  create mode 100644 cli_setup_test.go
  create mode 100644 internal/app/chosen_model.go
@@ -443,10 +443,10 @@ index f4f09040..001e0872 100644
  		code, text = "engine_update_running", a.t(
 diff --git a/internal/app/first_setup.go b/internal/app/first_setup.go
 new file mode 100644
-index 00000000..289db305
+index 00000000..21d4ed21
 --- /dev/null
 +++ b/internal/app/first_setup.go
-@@ -0,0 +1,345 @@
+@@ -0,0 +1,361 @@
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
 +package app
@@ -641,16 +641,23 @@ index 00000000..289db305
 +	return &SetupProblem{Code: code, TR: tr, EN: en}
 +}
 +
-+var computerMemoryMB = llama.SystemRAMMb // a test seam
++var (
++	computerMemoryMB   = llama.SystemRAMMb // test seams
++	computerGraphicsMB = func() int { return llama.DetectGPU().VRAM }
++)
 +
-+// modelForThisComputer is the largest model whose computers have no more memory
-+// than this one, else the smallest there is.
++// graphicsCardMB is the least memory of a graphics card that carries a model. Less
++// is the slice of main memory that the graphics of a processor reserve.
++const graphicsCardMB = 2048
++
++// modelForThisComputer is the largest model that this computer's memory carries, ""
++// when there is none. A computer that does not tell its memory gets the smallest.
 +func (c SetupCatalogue) modelForThisComputer() string {
 +	memory := computerMemoryMB()
 +	best := SetupModel{}
 +	for _, m := range c.Models {
-+		switch fits, bestFits := m.MemoryMB <= memory, best.MemoryMB <= memory; {
-+		case best.ID == "", fits && !bestFits, fits == bestFits && fits == (m.Bytes > best.Bytes):
++		switch {
++		case memory <= 0 && (best.ID == "" || m.Bytes < best.Bytes), m.MemoryMB <= memory && m.Bytes > best.Bytes:
 +			best = m
 +		}
 +	}
@@ -659,7 +666,10 @@ index 00000000..289db305
 +
 +func (s *firstSetup) prepareLocal(c SetupCatalogue, id string) error {
 +	if id == "" {
-+		id = c.modelForThisComputer()
++		if id = c.modelForThisComputer(); id == "" {
++			return &SetupProblem{"too_small", "Bu bilgisayarın belleği, burada çalışacak bir modele yetmiyor.",
++				"This computer does not have enough memory to run a model itself."}
++		}
 +	}
 +	for _, m := range c.Models {
 +		if m.ID == id && m.Repo != "" && m.File != "" {
@@ -696,6 +706,12 @@ index 00000000..289db305
 +			return err
 +		}
 +		cfg.ActiveProvider = ""
++		if computerGraphicsMB() < graphicsCardMB {
++			// A processor alone writes ten words or so a second. A model that thinks
++			// first would leave the person waiting for a minute or more; the chat has a
++			// menu to turn it on.
++			cfg.Llama.EffortLevel = "none"
++		}
 +	}
 +	if language != "" {
 +		cfg.Identity.UILanguage = language
@@ -794,10 +810,10 @@ index 00000000..289db305
 +}
 diff --git a/internal/app/first_setup_test.go b/internal/app/first_setup_test.go
 new file mode 100644
-index 00000000..cc7ab661
+index 00000000..bd98de8d
 --- /dev/null
 +++ b/internal/app/first_setup_test.go
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,309 @@
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
 +package app
@@ -975,6 +991,8 @@ index 00000000..cc7ab661
 +
 +func TestSetUp_LocalModel(t *testing.T) {
 +	c := setupHome(t)
++	defer func(was func() int) { computerGraphicsMB = was }(computerGraphicsMB)
++	computerGraphicsMB = func() int { return 512 }
 +	res := SetUp(context.Background(), c, SetupChoice{Mode: "local", Model: "small"})
 +	if !res.OK || res.Provider != "local" || res.Model != "small" {
 +		t.Fatalf("result = %+v", res)
@@ -985,17 +1003,39 @@ index 00000000..cc7ab661
 +	if st := SetupStatus(c); !st.Configured || st.Mode != "local" || st.Model != "small" {
 +		t.Errorf("status = %+v", st)
 +	}
++	if cfg, err := config.Load(config.ConfigFilePath()); err != nil || cfg.Llama.EffortLevel != "none" {
++		t.Errorf("a processor alone thinks before it answers: %q (%v)", cfg.Llama.EffortLevel, err)
++	}
++}
++
++// A graphics card is fast enough for a model that thinks first.
++func TestSetUp_LocalModelThinksOnAGraphicsCard(t *testing.T) {
++	c := setupHome(t)
++	defer func(was func() int) { computerGraphicsMB = was }(computerGraphicsMB)
++	computerGraphicsMB = func() int { return 8192 }
++	if res := SetUp(context.Background(), c, SetupChoice{Mode: "local", Model: "small"}); !res.OK {
++		t.Fatalf("result = %+v", res)
++	}
++	if cfg, err := config.Load(config.ConfigFilePath()); err != nil || cfg.Llama.EffortLevel != "" {
++		t.Errorf("effort = %q (%v)", cfg.Llama.EffortLevel, err)
++	}
 +}
 +
 +func TestSetUp_LocalModelForThisComputer(t *testing.T) {
 +	c := setupHome(t)
 +	defer func(was func() int) { computerMemoryMB = was }(computerMemoryMB)
-+	for memory, want := range map[int]string{0: "small", 1900: "small", 3800: "small", 7700: "middle", 14500: "large", 64000: "large"} {
++	for memory, want := range map[int]string{0: "small", 3800: "small", 7700: "middle", 14500: "large", 64000: "large"} {
 +		computerMemoryMB = func() int { return memory }
 +		if res := CheckSetup(context.Background(), c, SetupChoice{Mode: "local"}); !res.OK || res.Model != want {
 +			t.Errorf("%d MB: %+v, want %s", memory, res, want)
 +		}
 +	}
++	computerMemoryMB = func() int { return 1900 }
++	res := SetUp(context.Background(), c, SetupChoice{Mode: "local"})
++	if res.OK || res.Problem == nil || res.Problem.Code != "too_small" {
++		t.Errorf("a computer that carries none of them: %+v (%+v)", res, res.Problem)
++	}
++	untouched(t)
 +}
 +
 +// The setup says which model to start with, the vendor's own list what there is.
