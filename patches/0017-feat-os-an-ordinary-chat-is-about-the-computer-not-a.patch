@@ -11,10 +11,10 @@ system it was on. An ordinary chat now gets the rules of the system, of tool
 calls, of memory and of the calendar; a project folder and a task list keep
 the general ones.
 ---
- internal/app/agent_chat_context_test.go | 27 +++++++++++++++++++++++++
+ internal/app/agent_chat_context_test.go | 27 ++++++++++++++++++++++
  internal/app/chat.go                    |  2 ++
- internal/app/os_prompt.go               | 22 +++++++++++++++++++-
- 3 files changed, 50 insertions(+), 1 deletion(-)
+ internal/app/os_prompt.go               | 30 ++++++++++++++++++++-----
+ 3 files changed, 54 insertions(+), 5 deletions(-)
 
 diff --git a/internal/app/agent_chat_context_test.go b/internal/app/agent_chat_context_test.go
 index f8cbb227..afe5362b 100644
@@ -65,7 +65,7 @@ index 622a168b..dbc5e902 100644
  						messages[i].Content = content + buildAgentSystemPrompt()
  					}
 diff --git a/internal/app/os_prompt.go b/internal/app/os_prompt.go
-index a2c532fe..fbd43a04 100644
+index a2c532fe..ef2a9080 100644
 --- a/internal/app/os_prompt.go
 +++ b/internal/app/os_prompt.go
 @@ -2,7 +2,11 @@
@@ -81,7 +81,20 @@ index a2c532fe..fbd43a04 100644
  
  // osPrompt is what an agent turn has to know when Memo is the assistant of the
  // operating system (Hale). It takes the place of the general rule on telling the
-@@ -20,6 +24,22 @@ const osPrompt = `### This computer runs Hale and you are its assistant
+@@ -11,15 +15,31 @@ import "memo/internal/agent"
+ //
+ // A small window gets this instead of the general agent prompt: that one is about
+ // 3,300 tokens long, half of what such a model can see.
+-const osPrompt = `### This computer runs Hale and you are its assistant
+-- Services and logs, apps, updates, restore points, sound, display, power and the firewall go through the sys_* tools; if you do not see them, load the group "os" or "os_apps" with load_tools. Do not do the same with terminal commands.
+-- /usr is read-only; sudo, dnf and rpm install nothing here. Apps come from Flathub (sys_package_env), developer tools go into a workspace (distrobox_create).
++const osPrompt = `### This computer runs Hale and you look after it
++- Do what is asked yourself and at once, with the sys_* tools: apps, updates, services and logs, restore points, sound, display, power, firewall. If you do not see them, load the group "os" or "os_apps" with load_tools. You know the system, so never ask which one it is, and do not answer with commands to type unless the person asks for them.
++- To install an app call sys_package_env with flatpak_install and its id on Flathub; VLC for example is org.videolan.VLC. sudo, dnf and rpm install nothing here, /usr is read-only. Developer tools go into a workspace (distrobox_create).
+ - What changes the system is approved by the person on the approval screen, which opens with Ctrl+Alt+Shift+Esc, never in this chat. There is no way around it; do not look for one.
+ - The desktop already shows which tool is running, so do not announce it. After each result write one short sentence that says what you found, in the language of the person, then go on.
+-- Look before you change anything, and say plainly what you did and what you could not do.
++- Look before you change anything. Something is done when a tool says so, not before; say plainly what you could not do.
  
  `
  
