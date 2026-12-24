@@ -184,3 +184,104 @@ func TestPatchesFromAnEmptyClone(t *testing.T) {
 		t.Errorf("%d patches of %d are left", len(after), len(before))
 	}
 }
+
+// A release of Hale takes the newest tag like v1.2.3 (image/release/newest.sh), never the branch.
+func TestNewerMemoIsTheNewestTag(t *testing.T) {
+	k := keep(t)
+	k.commit(k.memo, "Better", "Memo <memo@example.org>", "chat.go", lines(map[int]string{12: "better"}))
+	want := k.release("v1.1.0")
+	k.commit(k.memo, "Not ready", "Memo <memo@example.org>", "chat.go", lines(map[int]string{12: "better", 14: "not ready"}))
+	k.release("v1.2.0-test")
+	if out, err := k.script("newer-memo.sh", k.clone, k.memo); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got := k.base(); got != want {
+		t.Errorf("the changes stand on %s, a release takes %s", got, want)
+	}
+	if got := k.changes("v1.1.0"); got != both {
+		t.Errorf("on the newest tag: %s", got)
+	}
+}
+
+func TestNewerMemoWithoutTheChanges(t *testing.T) {
+	k := keep(t)
+	k.commit(k.memo, "Better", "Memo <memo@example.org>", "chat.go", lines(map[int]string{12: "better"}))
+	k.release("v1.1.0")
+	k.commit(k.memo, "Not ready", "Memo <memo@example.org>", "chat.go", lines(map[int]string{12: "better", 14: "not ready"}))
+	k.git(k.memo, "clone", "-q", k.memo, k.clone+"-new")
+	k.clone += "-new"
+	before := k.base()
+	out, err := k.script("newer-memo.sh", k.clone, k.memo)
+	if err == nil {
+		t.Errorf("it takes a clone without the changes: %q", out)
+	}
+	if got := k.base(); got != before {
+		t.Fatalf("it writes %q to patches/BASE", got)
+	}
+	// What it says is what helps.
+	for line := range strings.Lines(out) {
+		if help := strings.TrimSpace(line); strings.HasPrefix(help, "git ") {
+			if out, err := k.command(k.pack, "bash", "-c", help); err != nil {
+				t.Errorf("%s: %v\n%s", help, err, out)
+			}
+		}
+	}
+	if out, err := k.script("newer-memo.sh", k.clone, k.memo); err != nil {
+		t.Fatalf("after what it said: %v\n%s", err, out)
+	}
+	if got := k.changes("v1.1.0"); got != both+", The key" { // the second one for the tests
+		t.Errorf("on the newest tag: %s", got)
+	}
+}
+
+// Somebody solves a conflict by hand, and before the script runs again there is a still newer Memo.
+func TestNewerMemoAfterAConflict(t *testing.T) {
+	k := keep(t)
+	before := k.base()
+	k.commit(k.memo, "Another line 3", "Memo <memo@example.org>", "chat.go", lines(map[int]string{3: "line 3 of 1.1", 12: "better"}))
+	k.release("v1.1.0")
+	if out, err := k.script("newer-memo.sh", k.clone, k.memo); err == nil {
+		t.Fatalf("a conflict does not stop it: %s", out)
+	}
+	if got := k.base(); got != before {
+		t.Errorf("patches/BASE is %s before the changes stand there", got)
+	}
+	if out, err := k.script("newer-memo.sh", k.clone, k.memo); err == nil {
+		t.Errorf("it goes on over a rebase that is not finished: %s", out)
+	}
+	write(t, filepath.Join(k.clone, "chat.go"), lines(map[int]string{3: "line 3 of 1.1 on the desktop", 12: "better"}), 0o644)
+	k.git(k.clone, "add", "-A")
+	k.git(k.clone, "rebase", "--continue")
+
+	k.commit(k.memo, "Better still", "Memo <memo@example.org>", "chat.go", lines(map[int]string{3: "line 3 of 1.1", 12: "better still"}))
+	want := k.release("v1.2.0")
+	if out, err := k.script("newer-memo.sh", k.clone, k.memo); err != nil {
+		t.Fatalf("Memo's own changes are taken for those of Hale: %v\n%s", err, out)
+	}
+	if got := k.base(); got != want {
+		t.Errorf("patches/BASE is %s, not %s", got, want)
+	}
+	if got := k.changes("v1.2.0"); got != both {
+		t.Errorf("on the newest tag: %s", got)
+	}
+}
+
+// The changes may stand on a commit that has no tag yet.
+func TestNewerMemoNeverGoesBack(t *testing.T) {
+	k := keep(t)
+	k.commit(k.memo, "Soon", "Memo <memo@example.org>", "chat.go", lines(map[int]string{12: "soon"}))
+	soon := k.git(k.memo, "rev-parse", "main")
+	k.git(k.clone, "fetch", "-q", k.memo, "main")
+	k.git(k.clone, "rebase", "-q", "FETCH_HEAD", "main")
+	write(t, filepath.Join(k.pack, "patches/BASE"), "v1.0.0-1-g"+soon[:8]+" "+soon+"\n", 0o644)
+	if out, err := k.script("newer-memo.sh", k.clone, k.memo); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if got := k.base(); !strings.HasSuffix(got, " "+soon) || k.changes(soon) != both {
+		t.Errorf("the changes stand on %s: %s", got, k.changes(soon))
+	}
+	want := k.release("v1.1.0")
+	if out, err := k.script("newer-memo.sh", k.clone, k.memo); err != nil || k.base() != want {
+		t.Errorf("with a tag on the same commit: %s, %v\n%s", k.base(), err, out)
+	}
+}
