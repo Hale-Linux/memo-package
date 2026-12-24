@@ -252,4 +252,9 @@ schema is read from `hale-design schema` when it is needed, by the action `desig
 itself. Memo sends `design_reset` without fields only with `confirmed` `yes`, after the person has said yes in a
 message of their own.
 
+Widgets are three more actions of the same tool: `design_widget_put`, `design_widget_show` and `design_widget_remove`.
+What a model has to know to write one is only read with `design_widget_help`, which Memo answers itself; other
+assistants get the same text. After a put Memo asks `design_widget_show` for up to ten seconds and adds `widget`
+(`state`, `error`) to the answer, and `next` allows two repairs and then has the widget taken back.
+
 `/api/events` belongs to Memo's window: reading it takes the entries away from there.
