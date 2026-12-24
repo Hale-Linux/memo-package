@@ -28,9 +28,6 @@ type subscriptions struct {
 // The program for subscriptions lies where nobody can write, its data in the person's own
 // folder, and the address of the sign-in page comes up. Nobody signs in here.
 func TestSubscriptionPage(t *testing.T) {
-	if _, err := net.LookupHost("auth.openai.com"); err != nil {
-		t.Skip("needs internet")
-	}
 	p := login(t)
 	a, code := p.setup(t, `{"mode":"subscription","service":"codex"}`)
 	if code != 0 || a["pending"] != "sign_in" || a["configured"] != true {
@@ -56,10 +53,14 @@ func TestSubscriptionPage(t *testing.T) {
 		raw, _ := os.ReadFile(filepath.Join(p.home, "opened"))
 		return strings.Contains(string(raw), "xdg-open https://auth.openai.com/")
 	})
-	resp, err := (&http.Client{Timeout: 20 * time.Second}).Get(s.Login.URL)
-	if err != nil {
+	// A name can have an address where nothing can be reached, so the connection decides.
+	if way, err := net.DialTimeout("tcp", "auth.openai.com:443", 5*time.Second); err != nil {
+		t.Logf("not fetched, no internet: %v", err)
+	} else if resp, err := (&http.Client{Timeout: 20 * time.Second}).Get(s.Login.URL); err != nil {
+		_ = way.Close()
 		t.Error(err)
 	} else {
+		_ = way.Close()
 		page, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		_ = resp.Body.Close()
 		t.Logf("the page answers %s with %d bytes", resp.Status, len(page))
