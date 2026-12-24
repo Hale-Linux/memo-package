@@ -41,11 +41,12 @@ release:
 	cd updater && $(GO) run ./cmd/memo-release -memo "$(CURDIR)/build/root/usr/lib/memo" -key "$(abspath $(KEY))" \
 	  -url "$(URL)" -out "$(abspath $(OUT))" -arch "$$($(GO) env GOARCH)" -hale $(HALE)
 
-# Writes the changes in a copy of Memo (branch main, on top of patches/BASE) to patches/.
+# Writes the changes in a copy of Memo (branch main, on top of patches/BASE) to patches/. The
+# README says how to make such a copy.
 patches:
 	scripts/patches.sh "$(MEMO_SRC)"
 
-# Moves the copy of Memo and patches/ to the newest Memo of MEMO_GIT.
+# Moves the copy of Memo and patches/ to the newest tag of MEMO_GIT.
 newer-memo:
 	scripts/newer-memo.sh "$(MEMO_SRC)" "$(MEMO_GIT)"
 	@$(MAKE) --no-print-directory patches

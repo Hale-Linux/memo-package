@@ -136,7 +136,7 @@ func TestAgentsWithoutAModel(t *testing.T) {
 			"clientInfo": map[string]string{"name": "Memo", "version": "1"}})
 		_ = agent.in.Encode(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
 		tools, _ := json.Marshal(agent.ask("tools/list", map[string]any{}))
-		for _, want := range []string{"memory_search", "web_search", "get_calendar_events", "sys_systemd_manage"} {
+		for _, want := range []string{"memory_search", "memory_save", "web_search", "get_calendar_events", "sys_systemd_manage"} {
 			if !strings.Contains(string(tools), `"`+want+`"`) {
 				t.Errorf("the agent does not see %s", want)
 			}

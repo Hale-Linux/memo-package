@@ -6,7 +6,7 @@ the changes are kept here as patches.
 
 | Path | What |
 |---|---|
-| `patches/` | the changes to Memo, in order, made for the version in `patches/BASE` |
+| `patches/` | the changes to Memo, in order, made for the version in `patches/BASE`; `patches/tests/` those to its tests |
 | `data/setup.json` | the choices of the installer's Memo page: texts, links, models with their sizes |
 | `systemd/`, `share/`, `config/` | user units, launcher, icon, first settings |
 | `tests/` | a pretend model provider and a pretend system service, and the tests that start the packaged Memo against them |
@@ -17,11 +17,31 @@ the changes are kept here as patches.
     make check                 # starts the Memo that was built; no root, no network, no other Memo running
     make install DESTDIR=/path/to/tree PREFIX=/usr
 
-`make build MEMO_SRC=/path/to/memo` takes a folder with the changes in it instead, `make patches
-MEMO_SRC=/path/to/memo` writes its commits back to `patches/`. **A newer Memo:** `make newer-memo
-MEMO_SRC=/path/to/memo` moves the changes in that folder to the newest commit of Memo and writes
-`patches/` and `patches/BASE` anew; then `make build check`. `MEMO_ROOT=/path/to/tree make check` tests
-an installed tree.
+`make build MEMO_SRC=/path/to/memo` takes a folder with the changes in it instead. `MEMO_ROOT=/path/to/tree
+make check` tests an installed tree.
+
+### The changes to Memo
+
+They are worked on as commits on the branch `main` of a copy of Memo that serves nothing else and is never
+pushed. This makes one:
+
+    git clone https://github.com/BugraAkdemir/memo.git ../memo-hale
+    read -r _ commit <patches/BASE
+    git -C ../memo-hale checkout -B main "$commit"
+    git -C ../memo-hale am --3way "$PWD"/patches/*.patch "$PWD"/patches/tests/*.patch
+
+`make patches MEMO_SRC=../memo-hale` writes the commits back. What they change in Memo's tests goes to
+`patches/tests/`: nobody needs it to build Memo, so a test that no longer fits cannot stop a release. Changes
+to Memo's documents are left out, and the sender is always the project.
+
+**A newer Memo:** a release of Hale takes the newest tag of Memo like `v5.3.1` and puts `patches/*.patch` on it.
+As long as they fit there is nothing to do here. When one does not, `make newer-memo MEMO_SRC=../memo-hale` moves
+the changes to that tag and writes `patches/` and `patches/BASE` anew. It stops at a change that no longer fits:
+solve it in the copy, `git rebase --continue`, and run it again. Then `make build check`.
+
+**To keep them fitting**, change as few of Memo's own lines as possible; each one can collide with the next Memo.
+New things go into files of their own, the words of the window into `frontend/lib/core/l10n_system.dart`, imports into
+a declaration of their own below those of Memo. Do not indent, sort or reword what is Memo's.
 
 ## In the image
 
@@ -109,6 +129,9 @@ subscriptions` the page of the settings. Opening a chat with `memo gui --chat ID
 
 ## A newer Memo without a new image
 
+**Not in use.** The published images have neither the key nor the address for it. Their Memo comes with the image,
+and a newer one reaches people as an update of Hale. This is how it works for whoever provides both:
+
 `/usr/libexec/hale/hale-memo-update [--root DIR] [--source URL]` fetches the newest Memo, as root. It reads
 `URL` (a small manifest) and `URL.sig`, checks the signature against `/usr/share/pki/hale/memo.pub` below
 the root, and unpacks into `/var/lib/hale/memo/VERSION`. It prints one JSON object per line:
@@ -122,12 +145,10 @@ the root, and unpacks into `/var/lib/hale/memo/VERSION`. It prints one JSON obje
 At the start of the computer `hale-memo.service` lays the newest good version over `/usr/lib/memo`, so every
 path stays what it was, and the system service recognises Memo as before. A version that does not start is
 given up for the one before it, in the end for the one of the image. `hale-memo-update.timer` looks once a
-day; what it fetches is used from the next start of the computer.
-
-The image enables `hale-memo.service` and `hale-memo-update.timer` (system) and `memo-agents.timer` (user).
+day; what it fetches is used from the next start of the computer. An image that uses this has to enable both.
 
 The address of the manifest is given when the package is built (`make build MEMO_UPDATES=https://…`, `{arch}`
-in it stands for amd64 or arm64); a package built without it reports `no_source`.
+in it stands for amd64 or arm64); a package built without it reports `no_source`, an image without the key `no_key`.
 
     make release KEY=memo.key URL=https://example.org/memo OUT=folder
 
@@ -137,11 +158,12 @@ memo.key -pubout -out memo.pub`.
 
 ## Agents
 
-`memo-agents.timer` looks every minute while somebody is logged in: it fetches the agents chosen in the
-setup from their makers' own installers, and connects each agent that turns up to Memo, with all of its
-tools, once. Whoever disconnects one (`memo mcp uninstall NAME`) is not contradicted. The image enables it
-like `memo.timer`. What an agent that the person started asks of the computer itself goes from its own
-process to the system service, never from Memo.
+`memo-agents.timer` looks every minute while somebody is logged in: it fetches the agents chosen in the setup
+from their makers' own installers, and connects each agent that turns up to Memo, with all of its tools, once.
+They read and write Memo's memory too; what acts for the person, like sending a mail, is asked for each time.
+Whoever disconnects one (`memo mcp uninstall NAME`) is not contradicted. The image enables it like `memo.timer`.
+What an agent that the person started asks of the computer itself goes from its own process to the system
+service, never from Memo.
 
 ### Other assistants in Memo's chats
 
@@ -219,6 +241,7 @@ the job is done (about half a second). To show Memo's window run `memo gui`, for
 | `POST /api/send/stream` `{"message","chat_id"}` | server-sent events, see below. Closing the connection does not stop the work. |
 | `POST /api/send_file/stream` multipart | the same with files: `chat_id`, `message` and **up to 4 parts that are all called `file`**, all of them pictures when there is more than one, 20 MB each. Memo tells `design_palette` where they are, with the number of the picture in `picture`. |
 | `POST /api/chats/stop` `{"chat_id"}` | stops it: `{"stopped"}` |
+| `POST /api/chats/delete` `{"id"}` | deletes the chat and Memo's copies of its pictures and files for good, and stops what is being done in it. With `"forget_memories":true` also what Memo learned in it; without it that stays. |
 | `POST /api/agent/permission` `{"request_id","policy"}` | answers a question Memo asks itself: `allow_once`, `allow_session`, `deny_once` |
 
 Every line of the stream is `data: {"content","thinking","done","error","finish_reason"}`.
