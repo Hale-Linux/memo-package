@@ -285,3 +285,26 @@ func TestNewerMemoNeverGoesBack(t *testing.T) {
 		t.Errorf("with a tag on the same commit: %s, %v\n%s", k.base(), err, out)
 	}
 }
+
+// The window lies where Flutter puts it on this kind of computer.
+func TestBuildLinksTheWindow(t *testing.T) {
+	for machine, folder := range map[string]string{"x86_64": "x64", "aarch64": "arm64"} {
+		pack, src, bin := scripts(t), t.TempDir(), t.TempDir()
+		window := filepath.Join(src, "frontend/build/linux", folder, "release/bundle")
+		write(t, filepath.Join(pack, "updater/go.mod"), "", 0o644)
+		write(t, filepath.Join(src, "version"), "v1.0.0\n", 0o644)
+		write(t, filepath.Join(src, "LICENSE"), "", 0o644)
+		write(t, filepath.Join(src, "scripts/vendor_cliproxy.sh"), "#!/bin/sh\n", 0o755)
+		write(t, filepath.Join(window, "memo_flutter"), "", 0o755)
+		write(t, filepath.Join(bin, "uname"), "#!/bin/sh\necho "+machine+"\n", 0o755)
+		cmd := exec.Command("scripts/build.sh", src)
+		cmd.Dir = pack
+		cmd.Env = append(os.Environ(), "GO=true", "FLUTTER=true", "PATH="+bin+":"+os.Getenv("PATH"))
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Errorf("%s: %v\n%s", machine, err, out)
+		}
+		if _, err := os.Stat(filepath.Join(pack, "build/window/memo_flutter")); err != nil {
+			t.Errorf("%s: %v", machine, err)
+		}
+	}
+}

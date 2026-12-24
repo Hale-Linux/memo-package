@@ -34,12 +34,12 @@ echo "Memo: the window"
 (cd "$src/frontend" && "$FLUTTER" pub get --enforce-lockfile && MEMO_WITHOUT_TRAY=1 "$FLUTTER" build linux --release --no-pub)
 echo "Memo: the program for subscriptions"
 case $(uname -m) in
-  x86_64) proxy=linux/cliproxy ;;
-  aarch64) proxy=linux/cliproxy-arm64 ;;
+  x86_64) proxy=linux/cliproxy window=x64 ;;
+  aarch64) proxy=linux/cliproxy-arm64 window=arm64 ;;
   *) echo "build.sh: no CLIProxyAPI for $(uname -m)" >&2; exit 1 ;;
 esac
 # Fetched and compared with the checksum in Memo's sources (internal/cliproxy/PINNED.txt).
 "$src/scripts/vendor_cliproxy.sh" "$package/build/binaries" "$proxy"
 
-ln -sfn "$src/frontend/build/linux/x64/release/bundle" build/window
+ln -sfn "$src/frontend/build/linux/$window/release/bundle" build/window
 install -m644 "$src/LICENSE" build/LICENSE
