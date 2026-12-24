@@ -1,0 +1,278 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:44:41 +0300
+Subject: [PATCH] Giving up a sign-in stops the fetching of its program
+
+Cancelling only closed the question in the window: the program was fetched and
+installed all the same. Now the agent comes off the list, whoever fetches it
+sees that at once, ends the maker's installer with everything it started and
+removes what it had written. What the person had there before stays.
+
+The list has two writers, so both change it under a lock now; one of them wrote
+back an older list before.
+
+Whether a service brings a program of its own along is said by Memo and no
+longer by a line in setup.json, which was easy to lose.
+---
+ .../widgets/subscription_sign_in_test.dart    |  12 ++
+ internal/app/claude_models_test.go            |  33 ++++
+ internal/app/welcome_test.go                  |  19 +++
+ internal/mcpinstall/wanted_test.go            | 151 ++++++++++++++++++
+ 4 files changed, 215 insertions(+)
+ create mode 100644 internal/mcpinstall/wanted_test.go
+
+diff --git a/frontend/test/widgets/subscription_sign_in_test.dart b/frontend/test/widgets/subscription_sign_in_test.dart
+index a2b2d6ec..ea2c9cfc 100644
+--- a/frontend/test/widgets/subscription_sign_in_test.dart
++++ b/frontend/test/widgets/subscription_sign_in_test.dart
+@@ -160,6 +160,18 @@ void main() {
+     await leave(tester);
+   });
+ 
++  testWidgets('giving up while the program is fetched tells Memo, and asks no more', (tester) async {
++    final memo = _Memo([{'auth_url': '', 'preparing': 'is being fetched'}]);
++    await signIn(tester, memo);
++    expect(find.text(L10n.t('subs_program_coming')), findsOneWidget);
++    await tester.tap(find.text(L10n.t('cancel')));
++    await tester.pump();
++    await tester.pump(const Duration(seconds: 12));
++    expect(memo.asked.map((a) => a['action']), ['login', 'cancel_login']);
++    expect(find.text(L10n.t('subs_program_coming')), findsNothing);
++    await leave(tester);
++  });
++
+   testWidgets('a page that ends with a code asks for that code', (tester) async {
+     final memo = _Memo([{'auth_url': _page}]);
+     memo.login = {'provider': 'claude', 'running': true, 'needs_paste': true, 'paste_code': true};
+diff --git a/internal/app/claude_models_test.go b/internal/app/claude_models_test.go
+index 02aea675..ad866a0c 100644
+--- a/internal/app/claude_models_test.go
++++ b/internal/app/claude_models_test.go
+@@ -4,6 +4,7 @@ package app
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"os"
+ 	"path/filepath"
+ 	"strings"
+@@ -235,3 +236,35 @@ func TestClaude_DoesNotAnswerBeforeTheYes(t *testing.T) {
+ 		t.Errorf("after the yes %q answers", a.GetActiveProvider())
+ 	}
+ }
++
++func TestSignIn_GivingItUpStopsTheFetching(t *testing.T) {
++	a, _, home := assistantHome(t)
++	a.lifecycleCtx = t.Context()
++	onlyClaudeCode(t)
++	if err := wantAgent("opencode"); err != nil { // chosen for itself, not for a sign-in
++		t.Fatal(err)
++	}
++	for _, start := range []func() (string, error){
++		func() (string, error) { return a.startClaudeLogin(cliproxy.ProviderClaude, false) },
++		func() (string, error) { return a.startAssistantLogin("codex", false) },
++	} {
++		var preparing *models.SubscriptionPreparing
++		if _, err := start(); !errors.As(err, &preparing) || len(agentsToFetch(t)) != 2 {
++			t.Fatalf("%v, to fetch: %v", err, agentsToFetch(t))
++		}
++		a.CancelSubscriptionLogin()
++		if got := strings.Join(agentsToFetch(t), " "); got != "opencode" {
++			t.Errorf("after giving up: %s", got)
++		}
++	}
++	// Installed meanwhile: there is nothing to stop.
++	if _, err := a.startAssistantLogin("codex", false); err == nil {
++		t.Fatal("codex is not there yet")
++	}
++	fakeProgram(t, home, "codex", "exit 1\n")
++	_, _ = a.startAssistantLogin("codex", false)
++	a.CancelSubscriptionLogin()
++	if len(agentsToFetch(t)) != 2 {
++		t.Errorf("the list is the business of the one who fetches: %v", agentsToFetch(t))
++	}
++}
+diff --git a/internal/app/welcome_test.go b/internal/app/welcome_test.go
+index 4690526a..a46d42ad 100644
+--- a/internal/app/welcome_test.go
++++ b/internal/app/welcome_test.go
+@@ -198,3 +198,22 @@ func TestWelcome_LeadsToTheSignInOnce(t *testing.T) {
+ 		t.Error("nothing to see there")
+ 	}
+ }
++
++// Whatever the file says: the window has to know that Claude brings a program along.
++func TestWelcome_MarksTheServiceWithAProgramOfItsOwn(t *testing.T) {
++	onlyClaudeCode(t)
++	in := `{"services":[{"id":"codex","name":"ChatGPT"},{"id":"claude","name":"Claude"}],"models":[{"bytes":7000000001}]}`
++	var c struct {
++		Services []struct{ ID, Name, Agent string }
++		Models   []struct{ Bytes int64 }
++	}
++	if err := json.Unmarshal(markOwnPrograms(json.RawMessage(in)), &c); err != nil {
++		t.Fatal(err)
++	}
++	if len(c.Services) != 2 || c.Services[0].Agent != "" || c.Services[1].Agent != "claude-code" || c.Services[1].Name != "Claude" || c.Models[0].Bytes != 7000000001 {
++		t.Errorf("%+v", c)
++	}
++	if got := markOwnPrograms(json.RawMessage("broken")); string(got) != "broken" {
++		t.Errorf("%s", got)
++	}
++}
+diff --git a/internal/mcpinstall/wanted_test.go b/internal/mcpinstall/wanted_test.go
+new file mode 100644
+index 00000000..1cdc4564
+--- /dev/null
++++ b/internal/mcpinstall/wanted_test.go
+@@ -0,0 +1,151 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//go:build !windows
++
++package mcpinstall
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"slices"
++	"strconv"
++	"strings"
++	"syscall"
++	"testing"
++	"time"
++)
++
++// An installer in the middle of its work: half of the program is there, and a child of
++// it goes on.
++const slowInstaller = `#!/bin/bash
++mkdir -p ~/.claude/downloads ~/.local/share/claude/versions ~/.local/bin
++echo half > ~/.claude/downloads/claude-9
++echo half > ~/.local/share/claude/versions/9
++ln -s ~/.local/share/claude/versions/9 ~/.local/bin/claude
++sleep 300 &
++echo $! > ~/child
++wait
++`
++
++func alive(pid int) bool {
++	stat, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat")
++	return err == nil && !strings.Contains(string(stat), ") Z ") && syscall.Kill(pid, 0) == nil
++}
++
++func TestFollow_GivenUpInTheMiddleLeavesNothing(t *testing.T) {
++	old := wantedEvery
++	wantedEvery = 20 * time.Millisecond
++	t.Cleanup(func() { wantedEvery = old })
++	e, m := newEnv(t), &maker{script: slowInstaller}
++	f := newFollower(t, e, m)
++	own := filepath.Join(e.Home, ".claude", "settings.json")
++	if err := os.MkdirAll(filepath.Dir(own), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(own, []byte("{}"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := ChangeWanted(f.Wanted, func([]string) []string { return []string{"claude-code"} }); err != nil {
++		t.Fatal(err)
++	}
++	ended := make(chan error, 1)
++	go func() { ended <- f.Round(context.Background()) }()
++
++	child := 0
++	for end := time.Now().Add(10 * time.Second); child == 0; time.Sleep(10 * time.Millisecond) {
++		raw, _ := os.ReadFile(filepath.Join(e.Home, "child"))
++		child, _ = strconv.Atoi(strings.TrimSpace(string(raw)))
++		if time.Now().After(end) {
++			t.Fatal("the installer never began")
++		}
++	}
++	// Given up, and at the same moment something else is wanted.
++	if err := ChangeWanted(f.Wanted, func([]string) []string { return []string{"unknown"} }); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case err := <-ended:
++		if err != nil {
++			t.Errorf("giving up is no fault: %v", err)
++		}
++	case <-time.After(10 * time.Second):
++		t.Fatal("it went on")
++	}
++	for end := time.Now().Add(3 * time.Second); alive(child) && time.Now().Before(end); {
++		time.Sleep(10 * time.Millisecond)
++	}
++	if alive(child) {
++		t.Error("what the installer started still runs")
++	}
++	for _, path := range []string{".claude/downloads", ".local/share/claude", ".local/bin/claude"} {
++		if _, err := os.Lstat(filepath.Join(e.Home, path)); err == nil {
++			t.Errorf("%s was left", path)
++		}
++	}
++	if _, err := os.Stat(own); err != nil {
++		t.Errorf("a file of the person: %v", err)
++	}
++	var now []string
++	if err := readJSON(f.Wanted, &now); err != nil || !slices.Equal(now, []string{"unknown"}) {
++		t.Errorf("wanted: %v %v", now, err)
++	}
++	if FetchFailed(f.State, "claude-code") || len(e.clients) != 0 {
++		t.Errorf("failed %v, connected %v", FetchFailed(f.State, "claude-code"), e.clients)
++	}
++
++	// Asked for again, it is fetched at once.
++	m.script = goodInstaller
++	if err := ChangeWanted(f.Wanted, func([]string) []string { return []string{"claude-code"} }); err != nil {
++		t.Fatal(err)
++	}
++	if err := f.Round(context.Background()); err != nil || len(e.clients) != 1 {
++		t.Errorf("the second time: %v %v", e.clients, err)
++	}
++}
++
++func TestCleaner_KeepsWhatWasThere(t *testing.T) {
++	e := newEnv(t)
++	f := newFollower(t, e, &maker{})
++	write := func(name string) string {
++		path := filepath.Join(e.Home, name)
++		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
++			t.Fatal(err)
++		}
++		if err := os.WriteFile(path, nil, 0o600); err != nil {
++			t.Fatal(err)
++		}
++		return path
++	}
++	for name, files := range map[string][2]string{
++		"claude-code": {".local/share/claude/versions/1", ".local/share/claude/versions/2"},
++		"codex":       {".codex/packages/standalone/releases/1", ".codex/packages/standalone/releases/.staging.2"},
++		"opencode":    {".opencode/bin/other", ".opencode/bin/opencode"},
++	} {
++		before := write(files[0])
++		clean := f.cleaner(name)
++		after := write(files[1])
++		if err := clean(); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := os.Stat(before); err != nil {
++			t.Errorf("%s: %v", name, err)
++		}
++		if _, err := os.Stat(after); err == nil {
++			t.Errorf("%s: %s was left", name, files[1])
++		}
++	}
++	// A folder that came with the installer and in which something else is by now.
++	if err := os.RemoveAll(filepath.Join(e.Home, ".codex")); err != nil {
++		t.Fatal(err)
++	}
++	clean := f.cleaner("codex")
++	write(".codex/packages/x")
++	auth := write(".codex/auth.json")
++	if err := clean(); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := os.Stat(auth); err != nil {
++		t.Error("the folder went with a file of the person in it")
++	}
++}

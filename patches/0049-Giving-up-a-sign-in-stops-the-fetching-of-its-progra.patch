@@ -1,0 +1,515 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:44:41 +0300
+Subject: [PATCH] Giving up a sign-in stops the fetching of its program
+
+Cancelling only closed the question in the window: the program was fetched and
+installed all the same. Now the agent comes off the list, whoever fetches it
+sees that at once, ends the maker's installer with everything it started and
+removes what it had written. What the person had there before stays.
+
+The list has two writers, so both change it under a lock now; one of them wrote
+back an older list before.
+
+Whether a service brings a program of its own along is said by Memo and no
+longer by a line in setup.json, which was easy to lose.
+---
+ .../lib/widgets/subscriptions/sign_in.dart    |   8 +-
+ internal/app/app.go                           |   1 +
+ internal/app/assistants_signin.go             |   3 +-
+ internal/app/first_subscription.go            |  11 +-
+ internal/app/subs.go                          |   1 +
+ internal/app/subs_claude.go                   |  32 +++--
+ internal/app/welcome.go                       |  33 +++++-
+ internal/mcpinstall/follow.go                 |  28 +++--
+ internal/mcpinstall/proc_unix.go              |  35 ++++++
+ internal/mcpinstall/proc_windows.go           |  13 +++
+ internal/mcpinstall/wanted.go                 | 110 ++++++++++++++++++
+ 11 files changed, 246 insertions(+), 29 deletions(-)
+ create mode 100644 internal/mcpinstall/proc_unix.go
+ create mode 100644 internal/mcpinstall/proc_windows.go
+ create mode 100644 internal/mcpinstall/wanted.go
+
+diff --git a/frontend/lib/widgets/subscriptions/sign_in.dart b/frontend/lib/widgets/subscriptions/sign_in.dart
+index 265237ee..d66e15c9 100644
+--- a/frontend/lib/widgets/subscriptions/sign_in.dart
++++ b/frontend/lib/widgets/subscriptions/sign_in.dart
+@@ -47,6 +47,7 @@ class SubscriptionSignIn extends ChangeNotifier {
+   Timer? _next;
+   int _round = 0; // answers that belong to an earlier attempt are dropped
+   bool _disposed = false;
++  Future<void>? _asking;
+ 
+   /// A phone or a web page may not open one after waiting, and Memo's own computer
+   /// is where the page has to come up then.
+@@ -64,7 +65,7 @@ class SubscriptionSignIn extends ChangeNotifier {
+     noBrowser = false;
+     pasteSent = false;
+     notifyListeners();
+-    await _ask(round, 0);
++    await (_asking = _ask(round, 0));
+   }
+ 
+   bool _over(int round) => _disposed || round != _round;
+@@ -77,7 +78,7 @@ class SubscriptionSignIn extends ChangeNotifier {
+         if (times >= _longestPreparing) return _fail(answer.preparing);
+         preparing = answer.preparing;
+         notifyListeners();
+-        _next = Timer(_retryPreparing, () => _ask(round, times + 1));
++        _next = Timer(_retryPreparing, () => _asking = _ask(round, times + 1));
+         return;
+       }
+       preparing = '';
+@@ -136,8 +137,11 @@ class SubscriptionSignIn extends ChangeNotifier {
+   }
+ 
+   Future<void> cancel() async {
++    final asking = preparing.isEmpty ? null : _asking;
+     _reset();
+     try {
++      // A question that is still on its way would have the program fetched again.
++      await asking?.timeout(const Duration(seconds: 3), onTimeout: () {});
+       await cancelLogin();
+     } catch (e) {
+       debugPrint('sign_in: cancel failed: $e');
+diff --git a/internal/app/app.go b/internal/app/app.go
+index a26188dd..1bab767c 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -418,6 +418,7 @@ type App struct {
+ 	// claudeCode is Claude Code itself, for a Claude subscription (subs_claude.go).
+ 	claudeCode      claudeCodeAccount
+ 	claudeModelList claudeModelList
++	signInFetches   atomic.Pointer[string] // the agent that a sign-in waits for
+ 	// codexLogin signs in to Codex itself (assistants_signin.go).
+ 	codexLogin claudeCodeAccount
+ 	// assistantRuns are the answers that other assistants are giving now.
+diff --git a/internal/app/assistants_signin.go b/internal/app/assistants_signin.go
+index 0ea4e856..341dc077 100644
+--- a/internal/app/assistants_signin.go
++++ b/internal/app/assistants_signin.go
+@@ -25,7 +25,7 @@ func (a *App) startAssistantLogin(id string, open bool) (string, error) {
+ 	}
+ 	path, there := agentcli.Find(o.command)
+ 	if !there {
+-		if err := wantAgent(o.id); err != nil {
++		if err := a.wantForSignIn(o.id); err != nil {
+ 			return "", err
+ 		}
+ 		text := fmt.Sprintf(a.t("%s indirilip kuruluyor. Bu birkaç dakika sürebilir.", "%s is being downloaded and installed. This can take a few minutes."), o.name)
+@@ -35,6 +35,7 @@ func (a *App) startAssistantLogin(id string, open bool) (string, error) {
+ 		}
+ 		return "", &models.SubscriptionPreparing{Text: text}
+ 	}
++	a.signInFetches.Store(nil)
+ 	assistantsChanged() // it may have just been installed
+ 	who := assistantLogin + o.id
+ 	switch o.id {
+diff --git a/internal/app/first_subscription.go b/internal/app/first_subscription.go
+index 582f5bf0..1cb5ef76 100644
+--- a/internal/app/first_subscription.go
++++ b/internal/app/first_subscription.go
+@@ -14,6 +14,7 @@ import (
+ 	"memo/internal/config"
+ 	"memo/internal/fileutil"
+ 	"memo/internal/logx"
++	"memo/internal/mcpinstall"
+ 	"memo/internal/provider"
+ 	"memo/internal/signin"
+ )
+@@ -107,15 +108,7 @@ func (s *firstSetup) saveAgents() error {
+ 	if len(s.agents) == 0 {
+ 		return nil
+ 	}
+-	if err := os.MkdirAll(config.ConfigDir(), 0o700); err != nil {
+-		return err
+-	}
+-	slices.Sort(s.agents)
+-	raw, err := json.Marshal(slices.Compact(s.agents))
+-	if err != nil {
+-		return err
+-	}
+-	return fileutil.AtomicWrite(AgentsToFetchPath(), raw, 0o600)
++	return mcpinstall.ChangeWanted(AgentsToFetchPath(), func([]string) []string { return s.agents })
+ }
+ 
+ // subscriptionStatus fills in a subscription that is used, or that waits for the
+diff --git a/internal/app/subs.go b/internal/app/subs.go
+index a6760d3b..0243ce68 100644
+--- a/internal/app/subs.go
++++ b/internal/app/subs.go
+@@ -342,6 +342,7 @@ func (a *App) awaitSubscriptionLogin(provider string) {
+ 
+ // CancelSubscriptionLogin abandons a sign-in in flight.
+ func (a *App) CancelSubscriptionLogin() {
++	a.giveUpFetch()
+ 	a.claudeCode.cancel()
+ 	a.codexLogin.cancel()
+ 	a.subsManager().CancelLogin()
+diff --git a/internal/app/subs_claude.go b/internal/app/subs_claude.go
+index 904f219f..db77c209 100644
+--- a/internal/app/subs_claude.go
++++ b/internal/app/subs_claude.go
+@@ -23,6 +23,7 @@ import (
+ 	"memo/internal/config"
+ 	"memo/internal/fileutil"
+ 	"memo/internal/logx"
++	"memo/internal/mcpinstall"
+ 	"memo/internal/models"
+ 	"memo/internal/provider"
+ )
+@@ -331,12 +332,13 @@ func firstNonBlank(a, b string) string {
+ func (a *App) startClaudeLogin(who string, open bool) (string, error) {
+ 	claude, ok := agentcli.Find("claude")
+ 	if !ok {
+-		if err := wantAgent("claude-code"); err != nil {
++		if err := a.wantForSignIn("claude-code"); err != nil {
+ 			return "", err
+ 		}
+ 		return "", &models.SubscriptionPreparing{Text: a.t("Claude aboneliği Claude Code ile çalışır ve o şimdi indiriliyor. Birkaç dakika sonra yeniden dene.",
+ 			"A Claude subscription works with Claude Code, which is being fetched now. Try again in a few minutes.")}
+ 	}
++	a.signInFetches.Store(nil)
+ 	if who == cliproxy.ProviderClaude {
+ 		agreeToClaude()
+ 	}
+@@ -367,14 +369,28 @@ func (a *App) showLoginPage(name, url string, err error, open bool) (string, err
+ 
+ // wantAgent adds an agent to those that are fetched in the background.
+ func wantAgent(id string) error {
+-	s := &firstSetup{agents: []string{id}}
+-	if raw, err := os.ReadFile(AgentsToFetchPath()); err == nil {
+-		var waiting []string
+-		if json.Unmarshal(raw, &waiting) == nil {
+-			s.agents = append(s.agents, waiting...)
+-		}
++	return mcpinstall.ChangeWanted(AgentsToFetchPath(), func(waiting []string) []string { return append(waiting, id) })
++}
++
++// wantForSignIn has the program of a sign-in fetched. It is given up with the sign-in.
++func (a *App) wantForSignIn(id string) error {
++	a.signInFetches.Store(&id)
++	return wantAgent(id)
++}
++
++// giveUpFetch stops the fetching of the program that a sign-in waits for, and what is
++// there of it goes (mcpinstall.Follower). One that is there already stays.
++func (a *App) giveUpFetch() {
++	id := a.signInFetches.Swap(nil)
++	if id == nil {
++		return
++	}
++	err := mcpinstall.ChangeWanted(AgentsToFetchPath(), func(waiting []string) []string {
++		return slices.DeleteFunc(waiting, func(name string) bool { return name == *id })
++	})
++	if err != nil {
++		logx.Printf("subs: giving up %s: %v", *id, err)
+ 	}
+-	return s.saveAgents()
+ }
+ 
+ // useClaudeCode adds Claude Code to the providers. It is not made the active one:
+diff --git a/internal/app/welcome.go b/internal/app/welcome.go
+index 4791d520..4d9978a2 100644
+--- a/internal/app/welcome.go
++++ b/internal/app/welcome.go
+@@ -60,7 +60,8 @@ type Welcome struct {
+ 	Model    string `json:"model,omitempty"` // of this computer, an id in the catalogue
+ 	// BestModel is the one that fits this computer, "" when none does.
+ 	BestModel string `json:"best_model,omitempty"`
+-	// Catalogue is the system's setup.json as it is: the choices and their words.
++	// Catalogue is the system's setup.json: the choices and their words, see
++	// markOwnPrograms.
+ 	Catalogue json.RawMessage `json:"catalogue,omitempty"`
+ }
+ 
+@@ -81,6 +82,34 @@ func (a *App) loadWelcomeCatalogue() (raw json.RawMessage, c SetupCatalogue, err
+ 	return raw, c, err
+ }
+ 
++// markOwnPrograms sets the field agent of the services that work only through a program
++// of their maker. The window asks before it installs one, and that must not depend on
++// a line in a file.
++func markOwnPrograms(raw json.RawMessage) json.RawMessage {
++	if !claudeCodeOnly() {
++		return raw
++	}
++	var all map[string]json.RawMessage
++	var services []map[string]any
++	if json.Unmarshal(raw, &all) != nil || json.Unmarshal(all["services"], &services) != nil {
++		return raw
++	}
++	for _, s := range services {
++		if s["id"] == cliproxy.ProviderClaude {
++			s["agent"] = "claude-code"
++		}
++	}
++	marked, err := json.Marshal(services)
++	if err != nil {
++		return raw
++	}
++	all["services"] = marked
++	if marked, err = json.Marshal(all); err != nil {
++		return raw
++	}
++	return marked
++}
++
+ // GetWelcome says whether the welcome is still to come, and where it begins.
+ func (a *App) GetWelcome() Welcome {
+ 	if !welcomeBySystem() {
+@@ -96,7 +125,7 @@ func (a *App) GetWelcome() Welcome {
+ 		logx.Printf("welcome: %v", err)
+ 		return Welcome{} // Memo's own setup is there instead
+ 	}
+-	w := Welcome{Show: true, Again: !completed && state.Done, Mode: state.Mode, Catalogue: raw, BestModel: c.modelForThisComputer()}
++	w := Welcome{Show: true, Again: !completed && state.Done, Mode: state.Mode, Catalogue: markOwnPrograms(raw), BestModel: c.modelForThisComputer()}
+ 	if s, ok := readChosenService(); ok && w.Mode == "subscription" {
+ 		w.Service, w.SignedIn = s.Service, a.signedIn(s.Service)
+ 	}
+diff --git a/internal/mcpinstall/follow.go b/internal/mcpinstall/follow.go
+index 8525c2c8..4b9f0b49 100644
+--- a/internal/mcpinstall/follow.go
++++ b/internal/mcpinstall/follow.go
+@@ -92,37 +92,50 @@ func (f *Follower) fetchWanted(ctx context.Context, st *followState) error {
+ 		return err
+ 	}
+ 	var errs error
+-	left := wanted[:0:0]
++	var done []string
+ 	for _, name := range wanted {
+ 		a, ok := Find(name)
+ 		source := f.Source[name]
+ 		if !ok || a.command == "" || source == "" {
+ 			errs = errors.Join(errs, fmt.Errorf("%q cannot be fetched", name))
++			done = append(done, name)
+ 			continue
+ 		}
+ 		if _, there := f.In.find(a.command); there {
++			done = append(done, name)
+ 			continue
+ 		}
+ 		if f.mustWait(st, "fetch "+name) {
+-			left = append(left, name)
+ 			continue
+ 		}
+-		err := f.fetch(ctx, source)
++		still, over := f.stillWanted(ctx, name)
++		clean := f.cleaner(name)
++		err := f.fetch(still, source)
++		givenUp := context.Cause(still) == errGivenUp
++		over()
++		if givenUp {
++			f.note(st, "fetch "+name, nil)
++			errs = errors.Join(errs, clean())
++			continue
++		}
+ 		if _, there := f.In.find(a.command); err == nil && !there {
+ 			err = errors.New("its installer ended without installing it")
+ 		}
+ 		f.note(st, "fetch "+name, err)
+ 		if err != nil {
+ 			errs = errors.Join(errs, fmt.Errorf("fetching %s: %w", a.Label, err))
+-			left = append(left, name)
+ 			continue
+ 		}
+ 		st.Fetched = append(st.Fetched, name)
++		done = append(done, name)
+ 	}
+-	if len(left) != len(wanted) {
+-		errs = errors.Join(errs, writeJSON(f.Wanted, left))
++	if len(done) == 0 {
++		return errs
+ 	}
+-	return errs
++	// The list may have changed while something was fetched.
++	return errors.Join(errs, ChangeWanted(f.Wanted, func(waiting []string) []string {
++		return slices.DeleteFunc(waiting, func(name string) bool { return slices.Contains(done, name) })
++	}))
+ }
+ 
+ func (f *Follower) connectNew(ctx context.Context, st *followState) error {
+@@ -209,6 +222,7 @@ func (f *Follower) fetch(ctx context.Context, source string) error {
+ 	cmd.Dir = f.In.Home
+ 	// Nobody is there to answer a question.
+ 	cmd.Env = append(os.Environ(), "CODEX_NON_INTERACTIVE=1", "CI=1", "TMPDIR="+dir)
++	endsWhole(cmd)
+ 	cmd.WaitDelay = 5 * time.Second
+ 	out, err := cmd.CombinedOutput()
+ 	if err != nil {
+diff --git a/internal/mcpinstall/proc_unix.go b/internal/mcpinstall/proc_unix.go
+new file mode 100644
+index 00000000..90d283b7
+--- /dev/null
++++ b/internal/mcpinstall/proc_unix.go
+@@ -0,0 +1,35 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//go:build !windows
++
++package mcpinstall
++
++import (
++	"os"
++	"os/exec"
++	"syscall"
++)
++
++// endsWhole makes the end of cmd the end of everything it started: an installer
++// starts a downloader and the program itself.
++func endsWhole(cmd *exec.Cmd) {
++	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
++	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
++}
++
++func lockFile(path string) (unlock func(), err error) {
++	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
++	if err != nil {
++		return nil, err
++	}
++	for {
++		if err = syscall.Flock(int(file.Fd()), syscall.LOCK_EX); err != syscall.EINTR {
++			break
++		}
++	}
++	if err != nil {
++		file.Close()
++		return nil, err
++	}
++	return func() { file.Close() }, nil
++}
+diff --git a/internal/mcpinstall/proc_windows.go b/internal/mcpinstall/proc_windows.go
+new file mode 100644
+index 00000000..5dde177c
+--- /dev/null
++++ b/internal/mcpinstall/proc_windows.go
+@@ -0,0 +1,13 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//go:build windows
++
++package mcpinstall
++
++import "os/exec"
++
++// Agents are fetched only where a Linux system brought Memo.
++
++func endsWhole(*exec.Cmd) {}
++
++func lockFile(string) (unlock func(), err error) { return func() {}, nil }
+diff --git a/internal/mcpinstall/wanted.go b/internal/mcpinstall/wanted.go
+new file mode 100644
+index 00000000..f2d847fb
+--- /dev/null
++++ b/internal/mcpinstall/wanted.go
+@@ -0,0 +1,110 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package mcpinstall
++
++import (
++	"context"
++	"errors"
++	"os"
++	"path/filepath"
++	"slices"
++	"time"
++)
++
++// The list of agents to fetch is written by Memo and by the Follower, which runs as a
++// program of its own. Taking an agent off the list is also how its fetching is
++// cancelled, at whatever point it is.
++
++var (
++	errGivenUp = errors.New("the person gave it up")
++
++	wantedEvery = 300 * time.Millisecond // how often a fetch looks whether it is still wanted
++)
++
++// ChangeWanted changes the list at path. Nobody else changes it meanwhile.
++func ChangeWanted(path string, change func(waiting []string) []string) error {
++	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
++		return err
++	}
++	unlock, err := lockFile(path + ".lock")
++	if err != nil {
++		return err
++	}
++	defer unlock()
++	var before []string
++	_ = readJSON(path, &before) // one that cannot be read has nothing to keep
++	after := change(slices.Clone(before))
++	slices.Sort(after)
++	after = slices.Compact(after)
++	if slices.Equal(before, after) {
++		return nil
++	}
++	return writeJSON(path, append([]string{}, after...))
++}
++
++// stillWanted returns a context that ends with errGivenUp when the agent is taken off
++// the list.
++func (f *Follower) stillWanted(ctx context.Context, name string) (context.Context, func()) {
++	ctx, cancel := context.WithCancelCause(ctx)
++	look := func() {
++		var now []string
++		if readJSON(f.Wanted, &now) == nil && !slices.Contains(now, name) {
++			cancel(errGivenUp)
++		}
++	}
++	look()
++	go func() {
++		tick := time.NewTicker(wantedEvery)
++		defer tick.Stop()
++		for {
++			select {
++			case <-ctx.Done():
++				return
++			case <-tick.C:
++				look()
++			}
++		}
++	}()
++	return ctx, func() { cancel(nil) }
++}
++
++// remains is what the installer of an agent may have written so far, as patterns below
++// the home folder. Looked up in the makers' installers on 2026-12-24.
++var remains = map[string][]string{
++	"claude-code": {".claude/downloads", ".claude/downloads/*", ".claude", ".claude.json",
++		".local/share/claude", ".local/share/claude/versions/*", ".local/state/claude", ".local/state/claude/locks/*",
++		".cache/claude", ".cache/claude/staging/*", ".local/bin/claude"},
++	"codex": {".codex/packages", ".codex/packages/standalone", ".codex/packages/standalone/*", ".codex/packages/standalone/.[!.]*",
++		".codex/packages/standalone/releases/*", ".codex/packages/standalone/releases/.[!.]*", ".codex",
++		".local/bin/codex", ".local/bin/codex-code-mode-host", ".local/bin/.codex.*"},
++	"opencode": {".opencode/bin", ".opencode/bin/*", ".opencode"},
++}
++
++// onlyEmpty are folders that hold more than the program: they go only when nothing is
++// left in them.
++var onlyEmpty = []string{".claude", ".codex", ".opencode"}
++
++// cleaner remembers what is there before an installer runs, and removes what came
++// since. What the person had stays, whatever it is.
++func (f *Follower) cleaner(name string) (clean func() error) {
++	found := func() (list []string) {
++		for _, pattern := range remains[name] {
++			hits, _ := filepath.Glob(filepath.Join(f.In.Home, filepath.FromSlash(pattern)))
++			list = append(list, hits...)
++		}
++		return list
++	}
++	before := found()
++	return func() (errs error) {
++		for _, path := range found() {
++			switch rel, _ := filepath.Rel(f.In.Home, path); {
++			case slices.Contains(before, path):
++			case slices.Contains(onlyEmpty, rel):
++				_ = os.Remove(path)
++			default:
++				errs = errors.Join(errs, os.RemoveAll(path))
++			}
++		}
++		return errs
++	}
++}

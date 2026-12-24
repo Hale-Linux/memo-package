@@ -179,9 +179,11 @@ Codex gets its title from its first words, and these assistants have no tool tha
 Under subscription ChatGPT stands first and is the one that is chosen beforehand: it works inside Memo. Claude
 works only through Claude Code. That program is installed, and its sign-in opened, after the person has chosen
 Claude and pressed the button that names it; where it is there already it can be chosen, and answers nothing by
-itself. The same page leads to a key for Claude, for which nothing is installed. To take Claude out of the
-welcome, remove its entry from `services` in `setup.json`. An account for Claude that somebody signed in to by
-hand in CLIProxyAPI is neither read nor used, and the page of the subscriptions says so.
+itself. Whoever gives up the sign-in while the program is still being fetched stops that too: its installer is
+ended with everything it started, and what it had written so far goes. The same page leads to a key for Claude,
+for which nothing is installed. To take Claude out of the welcome, remove its entry from `services` in
+`setup.json`. An account for Claude that somebody signed in to by hand in CLIProxyAPI is neither read nor used,
+and the page of the subscriptions says so.
 
 The models of Claude in the model selector and in `/model` are those that the installed Claude Code names. A
 choice holds for the chat and for the next ones with Claude.
