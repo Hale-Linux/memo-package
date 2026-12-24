@@ -18,7 +18,9 @@ the changes are kept here as patches.
     make install DESTDIR=/path/to/tree PREFIX=/usr
 
 `make build MEMO_SRC=/path/to/memo` takes a folder with the changes in it instead, `make patches
-MEMO_SRC=/path/to/memo` writes its commits back to `patches/`. `MEMO_ROOT=/path/to/tree make check` tests
+MEMO_SRC=/path/to/memo` writes its commits back to `patches/`. **A newer Memo:** `make newer-memo
+MEMO_SRC=/path/to/memo` moves the changes in that folder to the newest commit of Memo and writes
+`patches/` and `patches/BASE` anew; then `make build check`. `MEMO_ROOT=/path/to/tree make check` tests
 an installed tree.
 
 ## In the image
@@ -34,17 +36,70 @@ and let go after a quarter of an hour without one.
 
 `/usr/lib/memo/setup` sets Memo up before its first start, as the person it is for:
 
-    echo '{"mode":"free"}' | /usr/lib/memo/setup            # or key, local, later
+    echo '{"mode":"free"}' | /usr/lib/memo/setup            # or key, subscription, local, agents, later
     /usr/lib/memo/setup check  < choice.json                # tries the same and saves nothing
     /usr/lib/memo/setup status                              # is it set up, and how
 
-It reads `{"mode","provider","api_key","model"}`; provider and model are ids from `setup.json`. An empty
+It reads `{"mode","provider","api_key","model","service","agents","state"}`; provider, model, service and
+agents are ids from `setup.json`, and unknown ones are refused. `agents` is allowed with every mode. An empty
 model means the largest one that suits this computer: `memory_mb` is what it needs to run at all,
 `graphics_mb` the graphics card that makes it quick enough. It answers with
 `{"ok","configured","mode","provider","model","key_checked","problem":{"code","tr","en"}}` and ends with 0
 when it is done, 1 when not (the problem says why), 2 when the input is unusable. With `ok` and the
 problem `network` the key was saved without having been tried; `too_small` means that no model of the list
 runs on this computer.
+
+* **subscription**: with `state` (below) the person is signed in. Without it the answer is `ok` with
+  `"pending":"sign_in"`, and Memo opens the sign-in page once after the first login.
+* **agents**: no model, no account. Memo runs when an agent needs it and answers no questions itself; that
+  is why `status` says `"configured":false,"mode":"agents"`. At least one agent has to be named.
+
+### Signing in while installing
+
+    /usr/lib/memo/setup login --service codex --state /run/hale/memo-sign-in
+
+prints one JSON object per line, first `{"event":"open","url","code","paste","expires"}`, then
+`{"event":"done","account"}` or `{"event":"failed","text":{"tr","en"}}`. The person opens `url` on another
+device and types `code` there; `code` is null when there is none, `expires` is when it ends (RFC 3339).
+With `paste` true one line is read from stdin: what the page showed. Only services with
+`"during_install": true` in `setup.json` work here. SIGTERM gives up and leaves nothing behind; the exit
+code is 0 after `done`, 1 after `failed`, 2 for a wrong call.
+
+The folder has to be in memory. After `done` it holds one file, `sign-in.json`, mode 0600. Its content, a
+JSON object, goes into the choice as `state`, and is as secret as a password.
+
+`make install-medium DESTDIR=… PREFIX=/usr` installs only what this needs, for the installation medium.
+
+## A newer Memo without a new image
+
+`/usr/libexec/hale/hale-memo-update [--root DIR] [--source URL]` fetches the newest Memo, as root. It reads
+`URL` (a small manifest) and `URL.sig`, checks the signature against `/usr/share/pki/hale/memo.pub` below
+the root, and unpacks into `/var/lib/hale/memo/VERSION`. It prints one JSON object per line:
+
+    {"state":"start|progress|done|kept","version","bytes","total","reason","text":{"tr","en"}}
+
+`done`: a newer Memo is there. `kept`: the one that is there stays, and `reason` says why: `no_key`,
+`no_source`, `offline`, `no_manifest`, `newest`, `older_hale`, `bad_signature`, `bad_archive`, `no_space`,
+`does_not_start`. Both end with 0; 1 means that it could not work at all.
+
+At the start of the computer `hale-memo.service` lays the newest good version over `/usr/lib/memo`, so every
+path stays what it was, and the system service recognises Memo as before. A version that does not start is
+given up for the one before it, in the end for the one of the image. `hale-memo-update.timer` looks once a
+day; what it fetches is used from the next start of the computer.
+
+    make release KEY=memo.key URL=https://example.org/memo OUT=folder
+
+makes archive, manifest and signature of what `make build` built; nothing is uploaded. A key is made with
+`openssl genpkey -algorithm ed25519 -out memo.key`, its public half for the image with `openssl pkey -in
+memo.key -pubout -out memo.pub`.
+
+## Agents
+
+`memo-agents.timer` looks every minute while somebody is logged in: it fetches the agents chosen in the
+setup from their makers' own installers, and connects each agent that turns up to Memo, with all of its
+tools, once. Whoever disconnects one (`memo mcp uninstall NAME`) is not contradicted. The image enables it
+like `memo.timer`. What an agent asks of the computer itself goes from its own process to the system
+service, never from Memo.
 
 ## For the desktop: talking to Memo
 

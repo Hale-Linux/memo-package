@@ -32,12 +32,12 @@
       "fields": ["service"],
       "name": {"tr": "Aboneliğimle", "en": "My subscription"},
       "text": {
-        "tr": "Zaten ödediğin ChatGPT ya da Claude aboneliğiyle çalışır. Hesabına ilk girişten sonra, tarayıcıda girersin.",
-        "en": "Works with the ChatGPT or Claude subscription you already pay for. You sign in to it in the browser, after the first login."
+        "tr": "Zaten ödediğin ChatGPT ya da Claude aboneliğiyle çalışır. Hesabına telefonundan ya da ilk girişten sonra tarayıcıda girersin.",
+        "en": "Works with the ChatGPT or Claude subscription you already pay for. You sign in with your phone, or in the browser after the first login."
       },
       "detail": {
-        "tr": "Kurulum sırasında hiçbir hesaba girilmez, parola sorulmaz. İlk girişten sonra Memo giriş sayfasını bir kez açar; ertelersen Memo'nun ayarlarında, Abonelikler altında bekler. Yazdıkların seçtiğin şirkete gider. Şirketler aboneliklerinin başka programlarla kullanılmasını kısıtlayabilir.",
-        "en": "Nothing is signed in and no password is asked for during the installation. After the first login Memo opens the sign-in page once; if you put it off, it waits in Memo's settings under Subscriptions. What you write goes to the company you choose. Companies may restrict the use of their subscriptions with other programs."
+        "tr": "Parolan burada sorulmaz; şirketin kendi sayfasında girersin. ChatGPT'ye şimdi, telefonunla girebilirsin. Sonraya bırakırsan Memo ilk girişten sonra giriş sayfasını bir kez açar; onu da ertelersen Memo'nun ayarlarında, Abonelikler altında bekler. Yazdıkların seçtiğin şirkete gider. Şirketler aboneliklerinin başka programlarla kullanılmasını kısıtlayabilir.",
+        "en": "Your password is not asked for here; you sign in on the company's own page. For ChatGPT you can do that now, with your phone. If you leave it for later, Memo opens the sign-in page once after the first login, and if you put that off too, it waits in Memo's settings under Subscriptions. What you write goes to the company you choose. Companies may restrict the use of their subscriptions with other programs."
       }
     },
     {
@@ -54,6 +54,19 @@
       }
     },
     {
+      "mode": "agents",
+      "fields": ["agents"],
+      "name": {"tr": "Memo'yu kendi yardımcımla kullanacağım", "en": "With an agent of my own"},
+      "text": {
+        "tr": "Claude Code ya da OpenCode gibi bir araçla çalışırsın; o, Memo'nun yapabildiği her şeyi kullanır. Memo'nun kendisi soru yanıtlamaz.",
+        "en": "You work with a tool such as Claude Code or OpenCode, and it can use everything Memo can do. Memo itself answers no questions."
+      },
+      "detail": {
+        "tr": "Seçtiğin araçlar ilk girişten sonra yapımcılarının adresinden iner ve Memo'ya bağlanır. Hafıza, takvim, web araması ve bu bilgisayarın ayarları onların elinde olur; önemli işleri yine sen onaylarsın. Yazdıkların, aracın kullandığı yapay zekâ şirketine gider. Memo için hesap ya da model gerekmez.",
+        "en": "The tools you choose are downloaded from their makers after the first login and connected to Memo. They can use its memory, calendar, web search and the settings of this computer; you still approve what matters. What you write goes to the AI company behind the tool. Memo needs no account and no model for this."
+      }
+    },
+    {
       "mode": "later",
       "fields": [],
       "name": {"tr": "Sonra karar ver", "en": "Decide later"},
@@ -67,6 +80,7 @@
     {
       "id": "codex",
       "name": "ChatGPT",
+      "during_install": true,
       "text": {
         "tr": "ChatGPT hesabınla girersin; kullanım, planının Codex sınırlarından düşer. Giriş, Memo'yla gelen bağımsız bir program üzerinden yapılır; OpenAI'ın kendi programı değildir.",
         "en": "You sign in with your ChatGPT account; use counts against the Codex limits of your plan. The sign-in runs through an independent program that comes with Memo, not one made by OpenAI."
@@ -74,6 +88,7 @@
     },
     {
       "id": "claude",
+      "during_install": false,
       "name": "Claude",
       "agent": "claude-code",
       "text": {
@@ -90,7 +105,8 @@
         "tr": "Anthropic'in terminalde çalışan aracı. Claude aboneliği ya da Anthropic anahtarı ister.",
         "en": "Anthropic's agent for the terminal. Needs a Claude subscription or an Anthropic key."
       },
-      "source": "https://claude.ai/install.sh"
+      "source": "https://claude.ai/install.sh",
+      "command": "claude"
     },
     {
       "id": "opencode",
@@ -99,7 +115,8 @@
         "tr": "Açık kaynaklı, terminalde çalışan araç. Birçok sağlayıcının modelleriyle kullanılır.",
         "en": "An open-source agent for the terminal. Works with the models of many providers."
       },
-      "source": "https://opencode.ai/v2/install"
+      "source": "https://opencode.ai/v2/install",
+      "command": "opencode"
     },
     {
       "id": "codex",
@@ -108,7 +125,8 @@
         "tr": "OpenAI'ın terminalde çalışan aracı. ChatGPT hesabı ya da OpenAI anahtarı ister.",
         "en": "OpenAI's agent for the terminal. Needs a ChatGPT account or an OpenAI key."
       },
-      "source": "https://chatgpt.com/codex/install.sh"
+      "source": "https://chatgpt.com/codex/install.sh",
+      "command": "codex"
     }
   ],
   "free": {
