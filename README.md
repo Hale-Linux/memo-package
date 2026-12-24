@@ -50,7 +50,14 @@ runs on this computer.
 
 Memo speaks HTTP on this computer only. Its address is in `$XDG_RUNTIME_DIR/memo/address` (one line,
 `http://127.0.0.1:PORT`); the file is there exactly while Memo answers. Do not assume a port: a second
-person who is logged in has another one. Programs of other people get 401.
+person who is logged in has another one.
+
+Every request carries `Authorization: Bearer KEY`, or the answer is 401. The key is the content of
+`$XDG_RUNTIME_DIR/memo/token`: 64 hexadecimal digits, readable for the person only, new at every start of
+Memo and there before the address. Read the file for each new connection, and once more after a 401.
+Programs in a sandbox and web pages can reach the address, but not the file. Memo's window, `memo` in a
+terminal, `memo mcp` and the setup do this by themselves. Two paths take a key that the person made for
+one other program instead: `/v1/` that of the gateway, `/mcp` that of a connected agent.
 
 Not running, but `setup status` says `configured`: start `memo.service` on the user bus; it is ready when
 the job is done (about half a second). To show Memo's window run `memo gui`, for a certain chat

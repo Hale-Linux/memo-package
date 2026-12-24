@@ -184,7 +184,7 @@ func TestUnits(t *testing.T) {
 		}
 	}
 	env := strings.Join(service["Service.Environment"], " ")
-	for _, want := range []string{"KORTEKS_OS_MODE=1", "KORTEKS_SYSD_SOCKET=/run/hale/sysd.sock"} {
+	for _, want := range []string{"KORTEKS_OS_MODE=1", "KORTEKS_SYSD_SOCKET=/run/hale/sysd.sock", "MEMO_LOCAL_TOKEN_FILE=%t/memo/token"} {
 		if !strings.Contains(env, want) {
 			t.Errorf("the service does not set %s", want)
 		}

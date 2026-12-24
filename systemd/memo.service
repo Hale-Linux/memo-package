@@ -20,9 +20,11 @@ Environment=MEMO_TELEMETRY=off
 # 19 MB less at rest: the list of models is read when a model is looked up.
 Environment=MEMO_CATALOG_PRELOAD=needed
 
-# Holds the address Memo answers at.
+# Holds the address Memo answers at and the key to it. Without the key nothing gets an
+# answer: every program that shares the network can reach the address, a sandbox too.
 RuntimeDirectory=memo
 RuntimeDirectoryMode=0700
+Environment=MEMO_LOCAL_TOKEN_FILE=%t/memo/token
 UMask=0077
 
 # sudo and the like do not work from here: root is reached through the system service only.
