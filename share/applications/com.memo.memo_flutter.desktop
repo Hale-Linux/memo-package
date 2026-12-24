@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Name=Memo
+GenericName=Assistant
+GenericName[tr]=Yardımcı
+Comment=Ask, have things done, return to earlier conversations
+Comment[tr]=Sor, iş yaptır, eski konuşmalara dön
+Exec=memo gui
+Icon=memo
+Categories=Utility;
+Keywords=assistant;chat;question;AI;artificial intelligence;
+Keywords[tr]=asistan;yardımcı;sohbet;soru;yapay zekâ;yapay zeka;
+StartupNotify=true
+StartupWMClass=com.memo.memo_flutter
+SingleMainWindow=true

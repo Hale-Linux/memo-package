@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <defs>
+    <linearGradient id="ground" x2="0" y2="1">
+      <stop offset="0" stop-color="#413d35"/>
+      <stop offset=".24" stop-color="#2e2b23"/>
+      <stop offset=".5" stop-color="#1d1b15"/>
+      <stop offset="1" stop-color="#131109"/>
+    </linearGradient>
+    <radialGradient id="glow" gradientUnits="userSpaceOnUse" cx="512" cy="460" r="430">
+      <stop offset="0" stop-color="#b4854b" stop-opacity=".5"/>
+      <stop offset="1" stop-color="#b4854b" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="gold" gradientUnits="userSpaceOnUse" x1="320" y1="367" x2="622" y2="713">
+      <stop offset="0" stop-color="#e6bd7e"/>
+      <stop offset="1" stop-color="#a9762f"/>
+    </linearGradient>
+  </defs>
+  <rect width="1024" height="1024" rx="230" fill="url(#ground)"/>
+  <rect width="1024" height="1024" rx="230" fill="url(#glow)"/>
+  <rect x="2" y="2" width="1020" height="1020" rx="228" fill="none" stroke="#b4854b" stroke-opacity=".35" stroke-width="4"/>
+  <path d="M340 700V324L512 556L684 324V700" fill="none" stroke="url(#gold)" stroke-width="100" stroke-linejoin="round"/>
+</svg>
