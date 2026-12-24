@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:23:35 +0300
+Subject: [PATCH] feat(subscriptions): a Memo of the system uses Claude through
+ Claude Code
+
+Anthropic allows a Claude subscription in its own programs only. Signing in and
+answering therefore go through the unmodified Claude Code of the person. Problems
+carry a code, so the window can say them in the person's language.
+---
+ .../test/widgets/subscriptions_tab_test.dart  | 27 +++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/frontend/test/widgets/subscriptions_tab_test.dart b/frontend/test/widgets/subscriptions_tab_test.dart
+index e2e6d1fc..720e6ae5 100644
+--- a/frontend/test/widgets/subscriptions_tab_test.dart
++++ b/frontend/test/widgets/subscriptions_tab_test.dart
+@@ -10,6 +10,8 @@ import 'package:memo_flutter/providers/chat_provider.dart' show apiClientProvide
+ import 'package:memo_flutter/providers/settings_provider.dart';
+ import 'package:memo_flutter/widgets/settings/tabs/subscriptions_tab.dart';
+ 
++import 'package:memo_flutter/core/system_install.dart';
++
+ /// Serves a fixed state and records what the tab asks the notifier to do, so
+ /// the tab's behaviour can be asserted without a backend.
+ class _FakeSubscriptions extends SubscriptionsNotifier {
+@@ -334,4 +336,29 @@ void main() {
+     expect(find.text(L10n.t('subs_models_none')), findsNothing);
+     expect(tester.takeException(), isNull);
+   });
++
++  testWidgets('a build without the program says so in the language of the window', (tester) async {
++    debugPartOfSystem = true;
++    addTearDown(() => debugPartOfSystem = null);
++    const state = SubscriptionsState(problem: 'raw words of the backend', problemCode: 'not_bundled');
++    await _pump(tester, state, locale: MemoLocale.tr);
++    expect(find.textContaining('Bu Memo sürümü aboneliklerle çalışamıyor'), findsOneWidget);
++    expect(find.textContaining('raw words'), findsNothing);
++    expect(find.textContaining('CLIProxyAPI'), findsNothing);
++  });
++
++  testWidgets('Claude works through its own program and waits for no models', (tester) async {
++    await _pump(
++      tester,
++      const SubscriptionsState(
++        bundled: true,
++        running: true,
++        providers: ['claude', 'codex'],
++        throughOwnProgram: ['claude'],
++        accounts: [SubscriptionAccount(provider: 'claude', email: 'me@example.com')],
++      ),
++    );
++    expect(find.textContaining('Claude Code answers new chats'), findsOneWidget);
++    // A timer that went on asking for models would fail this test at its end.
++  });
+ }

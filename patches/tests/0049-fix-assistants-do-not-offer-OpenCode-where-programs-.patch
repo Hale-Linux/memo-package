@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:54:30 +0300
+Subject: [PATCH] fix(assistants): do not offer OpenCode where programs are
+ confined
+
+It reaches its own server over a port that changes, and none is open inside.
+---
+ internal/app/assistants_test.go | 30 +++++++++++++++++++++++++-----
+ 1 file changed, 25 insertions(+), 5 deletions(-)
+
+diff --git a/internal/app/assistants_test.go b/internal/app/assistants_test.go
+index ddfa8887..2c2cf87d 100644
+--- a/internal/app/assistants_test.go
++++ b/internal/app/assistants_test.go
+@@ -76,16 +76,16 @@ func states(a *App) map[string]string {
+ 
+ func TestAssistants_StatesFromFilesAlone(t *testing.T) {
+ 	a, _, home := assistantHome(t)
+-	if l := a.Assistants(); l[0].ID != "memo" || l[0].State != "ready" || len(l) != 4 {
++	if l := a.Assistants(); l[0].ID != "memo" || l[0].State != "ready" || len(l) != 3 {
+ 		t.Fatalf("list = %+v", l)
+ 	}
+-	if s := states(a); s["claude-code"] != "missing" || s["codex"] != "missing" || s["opencode"] != "missing" {
++	if s := states(a); s["claude-code"] != "missing" || s["codex"] != "missing" {
+ 		t.Errorf("nothing installed: %v", s)
+ 	}
+ 	for _, name := range []string{"claude", "codex", "opencode"} {
+ 		fakeProgram(t, home, name, "touch ~/started\n")
+ 	}
+-	if s := states(a); s["claude-code"] != "sign-in" || s["codex"] != "sign-in" || s["opencode"] != "sign-in" {
++	if s := states(a); s["claude-code"] != "sign-in" || s["codex"] != "sign-in" {
+ 		t.Errorf("installed: %v", s)
+ 	}
+ 	// Signed out again: Claude Code leaves the file with other things in it.
+@@ -96,8 +96,7 @@ func TestAssistants_StatesFromFilesAlone(t *testing.T) {
+ 	}
+ 	put(t, filepath.Join(home, ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"a","refreshToken":"b"}}`, 0o600)
+ 	put(t, filepath.Join(home, ".codex", "auth.json"), `{"tokens":{"access_token":"a"}}`, 0o600)
+-	put(t, filepath.Join(home, ".local", "share", "opencode", "opencode.db"), "data", 0o600)
+-	if s := states(a); s["claude-code"] != "ready" || s["codex"] != "ready" || s["opencode"] != "ready" {
++	if s := states(a); s["claude-code"] != "ready" || s["codex"] != "ready" {
+ 		t.Errorf("signed in: %v", s)
+ 	}
+ 	if _, err := os.Stat(filepath.Join(home, "started")); err == nil {
+@@ -572,3 +571,24 @@ func TestRunSystemFor_SaysWhoAsksAndAsksThePerson(t *testing.T) {
+ 		t.Error("another client got through")
+ 	}
+ }
++
++// OpenCode cannot work confined, so a Memo of the system does not offer it, and any
++// other Memo does.
++func TestAssistants_OpenCodeOnlyWhereItRunsOpen(t *testing.T) {
++	a, _, home := assistantHome(t)
++	fakeProgram(t, home, "opencode", "touch ~/started\n")
++	put(t, filepath.Join(home, ".local", "share", "opencode", "opencode.db"), "data", 0o600)
++	if _, there := states(a)["opencode"]; there {
++		t.Error("it is offered")
++	}
++	if _, err := a.NewChatWith("opencode", false); err == nil {
++		t.Error("a chat with it begins")
++	}
++	if _, err := a.StartSubscriptionLoginPage("assistant:opencode"); err == nil || len(agentsToFetch(t)) != 0 {
++		t.Errorf("it is fetched for Memo's chats: %v", err)
++	}
++	bysystem.Installed = func() bool { return false }
++	if got := states(a)["opencode"]; got != "ready" {
++		t.Errorf("elsewhere: %q", got)
++	}
++}

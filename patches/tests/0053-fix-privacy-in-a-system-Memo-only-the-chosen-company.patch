@@ -1,0 +1,382 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:25:00 +0300
+Subject: [PATCH] fix(privacy): in a system Memo only the chosen company
+ answers
+
+Claude Code answered Memo's chats when nothing else was set up, and a
+subscription that ended was replaced by one of another company. What a
+person writes goes to a company only when they chose it, so Memo now says
+that it has no model. Titles of chats with other assistants come from
+their first words, and those assistants cannot pass a question on.
+---
+ internal/app/assistants_test.go         |   2 +-
+ internal/app/first_subscription_test.go |  19 +-
+ internal/app/only_chosen_test.go        | 286 ++++++++++++++++++++++++
+ internal/app/welcome_test.go            |   2 +-
+ 4 files changed, 295 insertions(+), 14 deletions(-)
+ create mode 100644 internal/app/only_chosen_test.go
+
+diff --git a/internal/app/assistants_test.go b/internal/app/assistants_test.go
+index c56e8d5c..03e88681 100644
+--- a/internal/app/assistants_test.go
++++ b/internal/app/assistants_test.go
+@@ -74,7 +74,7 @@ func states(a *App) map[string]string {
+ 
+ func TestAssistants_StatesFromFilesAlone(t *testing.T) {
+ 	a, _, home := assistantHome(t)
+-	if l := a.Assistants(); l[0].ID != "memo" || l[0].State != "ready" || len(l) != 3 {
++	if l := a.Assistants(); l[0].ID != "memo" || l[0].State != "sign-in" || len(l) != 3 {
+ 		t.Fatalf("list = %+v", l)
+ 	}
+ 	if s := states(a); s["claude-code"] != "missing" || s["codex"] != "missing" {
+diff --git a/internal/app/first_subscription_test.go b/internal/app/first_subscription_test.go
+index 81e852f6..5bd678a1 100644
+--- a/internal/app/first_subscription_test.go
++++ b/internal/app/first_subscription_test.go
+@@ -13,8 +13,8 @@ import (
+ 	"time"
+ 
+ 	"memo/internal/agentcli"
++	"memo/internal/bysystem"
+ 	"memo/internal/config"
+-	"memo/internal/provider"
+ 	"memo/internal/signin"
+ )
+ 
+@@ -159,7 +159,7 @@ func TestClaude_SignsInToClaudeCodeItself(t *testing.T) {
+ 		t.Fatalf("page = %q, %v", url, err)
+ 	}
+ 	deadline := time.Now().Add(10 * time.Second)
+-	for a.answerWithClaudeCode(a.sessions.NewChat()); len(a.providerCfgMgr.GetEnabled()) == 0; time.Sleep(20 * time.Millisecond) {
++	for ; len(a.providerCfgMgr.GetEnabled()) == 0; time.Sleep(20 * time.Millisecond) {
+ 		if time.Now().After(deadline) {
+ 			t.Fatal("Claude Code was not added")
+ 		}
+@@ -171,16 +171,11 @@ func TestClaude_SignsInToClaudeCodeItself(t *testing.T) {
+ 	if a.cfg.ActiveProvider != "" {
+ 		t.Error("Memo's own questions would go to Claude Code")
+ 	}
+-	chat := a.NewChatNoActivate()
+-	if got := a.GetChatCLIProvider(chat); got != string(provider.ProviderClaudeCodeCLI) {
+-		t.Errorf("a new chat is answered by %q", got)
+-	}
+-	answer := ""
+-	for chunk := range a.SendMessageStreamTo(context.Background(), chat, "hello") {
+-		answer += chunk.Content + chunk.Error
+-	}
+-	if !strings.Contains(answer, "hello") {
+-		t.Errorf("the desktop's way of asking got %q", answer)
++	bySystem := bysystem.Installed
++	bysystem.Installed = func() bool { return true }
++	t.Cleanup(func() { bysystem.Installed = bySystem })
++	if got := a.GetChatCLIProvider(a.NewChatNoActivate()); got != "" {
++		t.Errorf("signing in alone made %q answer Memo's chats", got)
+ 	}
+ 	if err := a.LogoutSubscription("claude"); err != nil {
+ 		t.Fatal(err)
+diff --git a/internal/app/only_chosen_test.go b/internal/app/only_chosen_test.go
+new file mode 100644
+index 00000000..6855a9e4
+--- /dev/null
++++ b/internal/app/only_chosen_test.go
+@@ -0,0 +1,286 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"context"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync"
++	"testing"
++
++	"memo/internal/api"
++	"memo/internal/bysystem"
++	"memo/internal/cliproxy"
++	"memo/internal/config"
++	"memo/internal/mcpserver"
++	"memo/internal/provider"
++	"memo/internal/stt"
++	"memo/internal/webserver"
++)
++
++// company is a provider that notes everything it is sent.
++type company struct {
++	mu   sync.Mutex
++	said []string
++	cfg  provider.ProviderConfig
++}
++
++func (c *company) heard(word string) bool {
++	c.mu.Lock()
++	defer c.mu.Unlock()
++	return slices.ContainsFunc(c.said, func(s string) bool { return strings.Contains(s, word) })
++}
++
++func newCompany(t *testing.T, a *App, name string) *company {
++	t.Helper()
++	c := &company{}
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		raw, _ := io.ReadAll(r.Body)
++		c.mu.Lock()
++		c.said = append(c.said, string(raw))
++		c.mu.Unlock()
++		w.Header().Set("Content-Type", "application/json")
++		io.WriteString(w, `{"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"A Title"},"finish_reason":"stop"}]}`)
++	}))
++	t.Cleanup(srv.Close)
++	c.cfg = provider.ProviderConfig{Name: name, Type: provider.ProviderCustom, BaseURL: srv.URL, APIKey: "k", Model: "m", Enabled: true}
++	if err := a.providerCfgMgr.Set(c.cfg); err != nil {
++		t.Fatal(err)
++	}
++	return c
++}
++
++func started(home string) bool {
++	found := false
++	_ = filepath.WalkDir(home, func(path string, _ os.DirEntry, _ error) error {
++		found = found || filepath.Base(path) == "args"
++		return nil
++	})
++	return found
++}
++
++func drain(ch <-chan api.StreamChunk) (last api.StreamChunk) {
++	for c := range ch {
++		last = c
++	}
++	return last
++}
++
++// Claude is signed in and another company is set up, but nobody chose either for Memo.
++func TestOnlyChosen_MemoWithoutAModelAsksNobody(t *testing.T) {
++	a, sm, home := assistantHome(t)
++	a.lifecycleCtx = t.Context()
++	readyClaude(t, home, claudeWorks)
++	a.useClaudeCode()
++	other := newCompany(t, a, "Other")
++	if s := states(a); s["memo"] != "sign-in" || s["claude-code"] != "ready" {
++		t.Errorf("states = %v", s)
++	}
++	for _, chat := range []string{a.NewChat(), a.NewOrReuseEmptyChat(), a.NewChatNoActivate()} {
++		if got := sm.GetCLIProvider(chat); got != "" {
++			t.Fatalf("a new chat of Memo belongs to %q", got)
++		}
++	}
++	ways := map[string]func(chat string) <-chan api.StreamChunk{
++		"text": func(chat string) <-chan api.StreamChunk {
++			return a.SendMessageStreamTo(context.Background(), chat, "a secret word")
++		},
++		"as agent": func(chat string) <-chan api.StreamChunk {
++			return a.SendMessageStreamToAsAgent(context.Background(), chat, "a secret word")
++		},
++		"picture": func(chat string) <-chan api.StreamChunk {
++			return a.SendPicturesStream(context.Background(), chat, "a secret word", []webserver.Upload{{Name: "a.png", Data: []byte("\x89PNG\r\n\x1a\n")}})
++		},
++		"document": func(chat string) <-chan api.StreamChunk {
++			return a.SendAttachmentStream(context.Background(), chat, "a secret word", "a.txt", []byte("text"), false)
++		},
++	}
++	for name, send := range ways {
++		chat, err := a.NewChatWith("memo", false)
++		if err != nil {
++			t.Fatal(err)
++		}
++		last := drain(send(chat))
++		if !last.Done || last.ErrorCode != codeAssistantNotReady || !strings.Contains(last.Error, "Claude") {
++			t.Errorf("%s: last = %+v", name, last)
++		}
++		msgs := sm.GetActiveMessagesForSession(chat)
++		if len(msgs) != 2 || !strings.Contains(msgs[0].Content, "a secret word") {
++			t.Errorf("%s: the chat keeps %+v", name, msgs)
++		}
++	}
++	if started(home) || other.heard("") {
++		t.Error("somebody was asked whom nobody had chosen")
++	}
++}
++
++func TestOnlyChosen_ClaudeAsMemosOwnModel(t *testing.T) {
++	a, sm, home := assistantHome(t)
++	a.lifecycleCtx = t.Context()
++	readyClaude(t, home, claudeWorks)
++	before := a.NewChatNoActivate()
++	a.useClaudeCode()
++	a.SetActiveProvider(claudeCodeName)
++	if l := a.Assistants(); l[0].Name != "Memo (Claude)" || l[0].State != "ready" {
++		t.Errorf("Memo = %+v", l[0])
++	}
++	for _, chat := range []string{a.NewChatNoActivate(), before} {
++		if answer, _, last := ask(t, a, chat, "hello", nil); answer != "You are free." || last.Error != "" {
++			t.Errorf("answer %q, %+v", answer, last)
++		}
++		if sm.GetCLIProvider(chat) != string(provider.ProviderClaudeCodeCLI) {
++			t.Error("the chat does not say that Claude answers")
++		}
++	}
++	if got := a.callLLM(context.Background(), []api.Message{api.NewTextMessage("user", "x")}, categoryDream); got != "" {
++		t.Errorf("Memo's own work went to it: %q", got)
++	}
++
++	// Another choice counts for the next chat.
++	a.SetActiveProvider("")
++	if got := sm.GetCLIProvider(a.NewOrReuseEmptyChat()); got != "" {
++		t.Errorf("a new chat still belongs to %q", got)
++	}
++
++	// Signed out, it does not hand over to anybody.
++	a.SetActiveProvider(claudeCodeName)
++	if err := os.Remove(filepath.Join(home, ".claude", ".credentials.json")); err != nil {
++		t.Fatal(err)
++	}
++	if s := states(a); s["memo"] != "sign-in" {
++		t.Errorf("states = %v", s)
++	}
++}
++
++// What was said to Claude is not shown to the company behind Memo.
++func TestOnlyChosen_AClaudeChatStaysWithClaude(t *testing.T) {
++	a, sm, home := assistantHome(t)
++	a.lifecycleCtx = t.Context()
++	readyClaude(t, home, claudeWorks)
++	other := newCompany(t, a, "Other")
++	a.SetActiveProvider("Other")
++	chat, err := a.NewChatWith("claude-code", true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	ask(t, a, chat, "a secret word", nil)
++	a.generateChatTitleForSession(chat)
++	if got := sm.GetTitle(chat); got != "a secret word" {
++		t.Errorf("title = %q", got)
++	}
++	a.SendMessage("another secret word") // to the open chat, without a stream
++	if other.heard("secret") {
++		t.Errorf("the other company heard %q", other.said)
++	}
++	bysystem.Installed = func() bool { return false }
++	if a.generateChatTitleForSession(chat); !other.heard("secret") {
++		t.Error("elsewhere Memo's model names the chat, as before")
++	}
++}
++
++func TestOnlyChosen_AssistantsDoNotPassQuestionsOn(t *testing.T) {
++	a, _, _ := assistantHome(t)
++	o, _ := findAssistant("claude-code")
++	_, client, ok := a.connectionFor(o)
++	if !ok || slices.Contains(client.Groups, mcpserver.GroupAsk) || !slices.Contains(client.Groups, mcpserver.GroupMemory) {
++		t.Errorf("groups = %v, %v", client.Groups, ok)
++	}
++	bysystem.Installed = func() bool { return false }
++	if c := withoutAsking(mcpserver.Client{Groups: []string{mcpserver.GroupAsk}}); len(c.Groups) != 1 {
++		t.Error("changed elsewhere")
++	}
++}
++
++func TestOnlyChosen_VoiceHasOneService(t *testing.T) {
++	bySystem := bysystem.Installed
++	t.Cleanup(func() { bysystem.Installed = bySystem })
++	configs := []stt.ProviderConfig{{Name: "a", Priority: 1}, {Name: "b", Priority: 5}, {Name: "c", Priority: 5}}
++	first := func() []stt.ProviderConfig {
++		return firstOnly(configs, func(c stt.ProviderConfig) int { return c.Priority })
++	}
++	bysystem.Installed = func() bool { return true }
++	if got := first(); len(got) != 1 || got[0].Name != "b" {
++		t.Errorf("got %+v", got)
++	}
++	bysystem.Installed = func() bool { return false }
++	if got := first(); len(got) != 3 {
++		t.Errorf("elsewhere %+v", got)
++	}
++}
++
++// A subscription that ends is not replaced by one of another company.
++func TestOnlyChosen_AnEndedSubscription(t *testing.T) {
++	fastSubs(t)
++	a := syncApp(t)
++	bySystem := bysystem.Installed
++	bysystem.Installed = func() bool { return true }
++	t.Cleanup(func() { bysystem.Installed = bySystem })
++	seedVendorCred(t, cliproxy.ProviderAntigravity, "ag@example.com")
++	seedVendorCred(t, cliproxy.ProviderCodex, "cx@example.com")
++	if err := a.syncSubscriptions(context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.SetProviderModel(subsProviderName, "codex-model-a"); err != nil {
++		t.Fatal(err)
++	}
++	a.SetActiveProvider(subsProviderName)
++	a.noteProviderFailure(subsProviderName, "codex-model-a", "authentication error (status 403): This account is not allowed")
++	if !a.subsManager().IsVendorEnded(cliproxy.ProviderCodex) {
++		t.Fatal("not noted as ended")
++	}
++	if got := a.GetActiveProvider(); got != "" {
++		p, _ := a.subsMarkerConfig()
++		t.Errorf("%s answers with %s now", got, p.Model)
++	}
++}
++
++func TestOnlyChosen_TheOtherServiceDoesNotTakeOver(t *testing.T) {
++	a := &App{}
++	isolatedDataDir(t)
++	bySystem := bysystem.Installed
++	bysystem.Installed = func() bool { return true }
++	t.Cleanup(func() { bysystem.Installed = bySystem })
++	left := []cliproxy.Model{{ID: "gemini-3-pro", OwnedBy: "antigravity"}}
++	seedVendorCred(t, cliproxy.ProviderAntigravity, "ag@example.com") // the other one was signed out of
++	if model, chosen := a.replacementModel(left, "gpt-5"); chosen {
++		t.Errorf("%s stands in for gpt-5", model)
++	}
++	if model, chosen := a.replacementModel(left, "gemini-2.5-pro"); !chosen || model != "gemini-3-pro" {
++		t.Errorf("the newer model of the same service: %q, %v", model, chosen)
++	}
++	bysystem.Installed = func() bool { return false }
++	if _, chosen := a.replacementModel(left, "gpt-5"); !chosen {
++		t.Error("changed elsewhere")
++	}
++}
++
++func TestOnlyChosen_StatusOfTheSetup(t *testing.T) {
++	c := setupHome(t)
++	if res := SetUp(context.Background(), c, SetupChoice{Mode: "free"}); !res.OK {
++		t.Fatalf("%+v", res)
++	}
++	cfg, err := config.Load(config.ConfigFilePath())
++	if err != nil {
++		t.Fatal(err)
++	}
++	cfg.ActiveProvider = ""
++	if err := config.Save(cfg); err != nil {
++		t.Fatal(err)
++	}
++	bySystem := bysystem.Installed
++	bysystem.Installed = func() bool { return true }
++	t.Cleanup(func() { bysystem.Installed = bySystem })
++	if st := SetupStatus(c); st.Configured {
++		t.Errorf("a company that nobody chose counts as Memo's model: %+v", st)
++	}
++	bysystem.Installed = func() bool { return false }
++	if st := SetupStatus(c); !st.Configured {
++		t.Error("changed elsewhere")
++	}
++}
+diff --git a/internal/app/welcome_test.go b/internal/app/welcome_test.go
+index 4d2c948d..006e257b 100644
+--- a/internal/app/welcome_test.go
++++ b/internal/app/welcome_test.go
+@@ -165,7 +165,7 @@ func TestWelcome_TheSubscriptionAnswersAfterTheSignIn(t *testing.T) {
+ 	}
+ 
+ 	a.useService(context.Background(), "claude", "Kilo")
+-	if a.cfg.ActiveProvider != "" {
++	if a.cfg.ActiveProvider != claudeCodeName {
+ 		t.Errorf("%q answers instead of Claude Code", a.cfg.ActiveProvider)
+ 	}
+ 	claude := false

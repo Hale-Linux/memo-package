@@ -1,0 +1,275 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:26:37 +0300
+Subject: [PATCH] feat(system): each person of a computer has a Memo of their
+ own
+
+A Memo that came with the system is one read-only program for everybody
+who uses the computer. So that people do not get into each other's way
+
+- the data is in the person's ~/.memo, whatever folder Memo starts in;
+- the backend takes port 8090 or, if somebody else's Memo has it, the
+  next free one, and writes its address to $XDG_RUNTIME_DIR/memo/address,
+  where the desktop, the window and the terminal commands look;
+- a program of another person who is logged in counts as another device
+  and needs a credential. Before, everybody on the computer could read
+  the chats through the address 127.0.0.1;
+- commands that need a backend start the session's memo.service instead
+  of a process of their own, and `memo gui` becomes the window.
+
+Nothing changes for a Memo installed by hand.
+---
+ internal/app/update_system_test.go        |  3 +-
+ internal/bysystem/bysystem_test.go        | 92 +++++++++++++++++++++++
+ internal/updater/system_test.go           | 30 --------
+ internal/webserver/another_person_test.go | 86 +++++++++++++++++++++
+ 4 files changed, 180 insertions(+), 31 deletions(-)
+ create mode 100644 internal/bysystem/bysystem_test.go
+ delete mode 100644 internal/updater/system_test.go
+ create mode 100644 internal/webserver/another_person_test.go
+
+diff --git a/internal/app/update_system_test.go b/internal/app/update_system_test.go
+index df68bcde..e1a5b759 100644
+--- a/internal/app/update_system_test.go
++++ b/internal/app/update_system_test.go
+@@ -9,12 +9,13 @@ import (
+ 	"path/filepath"
+ 	"testing"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/updater"
+ )
+ 
+ func systemFacts() *installFacts {
+ 	f := facts("linux", "amd64", "/usr/lib/memo/memo-backend", nil,
+-		"/usr/lib/memo/memo-backend", "/usr/lib/memo/run_memo.sh", "/usr/lib/memo/"+updater.SystemMarker)
++		"/usr/lib/memo/memo-backend", "/usr/lib/memo/run_memo.sh", "/usr/lib/memo/"+bysystem.Marker)
+ 	return &f
+ }
+ 
+diff --git a/internal/bysystem/bysystem_test.go b/internal/bysystem/bysystem_test.go
+new file mode 100644
+index 00000000..3b0273df
+--- /dev/null
++++ b/internal/bysystem/bysystem_test.go
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package bysystem
++
++import (
++	"net"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestInstalled(t *testing.T) {
++	if Installed() {
++		t.Fatal("no marker, yet the system is said to have brought Memo")
++	}
++	dir := t.TempDir()
++	exe := filepath.Join(dir, "lib", "memo-backend")
++	link := filepath.Join(dir, "memo")
++	if err := os.MkdirAll(filepath.Dir(exe), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	for _, f := range []string{exe, filepath.Join(filepath.Dir(exe), Marker)} {
++		if err := os.WriteFile(f, nil, 0o755); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if !hasMarker(exe) {
++		t.Error("the marker beside the program was not seen")
++	}
++	if err := os.Symlink(exe, link); err != nil {
++		t.Skip(err)
++	}
++	if !hasMarker(link) {
++		t.Error("the marker was not seen through a link to the program")
++	}
++}
++
++func TestAnnounce(t *testing.T) {
++	run := t.TempDir()
++	t.Setenv("XDG_RUNTIME_DIR", run)
++	t.Setenv("NOTIFY_SOCKET", filepath.Join(run, "notify"))
++	manager, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: filepath.Join(run, "notify"), Net: "unixgram"})
++	if err != nil {
++		t.Skip(err)
++	}
++	defer manager.Close()
++
++	if got := Port(); got != DefaultPort {
++		t.Errorf("without a backend: port %d", got)
++	}
++	withdraw := Announce(8093)
++	if got := Port(); got != 8093 {
++		t.Errorf("port %d, want the announced one", got)
++	}
++	raw, _ := os.ReadFile(AddressFile())
++	if string(raw) != "http://127.0.0.1:8093\n" {
++		t.Errorf("address file: %q", raw)
++	}
++	buf := make([]byte, 64)
++	_ = manager.SetReadDeadline(time.Now().Add(5 * time.Second))
++	n, err := manager.Read(buf)
++	if err != nil || !strings.Contains(string(buf[:n]), "READY=1") {
++		t.Errorf("service manager heard %q, %v", buf[:n], err)
++	}
++	withdraw()
++	if _, err := os.Stat(AddressFile()); !os.IsNotExist(err) {
++		t.Errorf("the address is still there: %v", err)
++	}
++	if err := os.MkdirAll(filepath.Dir(AddressFile()), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(AddressFile(), []byte("not an address"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if got := Port(); got != DefaultPort {
++		t.Errorf("a broken address file gives port %d", got)
++	}
++}
++
++func TestFreePort(t *testing.T) {
++	first := FreePort()
++	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", "8090"))
++	if err != nil {
++		t.Skip("the usual port is taken here:", first)
++	}
++	defer l.Close()
++	if got := FreePort(); got == DefaultPort || got > lastPort {
++		t.Errorf("free port = %d while %d is taken", got, DefaultPort)
++	}
++}
+diff --git a/internal/updater/system_test.go b/internal/updater/system_test.go
+deleted file mode 100644
+index b3f56177..00000000
+--- a/internal/updater/system_test.go
++++ /dev/null
+@@ -1,30 +0,0 @@
+-// SPDX-License-Identifier: AGPL-3.0-or-later
+-
+-package updater
+-
+-import (
+-	"os"
+-	"path/filepath"
+-	"testing"
+-)
+-
+-func TestBySystem(t *testing.T) {
+-	exe, err := os.Executable() // the test binary, in a folder of its own
+-	if err != nil {
+-		t.Skip(err)
+-	}
+-	if real, err := filepath.EvalSymlinks(exe); err == nil {
+-		exe = real
+-	}
+-	if BySystem() {
+-		t.Fatal("no marker, yet the system is said to update Memo")
+-	}
+-	marker := filepath.Join(filepath.Dir(exe), SystemMarker)
+-	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+-		t.Skip(err)
+-	}
+-	defer os.Remove(marker)
+-	if !BySystem() {
+-		t.Error("the marker beside the program was not seen")
+-	}
+-}
+diff --git a/internal/webserver/another_person_test.go b/internal/webserver/another_person_test.go
+new file mode 100644
+index 00000000..b8321582
+--- /dev/null
++++ b/internal/webserver/another_person_test.go
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//go:build linux
++
++package webserver
++
++import (
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"os/exec"
++	"strings"
++	"syscall"
++	"testing"
++)
++
++func TestMadeByAnother(t *testing.T) {
++	for _, dial := range []string{"127.0.0.1", "[::ffff:127.0.0.1]"} {
++		l, err := net.Listen("tcp", "127.0.0.1:0")
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer l.Close()
++		_, port, _ := net.SplitHostPort(l.Addr().String())
++		c, err := net.Dial("tcp", dial+":"+port)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer c.Close()
++		server, err := l.Accept()
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer server.Close()
++		if madeByAnother(server) {
++			t.Errorf("%s: this test's own connection counts as somebody else's", dial)
++		}
++	}
++	// The kernel's spelling of an address it lists.
++	if got := procAddr(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8090}, false); got != "0100007F:1F9A" {
++		t.Errorf("procAddr = %s", got)
++	}
++	if got := procAddr(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8090}, true); got != "0000000000000000FFFF00000100007F:1F9A" {
++		t.Errorf("procAddr (v6) = %s", got)
++	}
++}
++
++// Another person who is logged in at the same time must not get in without a
++// credential. Needs root to become somebody else, as on the build machine.
++func TestAnotherPersonIsAnotherDevice(t *testing.T) {
++	defer func(was bool) { askWhoConnects = was }(askWhoConnects)
++	askWhoConnects = true
++	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if !remoteAuthOK("127.0.0.1", "token", r, func(string) bool { return false }, func(string) bool { return false }) {
++			http.Error(w, "no", http.StatusUnauthorized)
++		}
++	}))
++	srv.Config.ConnContext = withConn
++	srv.Start()
++	defer srv.Close()
++
++	res, err := http.Get(srv.URL)
++	if err != nil {
++		t.Fatal(err)
++	}
++	res.Body.Close()
++	if res.StatusCode != http.StatusOK {
++		t.Errorf("the person's own program was refused: %s", res.Status)
++	}
++
++	curl, err := exec.LookPath("curl")
++	if err != nil || os.Getuid() != 0 {
++		t.Skip("needs root and curl to ask as somebody else")
++	}
++	cmd := exec.Command(curl, "-s", "-o", "/dev/null", "-w", "%{http_code}", srv.URL)
++	cmd.Dir = "/"
++	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
++	out, err := cmd.Output()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if code := strings.TrimSpace(string(out)); code != "401" {
++		t.Errorf("somebody else's program got %s", code)
++	}
++}

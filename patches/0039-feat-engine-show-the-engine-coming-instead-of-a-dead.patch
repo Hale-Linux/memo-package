@@ -1,0 +1,340 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:13:15 +0300
+Subject: [PATCH] feat(engine): show the engine coming instead of a dead button
+
+Where a model on this computer would be started, the window said that
+llama.cpp has to be installed first and offered nothing. It shows now how far
+the engine has come, also when Memo fetches it by itself, and has a button
+when it failed.
+---
+ frontend/lib/core/l10n_system.dart            |   8 ++
+ frontend/lib/providers/models_provider.dart   |  43 ++++++-
+ .../model_store/model_detail_panel.dart       |  16 +--
+ .../screens/model_store/my_models_tab.dart    |  17 +--
+ frontend/lib/widgets/engine_button.dart       | 107 ++++++++++++++++++
+ .../widgets/settings/tabs/gpu_config_tab.dart |   7 ++
+ 6 files changed, 178 insertions(+), 20 deletions(-)
+ create mode 100644 frontend/lib/widgets/engine_button.dart
+
+diff --git a/frontend/lib/core/l10n_system.dart b/frontend/lib/core/l10n_system.dart
+index 173889d6..6ee09219 100644
+--- a/frontend/lib/core/l10n_system.dart
++++ b/frontend/lib/core/l10n_system.dart
+@@ -26,6 +26,10 @@ const systemTr = <String, String>{
+   'memo_stopped_title': 'Memo şu an yanıt vermiyor',
+   'memo_stopped_desc':
+       'Arka planda çalışan Memo durmuş olabilir. Yeniden başlayınca yazışmaların ve ayarların olduğu gibi kalır.',
++  'engine_coming': 'Yerel motor iniyor, %\${percent}',
++  'engine_unpacking': 'Yerel motor hazırlanıyor',
++  'engine_fetch': 'Yerel motoru indir',
++  'engine_fetch_again': 'Yerel motoru yeniden indir',
+   'tool_change_directory': 'Klasör Değiştir',
+   'tool_change_directory_desc': 'Çalıştığı klasörü değiştirir',
+   'tool_search_content': 'Dosya İçinde Ara',
+@@ -91,6 +95,10 @@ const systemEn = <String, String>{
+   'memo_stopped_title': 'Memo is not responding right now',
+   'memo_stopped_desc':
+       'Memo works in the background and may have stopped. Your chats and settings stay as they are when it starts again.',
++  'engine_coming': 'The local engine is on its way, \${percent}%',
++  'engine_unpacking': 'Getting the local engine ready',
++  'engine_fetch': 'Download the local engine',
++  'engine_fetch_again': 'Download the local engine again',
+   'tool_change_directory': 'Change Folder',
+   'tool_change_directory_desc': 'Works in another folder',
+   'tool_search_content': 'Search in Files',
+diff --git a/frontend/lib/providers/models_provider.dart b/frontend/lib/providers/models_provider.dart
+index e4cc996a..232ff6a0 100644
+--- a/frontend/lib/providers/models_provider.dart
++++ b/frontend/lib/providers/models_provider.dart
+@@ -199,6 +199,8 @@ final engineInstallProvider =
+ /// work, so it goes on when the window that started it is closed.
+ class EngineInstallNotifier extends Notifier<EngineInstallStatus> {
+   bool _alive = true;
++  bool _following = false;
++  DateTime _looked = DateTime(0);
+ 
+   @override
+   EngineInstallStatus build() {
+@@ -207,13 +209,44 @@ class EngineInstallNotifier extends Notifier<EngineInstallStatus> {
+     return const EngineInstallStatus();
+   }
+ 
+-  Future<void> start() async {
+-    if (state.running) return;
+-    state = const EngineInstallStatus(running: true, step: 'download');
++  Future<void> start() => _follow(
++      const EngineInstallStatus(running: true, step: 'download'),
++      () => ref.read(apiClientProvider).installLlamaServer());
++
++  /// Looks whether the engine is being installed without this window having asked
++  /// for it, and follows that too.
++  Future<void> look() async {
++    final now = DateTime.now();
++    if (_following || now.difference(_looked) < const Duration(seconds: 4)) {
++      return; // several places on the screen ask
++    }
++    _looked = now;
++    try {
++      final status = await ref.read(apiClientProvider).getEngineInstallStatus();
++      if (!_alive || _following) return;
++      if (status.running) {
++        await _follow(status, null);
++        return;
++      }
++      if (status.error.isNotEmpty) {
++        state = status;
++      } else {
++        ref.invalidate(llamaInstalledProvider);
++      }
++    } catch (_) {
++      // Unreachable for a moment. The next look tells.
++    }
++  }
++
++  Future<void> _follow(
++      EngineInstallStatus first, Future<void> Function()? begin) async {
++    if (_following) return;
++    _following = true;
++    state = first;
+     final api = ref.read(apiClientProvider);
+     var failures = 0;
+     try {
+-      await api.installLlamaServer();
++      if (begin != null) await begin();
+       while (_alive) {
+         try {
+           final status = await api.getEngineInstallStatus();
+@@ -232,6 +265,8 @@ class EngineInstallNotifier extends Notifier<EngineInstallStatus> {
+       if (_alive) {
+         state = EngineInstallStatus(error: FriendlyError.describeGeneric(e));
+       }
++    } finally {
++      _following = false;
+     }
+   }
+ }
+diff --git a/frontend/lib/screens/model_store/model_detail_panel.dart b/frontend/lib/screens/model_store/model_detail_panel.dart
+index 6c0b4bdb..004eca19 100644
+--- a/frontend/lib/screens/model_store/model_detail_panel.dart
++++ b/frontend/lib/screens/model_store/model_detail_panel.dart
+@@ -17,6 +17,8 @@ import '../../widgets/model_config_dialog.dart';
+ 
+ import 'discover_item.dart';
+ 
++import '../../widgets/engine_button.dart';
++
+ // ─── Right panel: model detail ────────────────────────────────────
+ 
+ class ModelDetailPanel extends ConsumerStatefulWidget {
+@@ -297,7 +299,7 @@ class _ModelDetailPanelState extends ConsumerState<ModelDetailPanel> {
+     final gpu = ref.watch(gpuInfoProvider).valueOrNull ?? const GPUInfo();
+     final localModels = ref.watch(localModelsProvider).valueOrNull ?? [];
+     final downloads = ref.watch(downloadProgressProvider).valueOrNull ?? [];
+-    final installed = ref.watch(llamaInstalledProvider).valueOrNull ?? false;
++    final installed = ref.watch(llamaInstalledProvider).valueOrNull ?? true;
+     final item = widget.item;
+     // Only this repo+file counts — other files can download concurrently
+     // (e.g. the setup wizard's chat + memory model) without flipping this
+@@ -878,12 +880,12 @@ class _ModelDetailPanelState extends ConsumerState<ModelDetailPanel> {
+               (m.repoId.isEmpty || m.repoId == widget.item.repoId));
+       final needsProjector = _hasMmprojInRepo && !localModel.isVision;
+       button = Expanded(
+-        child: ElevatedButton.icon(
++        child: !installed && !needsProjector
++            ? const EngineButton()
++            : ElevatedButton.icon(
+           onPressed: needsProjector
+               ? _download
+-              : !installed
+-                  ? null
+-                  : () => showDialog(
++              : () => showDialog(
+                         context: context,
+                         builder: (_) => ModelConfigDialog(model: localModel),
+                       ),
+@@ -891,9 +893,7 @@ class _ModelDetailPanelState extends ConsumerState<ModelDetailPanel> {
+               size: 18),
+           label: Text(needsProjector
+               ? L10n.t('download_missing_projector')
+-              : !installed
+-                  ? L10n.t('install_llama_cpp_first')
+-                  : L10n.t('start_sizeformatted', {'sizeFormatted': file.sizeFormatted})),
++              : L10n.t('start_sizeformatted', {'sizeFormatted': file.sizeFormatted})),
+           style: ElevatedButton.styleFrom(
+               padding: const EdgeInsets.symmetric(vertical: 14)),
+         ),
+diff --git a/frontend/lib/screens/model_store/my_models_tab.dart b/frontend/lib/screens/model_store/my_models_tab.dart
+index 0252cacc..6678a6f7 100644
+--- a/frontend/lib/screens/model_store/my_models_tab.dart
++++ b/frontend/lib/screens/model_store/my_models_tab.dart
+@@ -11,6 +11,8 @@ import '../../widgets/server_file_browser_dialog.dart';
+ import '../../core/friendly_error.dart';
+ import '../../widgets/error_retry.dart';
+ 
++import '../../widgets/engine_button.dart';
++
+ // ─── My Models tab (unchanged design) ────────────────────────────
+ 
+ class MyModelsTab extends ConsumerWidget {
+@@ -162,7 +164,7 @@ class _LocalModelCard extends ConsumerWidget {
+         (status?.starting ?? '').isNotEmpty &&
+         status?.modelPath == model.path;
+     final installed =
+-        ref.watch(llamaInstalledProvider).valueOrNull ?? false;
++        ref.watch(llamaInstalledProvider).valueOrNull ?? true;
+ 
+     return Container(
+       padding: const EdgeInsets.all(16),
+@@ -315,14 +317,13 @@ class _LocalModelCard extends ConsumerWidget {
+                       child: Text(L10n.t('download_the_rest'),
+                           style: const TextStyle(fontSize: 12)),
+                     )
++                  : !installed
++                  ? const SizedBox(width: 220, child: EngineButton(compact: true))
+                   : ElevatedButton(
+-                      onPressed: !installed
+-                          ? null
+-                          : () => showDialog(
+-                                context: context,
+-                                builder: (_) =>
+-                                    ModelConfigDialog(model: model),
+-                              ),
++                      onPressed: () => showDialog(
++                        context: context,
++                        builder: (_) => ModelConfigDialog(model: model),
++                      ),
+                       style: ElevatedButton.styleFrom(
+                         minimumSize: const Size(0, 34),
+                         padding: const EdgeInsets.symmetric(horizontal: 16),
+diff --git a/frontend/lib/widgets/engine_button.dart b/frontend/lib/widgets/engine_button.dart
+new file mode 100644
+index 00000000..0bf07422
+--- /dev/null
++++ b/frontend/lib/widgets/engine_button.dart
+@@ -0,0 +1,107 @@
++import 'dart:async';
++
++import 'package:flutter/material.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++
++import '../core/l10n.dart';
++import '../core/theme.dart';
++import '../providers/models_provider.dart';
++
++/// Stands where a model on this computer would be started while there is no engine
++/// yet: how far it has come when it is on its way, and a button that fetches it when
++/// it is not. An engine that comes by itself is noticed as well.
++class EngineButton extends ConsumerStatefulWidget {
++  const EngineButton({super.key, this.compact = false});
++
++  /// In a list, where every line has one: why it failed is then a tooltip.
++  final bool compact;
++
++  @override
++  ConsumerState<EngineButton> createState() => _EngineButtonState();
++}
++
++class _EngineButtonState extends ConsumerState<EngineButton> {
++  Timer? _timer;
++
++  @override
++  void initState() {
++    super.initState();
++    _look();
++    _timer = Timer.periodic(const Duration(seconds: 5), (_) => _look());
++  }
++
++  void _look() => ref.read(engineInstallProvider.notifier).look();
++
++  @override
++  void dispose() {
++    _timer?.cancel();
++    super.dispose();
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final c = MemoTheme.of(context);
++    final status = ref.watch(engineInstallProvider);
++    if (status.running) {
++      final loading = status.step == 'download';
++      return Column(
++        key: const Key('engine_coming'),
++        mainAxisSize: MainAxisSize.min,
++        crossAxisAlignment: CrossAxisAlignment.stretch,
++        children: [
++          Text(
++            loading
++                ? L10n.t('engine_coming', {'percent': '${status.percent}'})
++                : L10n.t('engine_unpacking'),
++            textAlign: TextAlign.center,
++            style: TextStyle(
++              fontSize: widget.compact ? 12 : 13,
++              color: c.textDim,
++            ),
++          ),
++          const SizedBox(height: 8),
++          LinearProgressIndicator(
++            value: loading && status.percent > 0 ? status.percent / 100 : null,
++            minHeight: 2,
++            backgroundColor: c.borderSoft,
++            color: MemoTheme.accent,
++          ),
++        ],
++      );
++    }
++    final failed = status.error.isNotEmpty;
++    return Column(
++      mainAxisSize: MainAxisSize.min,
++      crossAxisAlignment: CrossAxisAlignment.stretch,
++      children: [
++        if (failed && !widget.compact) ...[
++          Text(
++            status.error,
++            textAlign: TextAlign.center,
++            style: TextStyle(fontSize: 12, height: 1.4, color: c.textDim),
++          ),
++          const SizedBox(height: 8),
++        ],
++        Tooltip(
++          message: widget.compact ? status.error : '',
++          child: OutlinedButton(
++            key: const Key('engine_fetch'),
++            onPressed: () => ref.read(engineInstallProvider.notifier).start(),
++            style: OutlinedButton.styleFrom(
++              minimumSize: const Size(0, 34),
++              padding: EdgeInsets.symmetric(
++                horizontal: 16,
++                vertical: widget.compact ? 8 : 14,
++              ),
++            ),
++            child: Text(
++              L10n.t(failed ? 'engine_fetch_again' : 'engine_fetch'),
++              textAlign: TextAlign.center,
++              style: TextStyle(fontSize: widget.compact ? 12 : 13),
++            ),
++          ),
++        ),
++      ],
++    );
++  }
++}
+diff --git a/frontend/lib/widgets/settings/tabs/gpu_config_tab.dart b/frontend/lib/widgets/settings/tabs/gpu_config_tab.dart
+index 4dee63fd..b2f06041 100644
+--- a/frontend/lib/widgets/settings/tabs/gpu_config_tab.dart
++++ b/frontend/lib/widgets/settings/tabs/gpu_config_tab.dart
+@@ -17,6 +17,13 @@ class GpuConfigTab extends ConsumerStatefulWidget {
+ }
+ 
+ class GpuConfigTabState extends ConsumerState<GpuConfigTab> {
++  @override
++  void initState() {
++    super.initState();
++    // The engine may be on its way already.
++    ref.read(engineInstallProvider.notifier).look();
++  }
++
+   @override
+   Widget build(BuildContext context) {
+     final install = ref.watch(engineInstallProvider);

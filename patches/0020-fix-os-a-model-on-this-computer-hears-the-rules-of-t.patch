@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: BugraAkdemir <bugrakaptan5@gmail.com>
+From: Hale <hale-linux@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 08:11:51 +0300
 Subject: [PATCH] fix(os): a model on this computer hears the rules of the
  system too
@@ -13,13 +13,11 @@ has rules and tools of its own, and turns without tools stay as they were.
 
 The rules now say it the other way round: call the tool, the approval follows.
 ---
- internal/app/chat.go                       | 16 +-----
- internal/app/helpers.go                    |  3 ++
- internal/app/local_model_test.go           | 63 ++++++++++++++++++++++
- internal/app/os_prompt.go                  | 48 ++++++++++++++++-
- internal/app/testdata/llama-server/main.go | 11 +++-
- internal/app/whatsapp.go                   |  2 +-
- 6 files changed, 125 insertions(+), 18 deletions(-)
+ internal/app/chat.go      | 16 +------------
+ internal/app/helpers.go   |  3 +++
+ internal/app/os_prompt.go | 48 ++++++++++++++++++++++++++++++++++++++-
+ internal/app/whatsapp.go  |  2 +-
+ 4 files changed, 52 insertions(+), 17 deletions(-)
 
 diff --git a/internal/app/chat.go b/internal/app/chat.go
 index dbc5e902..a54f57e4 100644
@@ -72,98 +70,6 @@ index ffc2e94f..fe132827 100644
  		}
  	}
  
-diff --git a/internal/app/local_model_test.go b/internal/app/local_model_test.go
-index 6e3b142d..7b4b6078 100644
---- a/internal/app/local_model_test.go
-+++ b/internal/app/local_model_test.go
-@@ -3,6 +3,7 @@ package app
- import (
- 	"context"
- 	"errors"
-+	"fmt"
- 	"net"
- 	"os"
- 	"os/exec"
-@@ -12,10 +13,13 @@ import (
- 	"testing"
- 	"time"
- 
-+	"memo/internal/agent"
- 	"memo/internal/config"
-+	"memo/internal/identity"
- 	"memo/internal/llama"
- 	"memo/internal/modelstore"
- 	"memo/internal/provider"
-+	"memo/internal/sessions"
- )
- 
- // newLocalModelApp is an App with a real child process in place of llama-server
-@@ -372,6 +376,65 @@ func TestLocalModel_EffortReachesATurnWithTools(t *testing.T) {
- 	}
- }
- 
-+// A model on this computer hears the rules of the system as well. Its system prompt
-+// is a part of the first message, and there the rules got lost: it asked for
-+// permission in the chat instead of calling the tool.
-+func TestLocalModel_OnHale_HearsTheRulesOfTheSystem(t *testing.T) {
-+	const rules, coding = "This computer runs Hale", "Kodlama Ajanı"
-+	for name, ctxSize := range map[string]int{"small window": 8192, "large window": 16384} {
-+		t.Run(name, func(t *testing.T) {
-+			t.Setenv("KORTEKS_OS_MODE", "1")
-+			a, dir := newLocalModelApp(t)
-+			sm, err := sessions.NewManager(t.TempDir())
-+			if err != nil {
-+				t.Fatal(err)
-+			}
-+			a.sessions, a.agentExecutor = sm, agent.NewExecutor(t.TempDir(), nil, nil, nil)
-+			a.webSearchExecutor, a.events = agent.NewWebSearchExecutor(a.agentExecutor), &eventRing{}
-+			drainBackground(t, a)
-+			a.identity = identity.New("", "Memo", "casual", "", false)
-+			model := addModel(t, dir, "chat.gguf")
-+			if err := a.StartLocalModel(model, ctxSize, 0, -1); err != nil {
-+				t.Fatal(err)
-+			}
-+			if err := a.SetAgentEnabled(true); err != nil {
-+				t.Fatal(err)
-+			}
-+			for _, question := range []string{"Bluetooth hizmetini yeniden başlat", "Şimdi de sesi aç"} {
-+				a.SendMessage(question)
-+			}
-+			raw, err := os.ReadFile(model + ".requests")
-+			if err != nil {
-+				t.Fatal(err)
-+			}
-+			asked := 0
-+			for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
-+				if !strings.Contains(line, `"tools"`) {
-+					continue // a title for the chat
-+				}
-+				asked++
-+				if n := strings.Count(line, rules); n != 1 || strings.Contains(line, coding) {
-+					t.Errorf("request %d holds the rules of the system %d times, want once and not the general ones: %.300s", asked, n, line)
-+				}
-+			}
-+			if asked < 2 {
-+				t.Errorf("the engine was asked %d times with tools, want 2", asked)
-+			}
-+
-+			chat := sm.GetActiveID()
-+			if msgs := a.buildMessagesForSession(context.WithValue(t.Context(), ownRulesKey{}, true), chat, "Merhaba", nil, nil); strings.Contains(fmt.Sprint(msgs), rules) {
-+				t.Error("the WhatsApp assistant has rules of its own")
-+			}
-+			if err := a.SetAgentEnabled(false); err != nil {
-+				t.Fatal(err)
-+			}
-+			if msgs := a.buildMessagesForSession(t.Context(), chat, "Merhaba", nil, nil); strings.Contains(fmt.Sprint(msgs), rules) {
-+				t.Error("rules for tools although there are none")
-+			}
-+		})
-+	}
-+}
-+
- func TestAutoStartLocalModel(t *testing.T) {
- 	a, dir := newLocalModelApp(t)
- 	chat := addModel(t, dir, "chat.gguf")
 diff --git a/internal/app/os_prompt.go b/internal/app/os_prompt.go
 index ef2a9080..216464fb 100644
 --- a/internal/app/os_prompt.go
@@ -237,40 +143,6 @@ index ef2a9080..216464fb 100644
  // narrationPrompt is the rule on what to tell the person while working.
  func narrationPrompt() string {
  	if agent.OSMode() {
-diff --git a/internal/app/testdata/llama-server/main.go b/internal/app/testdata/llama-server/main.go
-index dacccc37..e0b826bb 100644
---- a/internal/app/testdata/llama-server/main.go
-+++ b/internal/app/testdata/llama-server/main.go
-@@ -4,11 +4,15 @@
- //	*damaged*  prints llama.cpp's complaint about a cut-off file and exits
- //	*slow*     is not ready until <model>.ready exists
- //	anything else is ready at once
-+//
-+// It writes its starts to <model>.starts and the questions it is asked to
-+// <model>.requests, one a line.
- package main
- 
- import (
- 	"encoding/json"
- 	"fmt"
-+	"io"
- 	"net/http"
- 	"os"
- 	"path/filepath"
-@@ -56,7 +60,12 @@ func main() {
- 		var req struct {
- 			Stream bool `json:"stream"`
- 		}
--		_ = json.NewDecoder(r.Body).Decode(&req)
-+		raw, _ := io.ReadAll(r.Body)
-+		_ = json.Unmarshal(raw, &req)
-+		if f, err := os.OpenFile(model+".requests", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
-+			_, _ = f.Write(append(raw, '\n'))
-+			f.Close()
-+		}
- 		text, _ := json.Marshal("answer from " + name)
- 		if !req.Stream {
- 			fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":%s},"finish_reason":"stop"}]}`, text)
 diff --git a/internal/app/whatsapp.go b/internal/app/whatsapp.go
 index 1ab349d1..ef41a59b 100644
 --- a/internal/app/whatsapp.go

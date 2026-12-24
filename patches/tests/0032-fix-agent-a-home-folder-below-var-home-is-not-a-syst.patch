@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:03:34 +0300
+Subject: [PATCH] fix(agent): a home folder below /var/home is not a system
+ folder
+
+Image based systems keep the home folders there and make /home a link. The file tools called them protected system data, and self_clone refused to write to them.
+---
+ internal/agent/tools/file_test.go | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/internal/agent/tools/file_test.go b/internal/agent/tools/file_test.go
+index a872bebb..87b5965f 100644
+--- a/internal/agent/tools/file_test.go
++++ b/internal/agent/tools/file_test.go
+@@ -9,6 +9,8 @@ import (
+ 	"testing"
+ )
+ 
++import "runtime"
++
+ // TestValidatePath_RejectsUnlistedAbsolutePathOutsideBase is the regression
+ // guard for BUG-H2 as originally reported: it claimed any absolute path
+ // outside the project directory that isn't in the (short, hardcoded)
+@@ -260,3 +262,24 @@ func firstLine(s string) string {
+ 	}
+ 	return s
+ }
++
++// On an image based system /home is a link to /var/home. The folders there are
++// the person's, not the system's: no "protected system directory", and
++// self_clone may write there as it may below /home.
++func TestHomeBelowVarIsAHome(t *testing.T) {
++	if runtime.GOOS == "windows" {
++		t.Skip("no /var/home there")
++	}
++	if p, ok := isUnderProtectedSystemPath("/var/home/deniz/Belgeler", selfCloneProtectedPaths()); ok {
++		t.Errorf("self_clone takes a home folder for %s", p)
++	}
++	for _, path := range []string{"/var/homework", "/var/home", "/var/lib/x"} {
++		if p, ok := isUnderProtectedSystemPath(path, selfCloneProtectedPaths()); !ok || p != "/var/" {
++			t.Errorf("%s is not protected any more", path)
++		}
++	}
++	_, err := validatePath("/var/home/deniz/Belgeler/liste.txt", t.TempDir())
++	if err == nil || strings.Contains(err.Error(), "protected system") || !strings.Contains(err.Error(), "change_directory") {
++		t.Errorf("a file in another folder of the person: %v", err)
++	}
++}

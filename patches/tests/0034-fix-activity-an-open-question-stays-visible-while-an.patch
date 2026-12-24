@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:03:34 +0300
+Subject: [PATCH] fix(activity): an open question stays visible while another
+ chat works
+
+A second chat that came and went left the state at thinking, although the first one was waiting for the person.
+---
+ internal/app/activity_test.go | 43 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 43 insertions(+)
+
+diff --git a/internal/app/activity_test.go b/internal/app/activity_test.go
+index 131c9e67..cf22112c 100644
+--- a/internal/app/activity_test.go
++++ b/internal/app/activity_test.go
+@@ -20,6 +20,7 @@ func resetActivity(t *testing.T) *App {
+ 	t.Helper()
+ 	globalActivity.mu.Lock()
+ 	globalActivity.turns = 0
++	clear(globalActivity.asked)
+ 	globalActivity.setLocked(models.ActivityStatus{State: models.ActivityIdle})
+ 	globalActivity.mu.Unlock()
+ 	lastLiveModeSpeaking.Store(0)
+@@ -246,6 +247,48 @@ func TestActivity_WaitingForThePerson(t *testing.T) {
+ 	}
+ }
+ 
++// Two chats: one asks, the other comes and goes. The question is still there.
++func TestActivity_AQuestionOutlivesAnotherTurn(t *testing.T) {
++	a := resetActivity(t)
++	original := activityDoneTimeout
++	activityDoneTimeout = 10 * time.Millisecond
++	defer func() { activityDoneTimeout = original }()
++	state := func() models.ActivityState { return a.GetActivityStatus().State }
++	ask := func(s agent.StepState) agent.AgentEvent {
++		return agent.AgentEvent{Type: agent.EventToolExecuting, ToolName: "run_command", Step: &agent.Step{ID: "q", State: s}}
++	}
++
++	endFirst := beginTurn()
++	agent.GlobalActivityHook(ask(agent.StepWaiting))
++	endSecond := beginTurn()
++	if got := state(); got != models.ActivityThinking {
++		t.Errorf("the second turn works: %q", got)
++	}
++	endSecond() // it failed, without a last answer
++	if got := a.GetActivityStatus(); got.State != models.ActivityWaiting || got.ToolName != "run_command" {
++		t.Errorf("after a failed second turn: %+v, want the question", got)
++	}
++
++	endThird := beginTurn()
++	agent.GlobalActivityHook(agent.AgentEvent{Type: agent.EventFinalResponse})
++	endThird()
++	time.Sleep(40 * time.Millisecond)
++	if got := state(); got != models.ActivityWaiting {
++		t.Errorf("after a finished third turn: %q, want waiting", got)
++	}
++
++	agent.GlobalActivityHook(ask(agent.StepWorking))
++	agent.GlobalActivityHook(agent.AgentEvent{Type: agent.EventFinalResponse})
++	time.Sleep(40 * time.Millisecond)
++	if got := state(); got != models.ActivityThinking {
++		t.Errorf("answered: %q, want thinking until the turn ends", got)
++	}
++	endFirst()
++	if got := state(); got != models.ActivityIdle {
++		t.Errorf("at the end: %q, want idle", got)
++	}
++}
++
+ func TestWatchActivity_WakesOnChange(t *testing.T) {
+ 	a := resetActivity(t)
+ 	_, changed := a.WatchActivity()

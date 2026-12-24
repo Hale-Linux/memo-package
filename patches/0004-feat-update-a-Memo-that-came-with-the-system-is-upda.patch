@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: BugraAkdemir <bugrakaptan5@gmail.com>
+From: Hale <hale-linux@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 02:18:08 +0300
 Subject: [PATCH] feat(update): a Memo that came with the system is updated
  with the system
@@ -16,46 +16,43 @@ named updated-by-system beside the program. Memo then
   close: the backend is a service of the system there and goes on without
   its window.
 ---
- cli_flags.go                                  |   5 +
- frontend/lib/core/l10n.dart                   |   2 +
- frontend/lib/core/system_install.dart         |  19 +++
- frontend/lib/core/system_install_io.dart      |   8 ++
- frontend/lib/core/system_install_stub.dart    |   1 +
- frontend/lib/core/tray_controller.dart        |   3 +
- frontend/lib/models/app_update.dart           |   5 +-
- .../lib/widgets/settings/settings_search.dart |   8 +-
- .../widgets/settings/update_check_card.dart   | 109 +++++++++---------
- .../test/widgets/settings_search_test.dart    |  11 ++
- .../test/widgets/update_check_card_test.dart  |   9 ++
- internal/app/cliadmin.go                      |  22 ++++
- internal/app/update.go                        |  26 +++++
- internal/app/update_system_test.go            |  98 ++++++++++++++++
- internal/replcli/commands.go                  |   5 +
- internal/replcli/l10n.go                      |   2 +
- internal/updater/system.go                    |  28 +++++
- internal/updater/system_test.go               |  30 +++++
- internal/updater/types.go                     |   2 +
- 19 files changed, 336 insertions(+), 57 deletions(-)
+ cli_flags.go                                  |  6 ++++
+ frontend/lib/core/l10n.dart                   | 10 ++++---
+ frontend/lib/core/l10n_system.dart            | 12 ++++++++
+ frontend/lib/core/system_install.dart         | 19 +++++++++++++
+ frontend/lib/core/system_install_io.dart      |  8 ++++++
+ frontend/lib/core/system_install_stub.dart    |  1 +
+ frontend/lib/core/tray_controller.dart        |  4 +++
+ frontend/lib/models/app_update.dart           |  5 ++--
+ .../lib/widgets/settings/settings_search.dart |  9 ++++--
+ .../widgets/settings/update_check_card.dart   | 16 +++++++++++
+ internal/app/cliadmin.go                      | 26 +++++++++++++++++
+ internal/app/update.go                        | 26 +++++++++++++++++
+ internal/replcli/commands.go                  |  6 ++++
+ internal/replcli/l10n.go                      |  2 ++
+ internal/updater/system.go                    | 28 +++++++++++++++++++
+ internal/updater/types.go                     |  2 ++
+ 16 files changed, 171 insertions(+), 9 deletions(-)
+ create mode 100644 frontend/lib/core/l10n_system.dart
  create mode 100644 frontend/lib/core/system_install.dart
  create mode 100644 frontend/lib/core/system_install_io.dart
  create mode 100644 frontend/lib/core/system_install_stub.dart
- create mode 100644 internal/app/update_system_test.go
  create mode 100644 internal/updater/system.go
- create mode 100644 internal/updater/system_test.go
 
 diff --git a/cli_flags.go b/cli_flags.go
-index 47f8f363..ecc0faaf 100644
+index 47f8f363..5c8e0a8e 100644
 --- a/cli_flags.go
 +++ b/cli_flags.go
-@@ -15,6 +15,7 @@ import (
- 	"memo/internal/config"
- 	"memo/internal/llama"
+@@ -17,6 +17,8 @@ import (
  	"memo/internal/replcli"
-+	"memo/internal/updater"
  )
  
++import "memo/internal/updater"
++
  // Public endpoints the informational flags point at. Kept next to each other
-@@ -153,6 +154,10 @@ func runOpenURL(label, u string) int {
+ // so there is one place to fix if any of them ever moves — README.md, the
+ // installer scripts and frontend/lib/widgets/settings/tabs/report_bug_tab.dart
+@@ -153,6 +155,10 @@ func runOpenURL(label, u string) int {
  // REPL's own /update command runs; kept here as a flag so it also works
  // without starting a session first.
  func runUpdate() int {
@@ -67,25 +64,57 @@ index 47f8f363..ecc0faaf 100644
  
  	fmt.Println(script)
 diff --git a/frontend/lib/core/l10n.dart b/frontend/lib/core/l10n.dart
-index b8ebb65b..e9c6de90 100644
+index b8ebb65b..f4641b94 100644
 --- a/frontend/lib/core/l10n.dart
 +++ b/frontend/lib/core/l10n.dart
-@@ -2582,6 +2582,7 @@ class L10n {
-     'about_update_check': 'Güncellemeleri denetle',
-     'about_update_show': 'Güncellemeyi göster',
-     'about_update_up_to_date': 'Memo güncel.',
-+    'about_update_by_system': 'Memo sistemle birlikte güncellenir.',
-     'about_update_never': 'Güncellemeler henüz denetlenmedi.',
-     'about_update_checked_at': 'Son denetim: \${when}',
-     'about_update_check_failed': 'Güncelleme sunucusuna ulaşılamadı. İnternet bağlantını kontrol edip yeniden dene.',
-@@ -6728,6 +6729,7 @@ class L10n {
-     'about_update_check': 'Check for updates',
-     'about_update_show': 'Show the update',
-     'about_update_up_to_date': 'Memo is up to date.',
-+    'about_update_by_system': 'Memo is updated together with the system.',
-     'about_update_never': 'Updates have not been checked yet.',
-     'about_update_checked_at': 'Last checked: \${when}',
-     'about_update_check_failed': 'The update server could not be reached. Check your internet connection and try again.',
+@@ -1,5 +1,7 @@
+ import 'package:flutter/widgets.dart';
+ 
++import 'l10n_system.dart';
++
+ /// Simple i18n system for Memo — English (default) + Turkish.
+ ///
+ /// The default flipped to English on 2026-08-13: Memo ships self-hosted
+@@ -32,8 +34,8 @@ class L10n {
+   static void removeListener(VoidCallback cb) => _listeners.remove(cb);
+ 
+   static String t(String key, [Map<String, String>? args]) {
+-    final map = _locale == MemoLocale.tr ? _tr : _en;
+-    var val = map[key] ?? key;
++    final (own, map) = _locale == MemoLocale.tr ? (systemTr, _tr) : (systemEn, _en);
++    var val = own[key] ?? map[key] ?? key;
+     if (args != null) {
+       for (final e in args.entries) {
+         // Both spellings substitute. The house style is '\${name}', but a
+@@ -50,8 +52,8 @@ class L10n {
+   /// The text for [key] in every language, for a search that should find a
+   /// setting whichever language its name was learned in.
+   static List<String> inAllLanguages(String key) => [
+-        for (final map in const [_tr, _en])
+-          if (map[key] case final text?) text,
++        for (final (own, map) in const [(systemTr, _tr), (systemEn, _en)])
++          if (own[key] ?? map[key] case final text?) text,
+       ];
+ 
+   // ─── Turkish ──────────────────────────────────────────────────
+diff --git a/frontend/lib/core/l10n_system.dart b/frontend/lib/core/l10n_system.dart
+new file mode 100644
+index 00000000..c0f0cb41
+--- /dev/null
++++ b/frontend/lib/core/l10n_system.dart
+@@ -0,0 +1,12 @@
++/// The words that Memo has for a system it belongs to, and the few that it says
++/// in another way there. They are looked up before those of l10n.dart, and they
++/// stand in a file of their own so that Memo can go on changing that one.
++library;
++
++const systemTr = <String, String>{
++  'about_update_by_system': 'Memo sistemle birlikte güncellenir.',
++};
++
++const systemEn = <String, String>{
++  'about_update_by_system': 'Memo is updated together with the system.',
++};
 diff --git a/frontend/lib/core/system_install.dart b/frontend/lib/core/system_install.dart
 new file mode 100644
 index 00000000..5a62d4b7
@@ -133,18 +162,19 @@ index 00000000..02adb9df
 @@ -0,0 +1 @@
 +bool hasSystemMarker() => false;
 diff --git a/frontend/lib/core/tray_controller.dart b/frontend/lib/core/tray_controller.dart
-index 60b461e5..f128e7f4 100644
+index 60b461e5..3f04be49 100644
 --- a/frontend/lib/core/tray_controller.dart
 +++ b/frontend/lib/core/tray_controller.dart
-@@ -20,6 +20,7 @@ import '../providers/models_provider.dart';
- import '../providers/pause_provider.dart';
+@@ -21,6 +21,8 @@ import '../providers/pause_provider.dart';
  import '../providers/settings_provider.dart';
  import 'l10n.dart';
-+import 'system_install.dart';
  
++import 'system_install.dart';
++
  /// Whether the system tray / window-close-interception feature can run at
  /// all — window_manager and tray_manager only ship native implementations
-@@ -73,6 +74,8 @@ class _TrayControllerState extends ConsumerState<TrayController>
+ /// for these three platforms (see their pubspec.yaml `platforms:` blocks);
+@@ -73,6 +75,8 @@ class _TrayControllerState extends ConsumerState<TrayController>
      try {
        await windowManager.ensureInitialized();
        if (!mounted) return;
@@ -170,16 +200,15 @@ index 5ca68847..bb2524f2 100644
    final int sizeBytes;
    final String downloadUrl;
 diff --git a/frontend/lib/widgets/settings/settings_search.dart b/frontend/lib/widgets/settings/settings_search.dart
-index 2c6bce2e..5ab28ed1 100644
+index 2c6bce2e..bfbaa809 100644
 --- a/frontend/lib/widgets/settings/settings_search.dart
 +++ b/frontend/lib/widgets/settings/settings_search.dart
-@@ -1,16 +1,18 @@
- import '../../core/l10n.dart';
- import '../../core/platform_capabilities.dart';
+@@ -3,14 +3,17 @@ import '../../core/platform_capabilities.dart';
  import '../../core/search_fold.dart';
-+import '../../core/system_install.dart';
  import '../../core/tray_controller.dart';
  
++import '../../core/system_install.dart';
++
  /// The pill sections of the General tab, so a search hit can open the right one.
  enum GeneralSection { basics, desktop, features, reset, cli }
  
@@ -196,7 +225,7 @@ index 2c6bce2e..5ab28ed1 100644
      };
  
 diff --git a/frontend/lib/widgets/settings/update_check_card.dart b/frontend/lib/widgets/settings/update_check_card.dart
-index 347a20e5..76732920 100644
+index 347a20e5..dea15805 100644
 --- a/frontend/lib/widgets/settings/update_check_card.dart
 +++ b/frontend/lib/widgets/settings/update_check_card.dart
 @@ -73,6 +73,9 @@ class _UpdateCheckCardState extends ConsumerState<UpdateCheckCard> {
@@ -204,117 +233,17 @@ index 347a20e5..76732920 100644
      final info = _answer ?? ref.watch(updateInfoProvider).valueOrNull;
      final skipped = ref.watch(skippedUpdateProvider);
 +    if (info != null && info.mode == 'system' && info.components.isEmpty) {
-+      return _panel(theme, [Text(L10n.t('about_update_by_system'))]);
++      return _bySystem(theme);
 +    }
  
      final String text;
      var color = theme.textMain;
-@@ -106,63 +109,65 @@ class _UpdateCheckCardState extends ConsumerState<UpdateCheckCard> {
-         skipped.isNotEmpty &&
-         skipped == info.latest;
- 
--    return Container(
--      padding: const EdgeInsets.all(16),
--      decoration: BoxDecoration(
--        color: theme.bgPanel,
--        borderRadius: BorderRadius.circular(MemoTheme.radiusMd),
--        border: Border.all(color: theme.borderSoft),
-+    return _panel(theme, [
-+      Text(
-+        text,
-+        style: TextStyle(fontWeight: FontWeight.w600, color: color),
+@@ -165,4 +168,17 @@ class _UpdateCheckCardState extends ConsumerState<UpdateCheckCard> {
        ),
--      child: Column(
--        crossAxisAlignment: CrossAxisAlignment.start,
-+      if (checkedAt != null) ...[
-+        const SizedBox(height: 4),
-+        Text(
-+          L10n.t('about_update_checked_at', {'when': _when(checkedAt)}),
-+          style: TextStyle(fontSize: 12, color: theme.textDim),
-+        ),
-+      ],
-+      if (skippedThis) ...[
-+        const SizedBox(height: 8),
-+        Text(
-+          L10n.t('about_update_skipped', {'version': skipped}),
-+          style: TextStyle(fontSize: 13, color: theme.textDim),
-+        ),
-+        TextButton(
-+          onPressed: () => ref.read(skippedUpdateProvider.notifier).clear(),
-+          child: Text(L10n.t('about_update_unskip')),
-+        ),
-+      ],
-+      const SizedBox(height: 12),
-+      Wrap(
-+        spacing: 8,
-+        runSpacing: 8,
-         children: [
--          Text(
--            text,
--            style: TextStyle(fontWeight: FontWeight.w600, color: color),
-+          OutlinedButton.icon(
-+            onPressed: _checking ? null : _check,
-+            icon: _checking
-+                ? const SizedBox(
-+                    width: 16,
-+                    height: 16,
-+                    child: CircularProgressIndicator(strokeWidth: 2),
-+                  )
-+                : const Icon(Icons.refresh_rounded, size: 18),
-+            label: Text(L10n.t('about_update_check')),
-           ),
--          if (checkedAt != null) ...[
--            const SizedBox(height: 4),
--            Text(
--              L10n.t('about_update_checked_at', {'when': _when(checkedAt)}),
--              style: TextStyle(fontSize: 12, color: theme.textDim),
--            ),
--          ],
--          if (skippedThis) ...[
--            const SizedBox(height: 8),
--            Text(
--              L10n.t('about_update_skipped', {'version': skipped}),
--              style: TextStyle(fontSize: 13, color: theme.textDim),
--            ),
--            TextButton(
--              onPressed: () => ref.read(skippedUpdateProvider.notifier).clear(),
--              child: Text(L10n.t('about_update_unskip')),
-+          if (offered != null)
-+            FilledButton(
-+              onPressed: () => _show(offered),
-+              child: Text(L10n.t('about_update_show')),
-             ),
--          ],
--          const SizedBox(height: 12),
--          Wrap(
--            spacing: 8,
--            runSpacing: 8,
--            children: [
--              OutlinedButton.icon(
--                onPressed: _checking ? null : _check,
--                icon: _checking
--                    ? const SizedBox(
--                        width: 16,
--                        height: 16,
--                        child: CircularProgressIndicator(strokeWidth: 2),
--                      )
--                    : const Icon(Icons.refresh_rounded, size: 18),
--                label: Text(L10n.t('about_update_check')),
--              ),
--              if (offered != null)
--                FilledButton(
--                  onPressed: () => _show(offered),
--                  child: Text(L10n.t('about_update_show')),
--                ),
--            ],
--          ),
-         ],
-       ),
--    );
-+    ]);
+     );
    }
 +
-+  Widget _panel(ThemeColors theme, List<Widget> children) => Container(
++  Widget _bySystem(ThemeColors theme) => Container(
 +        padding: const EdgeInsets.all(16),
 +        decoration: BoxDecoration(
 +          color: theme.bgPanel,
@@ -323,79 +252,28 @@ index 347a20e5..76732920 100644
 +        ),
 +        child: Column(
 +          crossAxisAlignment: CrossAxisAlignment.start,
-+          children: children,
++          children: [Text(L10n.t('about_update_by_system'))],
 +        ),
 +      );
  }
-diff --git a/frontend/test/widgets/settings_search_test.dart b/frontend/test/widgets/settings_search_test.dart
-index d3489c56..70c4fd09 100644
---- a/frontend/test/widgets/settings_search_test.dart
-+++ b/frontend/test/widgets/settings_search_test.dart
-@@ -1,5 +1,6 @@
- import 'package:flutter_test/flutter_test.dart';
- import 'package:memo_flutter/core/l10n.dart';
-+import 'package:memo_flutter/core/system_install.dart';
- import 'package:memo_flutter/widgets/settings/settings_search.dart';
- 
- SettingsHit? _search(int tab, String titleKey, String query) => searchSettingsTab(
-@@ -52,6 +53,16 @@ void main() {
-     }
-   });
- 
-+  test('a Memo of the system has no tray, mascot or uninstalling', () {
-+    addTearDown(() => debugPartOfSystem = null);
-+    expect(partOfSystem, isFalse);
-+    expect(generalSectionAvailable(GeneralSection.desktop), isTrue);
-+    debugPartOfSystem = true;
-+    expect(generalSectionAvailable(GeneralSection.desktop), isFalse);
-+    expect(generalSectionAvailable(GeneralSection.cli), isFalse);
-+    expect(generalSectionAvailable(GeneralSection.basics), isTrue);
-+  });
-+
-   test('a hit says why, unless the name of the page says it already', () {
-     L10n.setLocale(MemoLocale.tr);
-     expect(_search(3, 'memory', 'bellek')!.reason, isNotNull);
-diff --git a/frontend/test/widgets/update_check_card_test.dart b/frontend/test/widgets/update_check_card_test.dart
-index 26cfd164..9509c59b 100644
---- a/frontend/test/widgets/update_check_card_test.dart
-+++ b/frontend/test/widgets/update_check_card_test.dart
-@@ -65,6 +65,15 @@ void main() {
-     return backend;
-   }
- 
-+  testWidgets('a Memo of the system says who updates it and asks nobody',
-+      (tester) async {
-+    final backend = await pump(tester,
-+        atStart: const AppUpdateInfo(current: 'V5.3.0', latest: 'V5.3.0', mode: 'system'));
-+    expect(find.text(L10n.t('about_update_by_system')), findsOneWidget);
-+    expect(find.text(L10n.t('about_update_check')), findsNothing);
-+    expect(backend.requests, isEmpty);
-+  });
-+
-   testWidgets('says that Memo is up to date, and asks the server afresh',
-       (tester) async {
-     final backend = await pump(tester);
 diff --git a/internal/app/cliadmin.go b/internal/app/cliadmin.go
-index a81183f5..ea2475e7 100644
+index a81183f5..a792071d 100644
 --- a/internal/app/cliadmin.go
 +++ b/internal/app/cliadmin.go
-@@ -1,6 +1,7 @@
- package app
- 
- import (
-+	"errors"
- 	"fmt"
- 	"io"
- 	"io/fs"
-@@ -12,6 +13,7 @@ import (
- 
- 	"memo/internal/config"
+@@ -14,6 +14,12 @@ import (
  	"memo/internal/logx"
-+	"memo/internal/updater"
  )
  
++import (
++	"errors"
++
++	"memo/internal/updater"
++)
++
  // memoHomeDir returns ~/.memo — the writable root run_memo.sh/get-memo.sh
-@@ -30,9 +32,23 @@ func memoHomeDir() (string, error) {
+ // use for the CLI binary, engine binaries, and (via MEMO_DATA_DIR) all
+ // persistent data. Windows has no equivalent: memo.exe living in {app},
+@@ -30,9 +36,23 @@ func memoHomeDir() (string, error) {
  	return filepath.Join(home, ".memo"), nil
  }
  
@@ -419,7 +297,7 @@ index a81183f5..ea2475e7 100644
  	home, err := os.UserHomeDir()
  	if err != nil {
  		return err
-@@ -59,6 +75,9 @@ func (a *App) RemoveCLI() error {
+@@ -59,6 +79,9 @@ func (a *App) RemoveCLI() error {
  // manual action for when the terminal `memo` command is stale or broken
  // (e.g. it still points at a build from before the last rebuild).
  func (a *App) ReinstallCLI() error {
@@ -429,7 +307,7 @@ index a81183f5..ea2475e7 100644
  	memoHome, err := memoHomeDir()
  	if err != nil {
  		return err
-@@ -119,6 +138,9 @@ func (a *App) ReinstallCLI() error {
+@@ -119,6 +142,9 @@ func (a *App) ReinstallCLI() error {
  // is returned ("" when there was none). When it cannot be saved nothing at all is
  // removed: "keep my memory" must never end with the memory gone.
  func (a *App) UninstallMemo(keepMemory bool) (string, error) {
@@ -502,123 +380,20 @@ index 5f33d660..f5d504f2 100644
  // engineFolder returns the engine folder in use for a component, or "" when the
  // engine comes from somewhere Memo does not own.
  func (a *App) engineFolder(name components.Name) string {
-diff --git a/internal/app/update_system_test.go b/internal/app/update_system_test.go
-new file mode 100644
-index 00000000..df68bcde
---- /dev/null
-+++ b/internal/app/update_system_test.go
-@@ -0,0 +1,98 @@
-+// SPDX-License-Identifier: AGPL-3.0-or-later
-+
-+package app
-+
-+import (
-+	"context"
-+	"errors"
-+	"os"
-+	"path/filepath"
-+	"testing"
-+
-+	"memo/internal/updater"
-+)
-+
-+func systemFacts() *installFacts {
-+	f := facts("linux", "amd64", "/usr/lib/memo/memo-backend", nil,
-+		"/usr/lib/memo/memo-backend", "/usr/lib/memo/run_memo.sh", "/usr/lib/memo/"+updater.SystemMarker)
-+	return &f
-+}
-+
-+func TestClassifyInstall_TheSystemComesFirst(t *testing.T) {
-+	if mode, dir, launcher := classifyInstall(*systemFacts()); mode != updater.ModeSystem || dir != "" || launcher != "" {
-+		t.Errorf("got (%s, %q, %q)", mode, dir, launcher)
-+	}
-+	arm := *systemFacts()
-+	arm.GOARCH = "arm64" // no published build, but the marker still decides
-+	if mode, _, _ := classifyInstall(arm); mode != updater.ModeSystem {
-+		t.Errorf("arm64: %s", mode)
-+	}
-+}
-+
-+func TestCheckForUpdate_TheSystemUpdatesMemo(t *testing.T) {
-+	cleanOverride(t)
-+	t.Chdir(t.TempDir())
-+	t.Setenv("PATH", t.TempDir()) // no engine of the computer either
-+	t.Setenv("HOME", t.TempDir())
-+	s := newSite(t)
-+	s.beacon("V9.9.9", map[string]any{"required_update": true, "components": map[string]string{"llama": "b99999"}})
-+	a := updApp(t, s, "V5.3.0", systemFacts())
-+
-+	info, err := a.CheckForUpdate(context.Background(), true)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	if info.Available || info.Required || info.Mode != updater.ModeSystem || info.Latest != "V5.3.0" || info.DownloadURL != "" || info.Error != "" {
-+		t.Errorf("info = %+v", info)
-+	}
-+	if v, err := a.CheckLatestVersion(); v != "" || err != nil {
-+		t.Errorf("CheckLatestVersion = %q, %v", v, err)
-+	}
-+	if n := s.hits.Load(); n != 0 {
-+		t.Errorf("%d requests left the computer, want none", n)
-+	}
-+	if err := a.runAppUpdate(context.Background()); err == nil {
-+		t.Error("an update was started")
-+	}
-+}
-+
-+func TestCheckForUpdate_EnginesMemoFetchedStayItsJob(t *testing.T) {
-+	cleanOverride(t)
-+	engineTree(t, "b9441")
-+	s := newSite(t)
-+	s.beacon("V9.9.9", map[string]any{"components": map[string]string{"llama": "b11456"}})
-+	s.componentManifest("llama", "b11456", "5.3.0", llamaFile("https://data.memocpp.com/x.tar.gz"))
-+	a := compApp(t, s, "V5.3.0")
-+	a.update.facts = systemFacts()
-+
-+	info, _ := a.CheckForUpdate(context.Background(), true)
-+	if info.Available || info.Latest != "V5.3.0" {
-+		t.Errorf("Memo itself was offered: %+v", info)
-+	}
-+	if c := findComp(info, "llama"); c == nil || !c.Available || c.Latest != "b11456" {
-+		t.Errorf("llama = %+v", c)
-+	}
-+}
-+
-+func TestTheProgramOfTheSystemIsLeftAlone(t *testing.T) {
-+	home := t.TempDir()
-+	t.Setenv("HOME", home)
-+	mine := filepath.Join(home, ".memo", "bin", "memo")
-+	writeTestFile(t, mine, "x")
-+	a := &App{}
-+	a.update.facts = systemFacts()
-+
-+	_, uninstall := a.UninstallMemo(false)
-+	for name, err := range map[string]error{"reinstall": a.ReinstallCLI(), "remove": a.RemoveCLI(), "uninstall": uninstall} {
-+		var worded *WordedError
-+		if !errors.As(err, &worded) || worded.ErrorCode() != "updated_by_system" {
-+			t.Errorf("%s: %v", name, err)
-+		}
-+	}
-+	if _, err := os.Stat(mine); err != nil {
-+		t.Errorf("something was removed: %v", err)
-+	}
-+	if _, err := os.Stat(filepath.Join(home, ".local")); err == nil {
-+		t.Error("a second memo command was written")
-+	}
-+}
 diff --git a/internal/replcli/commands.go b/internal/replcli/commands.go
-index 46d599aa..6f5e5104 100644
+index 46d599aa..448e74ab 100644
 --- a/internal/replcli/commands.go
 +++ b/internal/replcli/commands.go
-@@ -7,6 +7,7 @@ import (
- 	"memo/internal/mail"
- 	"memo/internal/memory/memcmd"
- 	"memo/internal/twin"
-+	"memo/internal/updater"
- 	"net"
- 	"net/url"
- 	"os"
-@@ -987,6 +988,10 @@ func (s *session) findModel(name string, wantEmbedding bool) (*LocalModel, error
+@@ -18,6 +18,8 @@ import (
+ 	"time"
+ )
+ 
++import "memo/internal/updater"
++
+ // handleCommand dispatches a "/"-prefixed line typed at the prompt. /exit is
+ // handled by the caller before this is reached. Returns true if the REPL
+ // should exit (only possible via the "/" arrow-key menu's Exit entry).
+@@ -987,6 +989,10 @@ func (s *session) findModel(name string, wantEmbedding bool) (*LocalModel, error
  // /remote's ngrok-token prompt and every agent tool permission prompt in
  // this codebase already treat carefully, never silently.
  func (s *session) cmdUpdate() {
@@ -682,42 +457,6 @@ index 00000000..2c7c055e
 +	}
 +	_, err = os.Stat(filepath.Join(filepath.Dir(exe), SystemMarker))
 +	return err == nil
-+}
-diff --git a/internal/updater/system_test.go b/internal/updater/system_test.go
-new file mode 100644
-index 00000000..b3f56177
---- /dev/null
-+++ b/internal/updater/system_test.go
-@@ -0,0 +1,30 @@
-+// SPDX-License-Identifier: AGPL-3.0-or-later
-+
-+package updater
-+
-+import (
-+	"os"
-+	"path/filepath"
-+	"testing"
-+)
-+
-+func TestBySystem(t *testing.T) {
-+	exe, err := os.Executable() // the test binary, in a folder of its own
-+	if err != nil {
-+		t.Skip(err)
-+	}
-+	if real, err := filepath.EvalSymlinks(exe); err == nil {
-+		exe = real
-+	}
-+	if BySystem() {
-+		t.Fatal("no marker, yet the system is said to update Memo")
-+	}
-+	marker := filepath.Join(filepath.Dir(exe), SystemMarker)
-+	if err := os.WriteFile(marker, nil, 0o644); err != nil {
-+		t.Skip(err)
-+	}
-+	defer os.Remove(marker)
-+	if !BySystem() {
-+		t.Error("the marker beside the program was not seen")
-+	}
 +}
 diff --git a/internal/updater/types.go b/internal/updater/types.go
 index 3750d652..8ea99bbc 100644

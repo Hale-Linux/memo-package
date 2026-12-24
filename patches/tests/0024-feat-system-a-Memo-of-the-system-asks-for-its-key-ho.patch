@@ -1,0 +1,53 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 08:24:34 +0300
+Subject: [PATCH] feat(system): a Memo of the system asks for its key however
+ it was started
+
+By hand, or by `memo` in a terminal of a computer without the service, nobody sets
+MEMO_LOCAL_TOKEN_FILE, and any program could have started such a Memo to get one
+that does not ask. The file is then the one beside the address.
+---
+ cli_system_test.go | 25 +++++++++++++++++++++++++
+ 1 file changed, 25 insertions(+)
+
+diff --git a/cli_system_test.go b/cli_system_test.go
+index 685ddb1b..b679a150 100644
+--- a/cli_system_test.go
++++ b/cli_system_test.go
+@@ -9,6 +9,7 @@ import (
+ 	"testing"
+ 
+ 	"memo/internal/bysystem"
++	"memo/internal/localkey"
+ )
+ 
+ // The window starts with the address of this person's Memo and the chat the
+@@ -54,3 +55,27 @@ func TestBecomeWindow(t *testing.T) {
+ 		t.Errorf("unknown flag: exit %d", code)
+ 	}
+ }
++
++// However a Memo of the system was started, it asks for its key. Any other one does
++// that only when it is told where to put it.
++func TestLocalKeyFile(t *testing.T) {
++	installed := bysystem.Installed
++	t.Cleanup(func() { bysystem.Installed = installed })
++	session := t.TempDir()
++	t.Setenv("XDG_RUNTIME_DIR", session)
++	for _, c := range []struct {
++		system      bool
++		named, want string
++	}{
++		{false, "", ""},
++		{false, "/somewhere/token", "/somewhere/token"},
++		{true, "", filepath.Join(session, "memo", "token")},
++		{true, "/somewhere/token", "/somewhere/token"},
++	} {
++		bysystem.Installed = func() bool { return c.system }
++		t.Setenv(localkey.EnvFile, c.named)
++		if got := localKeyFile(); got != c.want {
++			t.Errorf("of the system %v, named %q: %q, want %q", c.system, c.named, got, c.want)
++		}
++	}
++}

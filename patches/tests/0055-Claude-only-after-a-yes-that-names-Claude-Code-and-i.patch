@@ -1,0 +1,896 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 18:15:45 +0300
+Subject: [PATCH] Claude only after a yes that names Claude Code, and its
+ models by name
+
+Choosing the Claude subscription fetched Anthropic's program and opened its
+sign-in without saying so. Now ChatGPT, which works inside Memo, stands first
+and is the one chosen beforehand; Claude says what it installs, and nothing is
+fetched, signed in to or answering before the button that names the program.
+A key for Claude is offered on the same page and installs nothing.
+
+The model selector had one entry for Claude. It now has the models that the
+installed program names itself, remembered for the chat and for the next ones;
+/model works in a chat with Claude too. A model that the account may not use
+ends with a sentence.
+
+An account for Claude in CLIProxyAPI was ignored without a word. The page of
+the subscriptions says so now, and the account is neither read nor used.
+---
+ .../widgets/chat_model_selection_test.dart    |  68 +++++
+ .../test/widgets/failed_answer_card_test.dart |  46 +++-
+ .../subscriptions_login_copy_test.dart        |  64 +++++
+ .../test/widgets/subscriptions_tab_test.dart  |  32 ++-
+ .../test/widgets/system_welcome_test.dart     |  99 +++++++-
+ internal/agentcli/claude_models_test.go       |  46 ++++
+ internal/app/claude_models_test.go            | 237 ++++++++++++++++++
+ internal/app/first_subscription_test.go       |  27 +-
+ internal/app/welcome_test.go                  |   6 +-
+ internal/cliproxy/cliproxy_test.go            |  29 +++
+ 10 files changed, 642 insertions(+), 12 deletions(-)
+ create mode 100644 internal/agentcli/claude_models_test.go
+ create mode 100644 internal/app/claude_models_test.go
+
+diff --git a/frontend/test/widgets/chat_model_selection_test.dart b/frontend/test/widgets/chat_model_selection_test.dart
+index 6f4c018c..db5db127 100644
+--- a/frontend/test/widgets/chat_model_selection_test.dart
++++ b/frontend/test/widgets/chat_model_selection_test.dart
+@@ -153,6 +153,74 @@ void main() {
+         });
+     });
+   }
++  const claude = ProviderConfig(
++    type: kClaudeCodeType,
++    name: 'Claude Code',
++    model: 'claude-code',
++    enabled: true,
++  );
++  const claudeModels = ProviderModelList(
++    models: [
++      ProviderModel(id: 'default', name: 'Opus 5.6', ownedBy: 'claude'),
++      ProviderModel(id: 'opus', name: 'Opus 5.6', ownedBy: 'claude'),
++      ProviderModel(id: 'haiku', name: 'Haiku 5.5', ownedBy: 'claude'),
++    ],
++    current: 'haiku',
++  );
++  for (final (locale, words) in [
++    (MemoLocale.tr, 'Varsayılan (Opus 5.6)'),
++    (MemoLocale.en, 'Default (Opus 5.6)'),
++  ]) {
++    test('the models of Claude Code stand there by name ($locale)', () {
++      L10n.setLocale(locale);
++      addTearDown(() => L10n.setLocale(MemoLocale.en));
++      List<ModelPickerEntry> list(ProviderModelList models, String cliType) =>
++          chatModelPickerEntries(
++            providers: const [claude],
++            subscriptionModels: const [],
++            activeProvider: 'API',
++            cliType: cliType,
++            claude: models,
++          );
++      final here = list(claudeModels, kClaudeCodeType);
++      expect(here.where((e) => e.value != null).skip(2).map((e) => e.title), [
++        words,
++        'Opus 5.6',
++        'Haiku 5.5',
++      ]);
++      expect(here.where((e) => e.active).single.title, 'Haiku 5.5');
++      // Being signed in does not make it answer.
++      expect(list(claudeModels, '').any((e) => e.active), isFalse);
++      // Until it has said its models there is the one row to choose it by.
++      expect(list(const ProviderModelList(), '').last.value, 'Claude Code');
++    });
++  }
++  for (final refused in [false, true]) {
++    test('a model of Claude is for the chat, refused: $refused', () async {
++      final adapter = _Adapter()..failSelection = refused;
++      final api = MemoApiClient(baseUrl: 'http://memo.test');
++      api.dio.httpClientAdapter = adapter;
++      final selection = encodeModelSelection('Claude Code', 'opus');
++      expect(claudeOfSelection(selection, const [claude]), claude);
++      final done = selectClaudeChatModel(
++        api,
++        selection,
++        claude,
++        chatId: 'chat-one',
++      );
++      if (refused) {
++        await expectLater(done, throwsA(isA<DioException>()));
++        expect(adapter.writes, hasLength(1), reason: 'the chat stays as it was');
++        return;
++      }
++      await done;
++      expect(adapter.writes.map((w) => w.data), [
++        {'name': 'Claude Code', 'model': 'opus', 'activate': false},
++        {'id': 'chat-one', 'cli_provider': kClaudeCodeType},
++        {'id': 'chat-one', 'model': 'opus'},
++      ]);
++    });
++  }
+   test('failed model save preserves CLI mode', () async {
+     final adapter = _Adapter()..failSelection = true;
+     final api = MemoApiClient(baseUrl: 'http://memo.test');
+diff --git a/frontend/test/widgets/failed_answer_card_test.dart b/frontend/test/widgets/failed_answer_card_test.dart
+index bec0a1df..ad8d7876 100644
+--- a/frontend/test/widgets/failed_answer_card_test.dart
++++ b/frontend/test/widgets/failed_answer_card_test.dart
+@@ -17,6 +17,8 @@ import 'package:memo_flutter/providers/settings_provider.dart';
+ import 'package:memo_flutter/providers/tasklist_provider.dart';
+ import 'package:memo_flutter/widgets/failed_answer_card.dart';
+ 
++import 'package:memo_flutter/models/provider_models.dart';
++
+ const _failed = [
+   ChatMessage(role: 'user', content: 'hello?', timestamp: ''),
+   ChatMessage(role: 'assistant', content: '⚠️ The provider has a problem.', timestamp: ''),
+@@ -29,16 +31,18 @@ List<ChatMessage> _answered(String content, {List<dynamic>? events}) => [
+     ];
+ 
+ class _Api extends MemoApiClient {
+-  _Api() : super(baseUrl: 'http://memo.test');
++  _Api({this.claude = false}) : super(baseUrl: 'http://memo.test');
++  final bool claude;
+   final switches = <String>[];
+ 
+   @override
+   Future<String> getActiveProvider() async => 'Cloud';
+   @override
+-  Future<List<ProviderConfig>> getProviders() async => const [
+-        ProviderConfig(type: 'openai', name: 'Cloud', model: 'big', enabled: true),
+-        ProviderConfig(type: 'ollama', name: 'Ollama', model: 'llama3', enabled: true, onThisComputer: true),
+-        ProviderConfig(type: 'codex-cli', name: 'Codex', model: 'codex', enabled: true),
++  Future<List<ProviderConfig>> getProviders() async => [
++        if (claude) const ProviderConfig(type: 'claude-code-cli', name: 'Claude Code', model: 'claude-code', enabled: true),
++        const ProviderConfig(type: 'openai', name: 'Cloud', model: 'big', enabled: true),
++        const ProviderConfig(type: 'ollama', name: 'Ollama', model: 'llama3', enabled: true, onThisComputer: true),
++        const ProviderConfig(type: 'codex-cli', name: 'Codex', model: 'codex', enabled: true),
+       ];
+   @override
+   Future<void> setProviderModel(String name, String model, {bool activate = false}) async =>
+@@ -46,7 +50,23 @@ class _Api extends MemoApiClient {
+   @override
+   Future<void> setActiveProvider(String type) async {}
+   @override
+-  Future<void> setChatCLIProvider(String chatId, String cliProvider) async {}
++  Future<void> setChatCLIProvider(String chatId, String cliProvider) async {
++    if (claude) switches.add(cliProvider);
++  }
++
++  @override
++  Future<String> getChatCLIProvider(String chatId) async => claude ? 'claude-code-cli' : '';
++  @override
++  Future<String> getChatCLIModel(String chatId) async => 'opus';
++  @override
++  Future<void> setChatCLIModel(String chatId, String model) async => switches.add(model);
++  @override
++  Future<ProviderModelList> listProviderModels(String name, {bool fresh = false}) async =>
++      const ProviderModelList(models: [
++        ProviderModel(id: 'default', name: 'Opus 5.6'),
++        ProviderModel(id: 'opus', name: 'Opus 5.6'),
++        ProviderModel(id: 'haiku', name: 'Haiku 5.5'),
++      ], current: 'default');
+ }
+ 
+ class _Messages extends MessagesNotifier {
+@@ -98,13 +118,14 @@ void main() {
+     List<ChatMessage> messages = _failed,
+     bool orchestra = false,
+     bool onlyHere = false,
++    bool claude = false,
+     MemoLocale locale = MemoLocale.en,
+   }) async {
+     L10n.setLocale(locale);
+     addTearDown(() => L10n.setLocale(MemoLocale.en));
+     SharedPreferences.setMockInitialValues({});
+     final prefs = await SharedPreferences.getInstance();
+-    final api = _Api();
++    final api = _Api(claude: claude);
+     final asked = <int>[];
+     final sent = <String>[];
+     tester.view.physicalSize = const Size(360, 700);
+@@ -256,4 +277,15 @@ void main() {
+     ]);
+     expect(button, findsNothing);
+   });
++
++  testWidgets('a chat of Claude offers its other models', (tester) async {
++    final (api, asked, _) = await pump(tester, claude: true);
++    await tester.tap(button);
++    await tester.pumpAndSettle();
++    expect(find.text('Opus 5.6'), findsOneWidget);
++    await tester.tap(find.text('Haiku 5.5'));
++    await tester.pumpAndSettle();
++    expect(api.switches, ['Claude Code/haiku', 'claude-code-cli', 'haiku']);
++    expect(asked, [1]);
++  });
+ }
+diff --git a/frontend/test/widgets/subscriptions_login_copy_test.dart b/frontend/test/widgets/subscriptions_login_copy_test.dart
+index 20ce2302..a7073373 100644
+--- a/frontend/test/widgets/subscriptions_login_copy_test.dart
++++ b/frontend/test/widgets/subscriptions_login_copy_test.dart
+@@ -23,6 +23,9 @@ class _FakeClipboard {
+ /// Every callback URL the tab handed to the backend, in order.
+ final List<String> submitted = [];
+ 
++/// Every provider that a sign-in was started for, in order.
++final List<String> started = [];
++
+ class _FakeSubscriptions extends SubscriptionsNotifier {
+   _FakeSubscriptions([this.initial = const SubscriptionsState(
+         bundled: true,
+@@ -57,6 +60,9 @@ class _FakeSubscriptionsAdapter implements HttpClientAdapter {
+     if ((options.data as Map?)?['action'] == 'submit_callback') {
+       submitted.add((options.data as Map)['callback_url'] as String? ?? '');
+     }
++    if ((options.data as Map?)?['action'] == 'login') {
++      started.add((options.data as Map)['provider'] as String);
++    }
+     return ResponseBody.fromString(
+       jsonEncode({
+         ...login,
+@@ -228,6 +234,64 @@ void main() {
+         },
+       });
+ 
++  for (final locale in MemoLocale.values) {
++    testWidgets('installing the program of the maker is asked first ($locale)', (tester) async {
++      L10n.setLocale(locale);
++      started.clear();
++      tester.view.physicalSize = const Size(420, 1800);
++      tester.view.devicePixelRatio = 1.0;
++      addTearDown(tester.view.reset);
++      final client = MemoApiClient(baseUrl: 'http://memo.test');
++      client.dio.httpClientAdapter = _FakeSubscriptionsAdapter(authUrl);
++      Future<void> pump(List<String> toInstall) async {
++        await tester.pumpWidget(ProviderScope(
++          key: UniqueKey(),
++          overrides: [
++            apiClientProvider.overrideWithValue(client),
++            subscriptionsProvider.overrideWith(() => _FakeSubscriptions(SubscriptionsState(
++                  bundled: true,
++                  providers: const ['claude', 'codex'],
++                  throughOwnProgram: const ['claude'],
++                  toInstall: toInstall,
++                ))),
++          ],
++          child: const MaterialApp(home: Scaffold(body: SubscriptionsTab())),
++        ));
++        await tester.pumpAndSettle();
++      }
++
++      Future<void> press(Finder at) async {
++        await tester.tap(at);
++        for (var i = 0; i < 5; i++) {
++          await tester.pump(const Duration(milliseconds: 100));
++        }
++      }
++
++      final signIn = find.text(L10n.t('subs_own_sign_in'));
++      await pump(['claude']);
++      await press(signIn);
++      expect(find.text(L10n.t('subs_own_install')), findsOneWidget);
++      expect(tester.takeException(), isNull);
++      await press(find.text(L10n.t('subs_own_install_no')));
++      expect(started, isEmpty);
++      expect(signIn, findsOneWidget);
++      await press(signIn);
++      await press(find.text(L10n.t('subs_own_install_yes')));
++      expect(started, ['claude']);
++
++      // Nothing to install: no question, for ChatGPT neither.
++      await pump(['claude']);
++      await press(find.text(L10n.t('subs_sign_in')));
++      expect(started, ['claude', 'codex']);
++      await pump([]);
++      await press(signIn);
++      expect(started, ['claude', 'codex', 'claude']);
++      expect(find.text(L10n.t('subs_own_install')), findsNothing);
++      await tester.pumpWidget(const SizedBox());
++      L10n.setLocale(MemoLocale.en);
++    });
++  }
++
+   testWidgets('a plain desktop sign-in shows no paste box at all',
+       (tester) async {
+     await pumpLogin(tester);
+diff --git a/frontend/test/widgets/subscriptions_tab_test.dart b/frontend/test/widgets/subscriptions_tab_test.dart
+index 720e6ae5..73deaa7e 100644
+--- a/frontend/test/widgets/subscriptions_tab_test.dart
++++ b/frontend/test/widgets/subscriptions_tab_test.dart
+@@ -11,6 +11,7 @@ import 'package:memo_flutter/providers/settings_provider.dart';
+ import 'package:memo_flutter/widgets/settings/tabs/subscriptions_tab.dart';
+ 
+ import 'package:memo_flutter/core/system_install.dart';
++import 'package:memo_flutter/widgets/provider_config_dialog.dart';
+ 
+ /// Serves a fixed state and records what the tab asks the notifier to do, so
+ /// the tab's behaviour can be asserted without a backend.
+@@ -156,6 +157,34 @@ void main() {
+     expect(log, ['logout:antigravity']);
+   });
+ 
++  for (final locale in MemoLocale.values) {
++    testWidgets('Claude: a hand-made sign-in is said, a key is offered ($locale)', (tester) async {
++      final log = <String>[];
++      await _pump(
++        tester,
++        const SubscriptionsState(
++          bundled: true,
++          providers: ['codex', 'antigravity', 'claude'],
++          throughOwnProgram: ['claude'],
++          toInstall: ['claude'],
++          notUsed: ['claude'],
++        ),
++        log: log,
++        locale: locale,
++        size: const Size(420, 1800),
++      );
++      expect(find.text(L10n.t('subs_own_not_used')), findsOneWidget);
++      expect(find.text(L10n.t('subs_sign_in')), findsNWidgets(2));
++      expect(find.text(L10n.t('subs_own_sign_in')), findsOneWidget);
++      expect(tester.takeException(), isNull);
++      await tester.tap(find.text(L10n.t('subs_own_use_key')));
++      await tester.pumpAndSettle();
++      expect(tester.widget<ProviderConfigDialog>(find.byType(ProviderConfigDialog)).initialType, 'claude');
++      expect(find.text(L10n.t('subs_own_install')), findsNothing);
++      expect(log, isEmpty);
++    });
++  }
++
+   testWidgets('shows the risk note', (tester) async {
+     await _pump(tester, _bundled);
+     expect(find.text(L10n.t('subs_risk_note')), findsOneWidget);
+@@ -358,7 +387,8 @@ void main() {
+         accounts: [SubscriptionAccount(provider: 'claude', email: 'me@example.com')],
+       ),
+     );
+-    expect(find.textContaining('Claude Code answers new chats'), findsOneWidget);
++    expect(find.text(L10n.t('subs_own_program_ready')), findsOneWidget);
++    expect(find.textContaining('never need to open Claude Code'), findsOneWidget);
+     // A timer that went on asking for models would fail this test at its end.
+   });
+ }
+diff --git a/frontend/test/widgets/system_welcome_test.dart b/frontend/test/widgets/system_welcome_test.dart
+index 48d5a3c4..e1b002da 100644
+--- a/frontend/test/widgets/system_welcome_test.dart
++++ b/frontend/test/widgets/system_welcome_test.dart
+@@ -34,10 +34,11 @@ final _catalogue = {
+   ],
+   'services': [
+     {'id': 'codex', 'name': 'ChatGPT', 'text': _words('metin', 'text')},
+-    {'id': 'claude', 'name': 'Claude', 'text': _words('metin', 'text')},
++    {'id': 'claude', 'name': 'Claude', 'agent': 'claude-code', 'text': _words('metin', 'text')},
+   ],
+   'providers': [
+     {'id': 'groq', 'name': 'Groq', 'free': true, 'key_prefixes': ['gsk_'], 'key_url': 'https://keys.example', 'text': _words('metin', 'text')},
++    {'id': 'claude', 'name': 'Anthropic Claude', 'key_prefixes': ['sk-ant-'], 'text': _words('metin', 'text')},
+     {'id': 'openai', 'name': 'OpenAI', 'key_prefixes': ['sk-'], 'text': _words('metin', 'text')},
+   ],
+   'models': [
+@@ -56,6 +57,8 @@ class _Memo implements HttpClientAdapter {
+   final chosen = <Map<String, dynamic>>[];
+   Map<String, Object?> answer = {'ok': true};
+   Map<String, Object?> login = {};
++  List<String> toInstall = ['claude'];
++  final signIns = <Object?>[];
+   int ended = 0;
+ 
+   @override
+@@ -72,9 +75,12 @@ class _Memo implements HttpClientAdapter {
+         chosen.add(Map<String, dynamic>.from(data['choice'] as Map));
+         out = answer;
+       case '/api/subscriptions':
++        if (data['action'] == 'login') signIns.add(data['provider']);
+         out = {
+           'bundled': true,
+           'providers': ['claude', 'codex'],
++          'through_own_program': ['claude'],
++          'to_install': toInstall,
+           'login': login,
+           if (data['action'] == 'login') 'auth_url': 'https://sign-in.example/x',
+         };
+@@ -202,6 +208,97 @@ void main() {
+     debugDefaultTargetPlatformOverride = null;
+   });
+ 
++  for (final locale in MemoLocale.values) {
++    testWidgets('Claude says what it installs before it does ($locale)', (tester) async {
++      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
++      debugOpenPage = (_) async => true;
++      final memo = await pump(tester, {'mode': 'subscription', 'service': 'codex'}, locale: locale);
++      final notice = find.text(L10n.t('subs_own_install'));
++      expect(notice, findsNothing, reason: 'ChatGPT works inside Memo');
++      await tap(tester, 'welcome_service_claude');
++      expect(notice, findsOneWidget);
++      expect(find.text(L10n.t('subs_own_install_yes')), findsOneWidget);
++      await tap(tester, 'own_program_no');
++      expect(notice, findsNothing);
++      expect(memo.chosen, isEmpty);
++      expect(memo.signIns, isEmpty);
++
++      await tap(tester, 'welcome_service_claude');
++      await tap(tester, 'own_program_sign_in');
++      expect(memo.signIns, ['claude']);
++      memo.login = {'provider': 'claude', 'done': true};
++      await tester.pump(const Duration(seconds: 2));
++      await _settle(tester);
++      expect(find.text(L10n.t('greet_own_ready')), findsOneWidget);
++      debugDefaultTargetPlatformOverride = null;
++    });
++
++    testWidgets('Claude that is installed only needs the sign-in ($locale)', (tester) async {
++      final memo = await pump(tester, {'mode': 'subscription', 'service': 'codex'}, locale: locale);
++      memo.toInstall = [];
++      container.invalidate(subscriptionsProvider);
++      await _settle(tester);
++      await tap(tester, 'welcome_service_claude');
++      expect(find.text(L10n.t('subs_own_install')), findsNothing);
++      expect(find.text(L10n.t('subs_own_sign_in')), findsOneWidget);
++      expect(memo.signIns, isEmpty);
++    });
++  }
++
++  for (final locale in MemoLocale.values) {
++    testWidgets('ChatGPT stands first and is chosen, Claude only by the person ($locale)', (tester) async {
++      // Even where the file has them the other way round and Claude Code is there.
++      final services = (_catalogue['services'] as List).reversed.toList();
++      final memo = await pump(tester, {
++        'catalogue': {..._catalogue, 'services': services},
++      }, locale: locale);
++      memo.toInstall = [];
++      await tap(tester, 'welcome_subscription');
++      await tap(tester, 'welcome_next');
++      final chatGpt = find.byKey(const Key('welcome_service_codex'));
++      final claude = find.byKey(const Key('welcome_service_claude'));
++      expect(tester.getTopLeft(chatGpt).dy, lessThan(tester.getTopLeft(claude).dy));
++      expect(find.text(L10n.t('greet_sign_in_with', {'service': 'ChatGPT'})), findsOneWidget);
++      expect(find.byKey(const Key('own_program_sign_in')), findsNothing);
++      expect(memo.signIns, isEmpty);
++      await tap(tester, 'welcome_sign_in');
++      expect(memo.chosen.single, {'mode': 'subscription', 'service': 'codex'});
++    });
++
++    testWidgets('Claude with a key opens the key page and installs nothing ($locale)', (tester) async {
++      final memo = await pump(tester, {'mode': 'subscription'}, locale: locale);
++      await tap(tester, 'welcome_service_claude');
++      expect(find.text(L10n.t('subs_own_use_key')), findsOneWidget);
++      await tap(tester, 'own_program_key');
++      expect(find.text(L10n.t('greet_key_title')), findsOneWidget);
++      expect(memo.chosen, isEmpty);
++      expect(memo.signIns, isEmpty);
++      await tester.enterText(find.byType(TextField), 'something');
++      await _settle(tester);
++      await tap(tester, 'welcome_next');
++      expect(memo.chosen.single, {'mode': 'key', 'provider': 'claude', 'api_key': 'something'});
++      expect(memo.signIns, isEmpty);
++    });
++  }
++
++  testWidgets('without Claude in the file the welcome does not know it', (tester) async {
++    await pump(tester, {
++      'mode': 'subscription',
++      'catalogue': {..._catalogue, 'services': [(_catalogue['services'] as List).first]},
++    });
++    expect(find.byKey(const Key('welcome_service_codex')), findsOneWidget);
++    expect(find.text('Claude'), findsNothing);
++  });
++
++  testWidgets('being signed in to ChatGPT says nothing about Claude', (tester) async {
++    await pump(tester, {'mode': 'subscription', 'service': 'codex', 'signed_in': true, 'again': true});
++    await tap(tester, 'welcome_next');
++    expect(find.text(L10n.t('greet_signed_in')), findsOneWidget);
++    await tap(tester, 'welcome_service_claude');
++    expect(find.text(L10n.t('greet_signed_in')), findsNothing);
++    expect(find.byKey(const Key('own_program_sign_in')), findsOneWidget);
++  });
++
+   testWidgets('who signed in while installing is not asked again', (tester) async {
+     await pump(tester, {'mode': 'subscription', 'service': 'codex', 'signed_in': true});
+     expect(find.text(L10n.t('greet_may_title')), findsOneWidget);
+diff --git a/internal/agentcli/claude_models_test.go b/internal/agentcli/claude_models_test.go
+new file mode 100644
+index 00000000..3a22528e
+--- /dev/null
++++ b/internal/agentcli/claude_models_test.go
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package agentcli
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"slices"
++	"testing"
++	"time"
++)
++
++// What Claude Code 2.1.358 answered, shortened.
++const claudeSaid = `{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"models":[` +
++	`{"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default (recommended)","description":"Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},` +
++	`{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus","description":"Opus 5.6 · For complex work · $4/$20 per Mtok"},` +
++	`{"value":"--evil","displayName":"Evil","description":""},` +
++	`{"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku","description":"Fast"}]}}}`
++
++func TestClaudeModels_AsTheProgramSaysThem(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "claude")
++	script := "#!/bin/sh\nread -r ask\ncase \"$ask\" in *initialize*) ;; *) exit 1 ;; esac\necho '{\"type\":\"system\"}'\nprintf '%s\\n' '" + claudeSaid + "'\nexec sleep 30\n"
++	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	began := time.Now()
++	got, err := ClaudeModels(context.Background(), path)
++	want := []Model{{"default", "Opus 5.6"}, {"opus", "Opus 5.6"}, {"haiku", "Haiku"}}
++	if err != nil || !slices.Equal(got, want) {
++		t.Errorf("%v %v, want %v", got, err, want)
++	}
++	if time.Since(began) > 10*time.Second {
++		t.Error("it waited for the program to end by itself")
++	}
++}
++
++func TestClaudeModels_NoAnswerIsAnError(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "claude")
++	if err := os.WriteFile(path, []byte("#!/bin/sh\necho '{\"type\":\"control_response\",\"response\":{\"response\":{\"models\":[]}}}'\n"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if got, err := ClaudeModels(context.Background(), path); err == nil || got != nil {
++		t.Errorf("%v %v", got, err)
++	}
++}
+diff --git a/internal/app/claude_models_test.go b/internal/app/claude_models_test.go
+new file mode 100644
+index 00000000..02aea675
+--- /dev/null
++++ b/internal/app/claude_models_test.go
+@@ -0,0 +1,237 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"memo/internal/cliproxy"
++	"memo/internal/config"
++	"memo/internal/models"
++	"memo/internal/provider"
++)
++
++// claudeWithModels says which models it has, and refuses Opus like an account whose
++// plan does not include it.
++const claudeWithModels = `
++case "$*" in *"--input-format stream-json"*) read -r ask; echo x >> ~/asked
++printf '%s\n' '{"type":"control_response","response":{"response":{"models":[{"value":"default","resolvedModel":"s"},{"value":"opus","resolvedModel":"o","displayName":"Opus","description":"Opus 5.6 · x"},{"value":"sonnet","resolvedModel":"s","displayName":"Sonnet","description":"Sonnet 5.6 · x"}]}}}'
++exit ;; esac
++printf '%s\n' "$*" >> ~/runs
++case "$*" in
++*"--model opus"*) say="There's an issue with the selected model (opus). It may not exist or you may not have access to it."; error=true ;;
++*nothing*) echo '{"type":"result","session_id":"s1","is_error":false,"result":""}'; exit ;;
++*) say="Hello."; error=false ;;
++esac
++printf '%s\n' "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$say\"}]}}"
++printf '%s\n' "{\"type\":\"result\",\"session_id\":\"s1\",\"is_error\":$error,\"result\":\"$say\"}"
++`
++
++func claudeRuns(home string) string {
++	raw, _ := os.ReadFile(filepath.Join(home, "data", "assistants", "claude-code", "home", "runs"))
++	return string(raw)
++}
++
++func TestClaudeModels_OfferedRememberedAndPassedOn(t *testing.T) {
++	a, sm, home := assistantHome(t)
++	a.lifecycleCtx = t.Context()
++	onlyClaudeCode(t)
++	readyClaude(t, home, claudeWithModels)
++	a.offerClaudeCode()
++	if a.cfg.ActiveProvider != "" {
++		t.Fatal("being signed in made Claude answer for Memo")
++	}
++	ctx := models.WithQuotaWait(context.Background(), 5*time.Second)
++	list, current, err := a.ListProviderModels(ctx, claudeCodeName)
++	if err != nil || current != "default" || len(list) != 3 || list[0].Name != "Sonnet 5.6" || list[1].ID != "opus" || list[1].Name != "Opus 5.6" {
++		t.Fatalf("%+v, now %q, %v", list, current, err)
++	}
++	if err := a.SetProviderModel(claudeCodeName, "gpt-5"); err == nil {
++		t.Error("a model that Claude does not have was taken")
++	}
++	// The default for Claude: a chat without a choice of its own follows it.
++	first, err := a.NewChatWith("claude-code", false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := a.SetProviderModel(claudeCodeName, "sonnet"); err != nil {
++		t.Fatal(err)
++	}
++	if answer, _, last := ask(t, a, first, "hi", nil); answer != "Hello." || last.Error != "" || !strings.Contains(claudeRuns(home), "--model sonnet") {
++		t.Errorf("%q %+v, runs: %s", answer, last, claudeRuns(home))
++	}
++	// One that the plan does not include, chosen for this chat only.
++	if err := a.SetChatCLIModel(first, "opus"); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, last := ask(t, a, first, "again", nil); last.ErrorCode != codeModelRefused || !strings.Contains(last.Error, "Opus 5.6") {
++		t.Errorf("refused: %+v", last)
++	}
++	msgs := sm.GetActiveMessagesForSession(first)
++	if said := msgs[len(msgs)-1].Content; strings.Contains(said, "issue with the selected") || !strings.Contains(said, "Opus 5.6") {
++		t.Errorf("saved: %q", said)
++	}
++	// No answer at all is said too.
++	if err := a.SetChatCLIModel(first, "sonnet"); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, last := ask(t, a, first, "nothing", nil); last.Error == "" || !last.Done {
++		t.Errorf("an empty answer: %+v", last)
++	}
++	if err := a.SetChatCLIModel(first, "default"); err != nil {
++		t.Fatal(err)
++	}
++	ask(t, a, first, "hello", nil)
++	if runs := strings.Split(strings.TrimSpace(claudeRuns(home)), "\n"); strings.Contains(runs[len(runs)-1], "--model") {
++		t.Errorf("its own choice was passed on: %s", runs[len(runs)-1])
++	}
++	// Another program does not get Claude's model.
++	if err := a.SetChatCLIProvider(first, string(provider.ProviderCodexCLI)); err != nil || a.GetChatCLIModel(first) != "" {
++		t.Errorf("Codex would get %q, %v", a.GetChatCLIModel(first), err)
++	}
++	// A new start of Memo knows the list without starting the program.
++	b := &App{cfg: a.cfg, providerCfgMgr: a.providerCfgMgr}
++	if got := b.claudeModels(context.Background(), 0); len(got) != 3 {
++		t.Errorf("after a restart: %v", got)
++	}
++}
++
++func TestClaudeModels_CommandInTheChat(t *testing.T) {
++	for lang, words := range map[string][3]string{
++		"en": {"Claude's models:", "Sonnet 5.6 answers this chat", "does not name one model"},
++		"tr": {"Claude'un modelleri:", "Bu sohbeti artık Sonnet 5.6", "bir modeli göstermiyor"},
++	} {
++		t.Run(lang, func(t *testing.T) {
++			a, _, home := assistantHome(t)
++			a.cfg.Identity.UILanguage = lang
++			a.lifecycleCtx = t.Context()
++			onlyClaudeCode(t)
++			readyClaude(t, home, claudeWithModels)
++			a.offerClaudeCode()
++			chat, err := a.NewChatWith("claude-code", false)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if answer, _, _ := ask(t, a, chat, "/model", nil); !strings.Contains(answer, words[0]) || !strings.Contains(answer, "`/model opus`") {
++				t.Errorf("list: %q", answer)
++			}
++			if answer, _, _ := ask(t, a, chat, "/model Sonnet", nil); !strings.Contains(answer, words[1]) {
++				t.Errorf("choice: %q", answer)
++			}
++			if cfg, _ := a.cliConfig(provider.ProviderClaudeCodeCLI); a.GetChatCLIModel(chat) != "sonnet" || cfg.Model != "sonnet" {
++				t.Errorf("chat %q, default %q", a.GetChatCLIModel(chat), cfg.Model)
++			}
++			if answer, _, _ := ask(t, a, chat, "/model 5.6", nil); !strings.Contains(answer, words[2]) {
++				t.Errorf("unclear: %q", answer)
++			}
++			if claudeRuns(home) != "" {
++				t.Error("a command was sent as a question")
++			}
++		})
++	}
++}
++
++// ── the sidecar beside Claude Code ───────────────────────────────────────
++
++func onlyClaudeCode(t *testing.T) {
++	t.Helper()
++	old := claudeCodeOnly
++	claudeCodeOnly = func() bool { return true }
++	t.Cleanup(func() { claudeCodeOnly = old })
++}
++
++// A sign-in to Claude made by hand in the sidecar stays as it is, is said and not used.
++func TestSidecar_ClaudeSignedInByHandIsSaidAndNotUsed(t *testing.T) {
++	a := syncApp(t)
++	fastSubs(t)
++	onlyClaudeCode(t)
++	t.Setenv("HOME", t.TempDir())
++	onlyPrograms(t, "sh")
++	if st := a.SubscriptionsState(t.Context()); len(st.NotUsed) != 0 || strings.Join(st.Providers, " ") != "codex antigravity claude" {
++		t.Errorf("before: %+v", st)
++	}
++	file := filepath.Join(config.DataPath("cliproxy"), "auth", "claude-deniz@example.org.json")
++	secret := `{"type":"claude","email":"deniz@example.org","access_token":"secret"}`
++	put(t, file, secret, 0o600)
++	if err := a.syncSubscriptions(t.Context()); err != nil {
++		t.Fatal(err)
++	}
++	st := a.SubscriptionsState(t.Context())
++	if strings.Join(st.NotUsed, "") != "claude" || len(st.Accounts) != 0 || len(st.Models) != 0 || st.Running {
++		t.Errorf("Claude alone: %+v", st)
++	}
++	if raw, err := os.ReadFile(file); err != nil || string(raw) != secret {
++		t.Errorf("the file was changed: %s %v", raw, err)
++	}
++}
++
++func TestSidecar_ClaudeOfTheirOwnProxyIsSaid(t *testing.T) {
++	a := syncApp(t)
++	onlyClaudeCode(t)
++	t.Setenv("HOME", t.TempDir())
++	put(t, filepath.Join(os.Getenv("HOME"), ".cli-proxy-api", "claude-deniz@example.org.json"), "x", 0o600)
++	if !a.claudeInSidecar() {
++		t.Error("not noticed")
++	}
++}
++
++// Claude is Memo's own model, and somebody signs in to ChatGPT too: its models are
++// there to choose, and Claude goes on answering.
++func TestSidecar_OthersModelsAreThereBesideClaude(t *testing.T) {
++	a := syncApp(t)
++	fastSubs(t)
++	onlyClaudeCode(t)
++	t.Setenv("HOME", t.TempDir())
++	onlyPrograms(t, "sh")
++	a.useClaudeCode()
++	a.SetActiveProvider(claudeCodeName)
++	for _, who := range []string{"claude", "codex", "antigravity"} {
++		put(t, filepath.Join(config.DataPath("cliproxy"), "auth", who+"-deniz@example.org.json"), `{"type":"`+who+`","email":"deniz@example.org"}`, 0o600)
++	}
++	if err := a.syncSubscriptions(t.Context()); err != nil {
++		t.Fatal(err)
++	}
++	list, _, err := a.ListProviderModels(t.Context(), subsProviderName)
++	owners := map[string]bool{}
++	for _, m := range list {
++		owners[m.OwnedBy] = true
++	}
++	if err != nil || !owners["codex"] || !owners["antigravity"] || owners["claude"] {
++		t.Errorf("%+v %v", list, err)
++	}
++	if a.GetActiveProvider() != claudeCodeName {
++		t.Errorf("%q answers now", a.GetActiveProvider())
++	}
++}
++
++// Somebody chose Claude while installing, and Claude Code is signed in on this computer.
++func TestClaude_DoesNotAnswerBeforeTheYes(t *testing.T) {
++	a, _, home := assistantHome(t)
++	a.lifecycleCtx = t.Context()
++	onlyClaudeCode(t)
++	readyClaude(t, home, `case "$1 $2" in "auth status") echo '{"loggedIn":true}' ;; esac`)
++	if err := os.MkdirAll(config.ConfigDir(), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := (chosenService{Service: cliproxy.ProviderClaude, Shown: true}).save(); err != nil {
++		t.Fatal(err)
++	}
++	a.offerClaudeCode()
++	a.leadToSignIn()
++	if a.GetActiveProvider() != "" {
++		t.Fatalf("%q answers", a.GetActiveProvider())
++	}
++	if _, ok := a.cliConfig(provider.ProviderClaudeCodeCLI); !ok {
++		t.Error("it cannot be chosen")
++	}
++	agreeToClaude()
++	a.leadToSignIn()
++	if a.GetActiveProvider() != claudeCodeName {
++		t.Errorf("after the yes %q answers", a.GetActiveProvider())
++	}
++}
+diff --git a/internal/app/first_subscription_test.go b/internal/app/first_subscription_test.go
+index 5bd678a1..97c6d3fd 100644
+--- a/internal/app/first_subscription_test.go
++++ b/internal/app/first_subscription_test.go
+@@ -47,7 +47,7 @@ func TestSetUp_SubscriptionWaitsForTheSignIn(t *testing.T) {
+ 	if !res.OK || !res.Configured || res.Pending != "sign_in" {
+ 		t.Fatalf("result = %+v", res)
+ 	}
+-	if got := strings.Join(agentsToFetch(t), " "); got != "claude-code opencode" {
++	if got := strings.Join(agentsToFetch(t), " "); got != "opencode" { // Claude Code waits for a yes
+ 		t.Errorf("agents = %s", got)
+ 	}
+ 	if st := SetupStatus(c); st.Mode != "subscription" || st.Provider != "claude" || st.Pending != "sign_in" || !st.Configured {
+@@ -165,6 +165,9 @@ func TestClaude_SignsInToClaudeCodeItself(t *testing.T) {
+ 		}
+ 	}
+ 	st := a.SubscriptionsState(context.Background())
++	if len(st.ToInstall) != 0 {
++		t.Errorf("it is there and would be installed: %v", st.ToInstall)
++	}
+ 	if len(st.Accounts) != 1 || st.Accounts[0].Email != "deniz@example.org" {
+ 		t.Errorf("accounts = %+v", st.Accounts)
+ 	}
+@@ -193,11 +196,33 @@ func TestClaude_IsFetchedFirstWhenMissing(t *testing.T) {
+ 	if _, err := a.StartSubscriptionLogin("claude"); err == nil || !strings.Contains(err.Error(), "being fetched") {
+ 		t.Errorf("error = %v", err)
+ 	}
++	if st := a.SubscriptionsState(context.Background()); len(st.ToInstall) != 1 || st.ToInstall[0] != "claude" {
++		t.Errorf("the window does not know that it is missing: %+v", st)
++	}
+ 	if got := agentsToFetch(t); len(got) != 1 || got[0] != "claude-code" {
+ 		t.Errorf("to fetch = %v", got)
+ 	}
+ }
+ 
++// A ChatGPT subscription works inside Memo: neither the choice nor the sign-in brings
++// OpenAI's own program.
++func TestCodexSubscription_FetchesNoProgram(t *testing.T) {
++	a := syncApp(t)
++	t.Setenv("HOME", t.TempDir())
++	onlyPrograms(t, "sh")
++	only := claudeCodeOnly
++	claudeCodeOnly = func() bool { return true }
++	t.Cleanup(func() { claudeCodeOnly = only })
++	url, err := a.StartSubscriptionLoginPage("codex")
++	if err != nil || url == "" {
++		t.Fatalf("page = %q, %v", url, err)
++	}
++	t.Cleanup(a.CancelSubscriptionLogin)
++	if got := agentsToFetch(t); len(got) != 0 {
++		t.Errorf("to fetch = %v", got)
++	}
++}
++
+ // replaceClaude changes what `claude auth login` does.
+ func replaceClaude(t *testing.T, login string) {
+ 	t.Helper()
+diff --git a/internal/app/welcome_test.go b/internal/app/welcome_test.go
+index 006e257b..4690526a 100644
+--- a/internal/app/welcome_test.go
++++ b/internal/app/welcome_test.go
+@@ -139,8 +139,10 @@ func TestWelcome_ChoicesWorkAtOnce(t *testing.T) {
+ 	if res := choose(SetupChoice{Mode: "subscription", Service: "claude"}); res.Pending != pendingSignIn || a.cfg.ActiveProvider != "Kilo" {
+ 		t.Errorf("subscription: %+v, %q answers", res, a.cfg.ActiveProvider)
+ 	}
+-	if got := strings.Join(agentsToFetch(t), " "); got != "claude-code opencode" {
+-		t.Errorf("agents to fetch: %s", got)
++	choose(SetupChoice{Mode: "subscription", Service: "codex"})
++	choose(SetupChoice{Mode: "subscription", Service: "claude"})
++	if got := strings.Join(agentsToFetch(t), " "); got != "opencode" {
++		t.Errorf("a choice alone fetches: %s", got)
+ 	}
+ 	if s, ok := readChosenService(); !ok || !s.Shown || s.Service != "claude" {
+ 		t.Errorf("the service: %+v", s)
+diff --git a/internal/cliproxy/cliproxy_test.go b/internal/cliproxy/cliproxy_test.go
+index 57e032ea..c1f6bcdf 100644
+--- a/internal/cliproxy/cliproxy_test.go
++++ b/internal/cliproxy/cliproxy_test.go
+@@ -1179,3 +1179,32 @@ func TestSearchRoots_StartsWithTheDownloadedEngineTree(t *testing.T) {
+ 		t.Fatalf("roots = %v; want the override tree (…/%s) first", roots, components.OverrideDirName)
+ 	}
+ }
++
++func TestLeaveOut_NeitherReadNorOffered(t *testing.T) {
++	m := New(t.TempDir())
++	if strings.Contains(m.renderConfigLocked(), "excluded") {
++		t.Error("something is left out without being asked for")
++	}
++	m.LeaveOut = func(p string) bool { return p == ProviderClaude }
++	if err := os.MkdirAll(m.authDir(), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	for name, text := range map[string]string{"claude-a@example.org.json": "not even JSON", "codex-a@example.org.json": `{"type":"codex","email":"a@example.org"}`} {
++		if err := os.WriteFile(filepath.Join(m.authDir(), name), []byte(text), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if ac := m.Accounts(); len(ac) != 1 || ac[0].Provider != ProviderCodex {
++		t.Errorf("accounts: %+v", ac)
++	}
++	if out := m.LeftOut(); len(out) != 1 || out[0] != ProviderClaude {
++		t.Errorf("left out: %v", out)
++	}
++	if got := m.FilterActiveModels([]Model{{"claude-x", "anthropic"}, {"gpt-x", "openai"}, {"claude-y", "antigravity"}}); len(got) != 2 {
++		t.Errorf("models: %+v", got)
++	}
++	// Tried with the bundled v8.1.36: with this it lists no model of such a sign-in.
++	if cfg := m.renderConfigLocked(); !strings.HasSuffix(cfg, "  excluded-models:\n    claude:\n      - \"*\"\n") {
++		t.Errorf("configuration:\n%s", cfg)
++	}
++}

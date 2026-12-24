@@ -1,0 +1,335 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:05:25 +0300
+Subject: [PATCH] feat(chats): chats without a message are not listed, and
+ several pictures per message
+
+Choosing a folder or an agent saved a chat, so every one that was then left piled up
+with 0 messages. They are taken away at the start and nobody but the window hears of
+an empty one.
+
+A message can come with up to four pictures. The design tools read them out of the
+sealed store, and a model that is known to see nothing gets the question without
+them and is told what it can do instead.
+---
+ frontend/test/widgets/chat_sidebar_test.dart  |  19 +++-
+ internal/app/pictures_test.go                 | 105 ++++++++++++++++++
+ internal/sessions/sessions_test.go            |  42 ++++++-
+ internal/webserver/handlers_send_file_test.go |  80 +++++++++++++
+ 4 files changed, 244 insertions(+), 2 deletions(-)
+ create mode 100644 internal/app/pictures_test.go
+
+diff --git a/frontend/test/widgets/chat_sidebar_test.dart b/frontend/test/widgets/chat_sidebar_test.dart
+index 3e1b9ca0..1757f176 100644
+--- a/frontend/test/widgets/chat_sidebar_test.dart
++++ b/frontend/test/widgets/chat_sidebar_test.dart
+@@ -44,6 +44,7 @@ class _Api extends MemoApiClient {
+     'c3': 'Old trip',
+   };
+   final pinned = <String>{};
++  final empty = <String>{};
+   final deleted = <String>[];
+   final forgotten = <String>[];
+   ChatMemories kept = const ChatMemories();
+@@ -60,7 +61,7 @@ class _Api extends MemoApiClient {
+             title: e.value,
+             createdAt: '',
+             updatedAt: e.key == 'c3' ? '2020-01-02 03:04' : _stamp(DateTime.now()),
+-            msgCount: 4,
++            msgCount: empty.contains(e.key) ? 0 : 4,
+             pinned: pinned.contains(e.key),
+           ),
+       ];
+@@ -174,6 +175,22 @@ void main() {
+     await dispose(tester);
+   });
+ 
++  testWidgets('a chat appears when something was said in it', (tester) async {
++    await pump(tester);
++    api.empty.addAll(['c1', 'c2']);
++    await container.read(chatListProvider.notifier).refresh();
++    await tester.pumpAndSettle();
++    expect(find.text('Şifre sorusu'), findsNothing);
++    expect(find.text('Dinner plans'), findsNothing);
++    expect(find.text('Old trip'), findsOneWidget);
++    expect(active(), 'c1', reason: 'the open chat may be a new one');
++    api.empty.clear();
++    await container.read(chatListProvider.notifier).refresh();
++    await tester.pumpAndSettle();
++    expect(find.text('Dinner plans'), findsOneWidget);
++    await dispose(tester);
++  });
++
+   testWidgets('what was learned in the chat goes with it only when asked to', (tester) async {
+     await pump(tester);
+     api.kept = const ChatMemories(facts: 2, messages: 5);
+diff --git a/internal/app/pictures_test.go b/internal/app/pictures_test.go
+new file mode 100644
+index 00000000..b28401eb
+--- /dev/null
++++ b/internal/app/pictures_test.go
+@@ -0,0 +1,105 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"bytes"
++	"context"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"memo/internal/provider"
++	"memo/internal/webserver"
++)
++
++func twoPictures() []webserver.Upload {
++	return []webserver.Upload{{Name: "one.png", Data: fakePNG("ONE-")}, {Name: "two.png", Data: fakePNG("TWO-")}}
++}
++
++func TestPictures_SeveralWithOneMessage(t *testing.T) {
++	srv := newPausedProvider(t)
++	srv.finish()
++	a, sm, chatID := chatAppOn(t, srv.URL)
++	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
++	if _, _, err := a.attachedPicture(chatID, 1); err == nil {
++		t.Error("a picture in an empty chat")
++	}
++	readAll(t, a.SendPicturesStream(context.Background(), chatID, "make it look like this", twoPictures()))
++	msgs := sm.GetActiveMessagesForSession(chatID)
++	if len(msgs) != 2 || len(msgs[0].Pictures()) != 2 {
++		t.Fatalf("saved %+v", msgs)
++	}
++	srv.requests.mu.Lock()
++	if n := strings.Count(strings.Join(srv.requests.bodies, ""), `"image_url":{`); n < 2 {
++		t.Errorf("%d pictures reached the model", n)
++	}
++	srv.requests.mu.Unlock()
++
++	// The design tools read them, also when later messages have none.
++	readAll(t, a.SendMessageStreamTo(context.Background(), chatID, "and now?"))
++	path, done, err := a.attachedPicture(chatID, 2)
++	if err != nil {
++		t.Fatal(err)
++	}
++	info, _ := os.Stat(path)
++	if data, err := os.ReadFile(path); err != nil || !bytes.Equal(data, fakePNG("TWO-")) || info.Mode().Perm() != 0o600 {
++		t.Errorf("the copy: %v %v", err, info)
++	}
++	if done(); fileThere(path) {
++		t.Error("the readable copy stays")
++	}
++	if _, _, err := a.attachedPicture(chatID, 3); err == nil {
++		t.Error("a third picture")
++	}
++	if _, _, err := a.TruncateChat(chatID, 0); err == nil || len(sm.GetActiveMessagesForSession(chatID)) != 4 {
++		t.Error("asking again would lose a picture")
++	}
++	stored := msgs[0].Pictures()
++	if err := a.DeleteChat(chatID); err != nil {
++		t.Fatal(err)
++	}
++	for _, p := range stored {
++		if fileThere(p) {
++			t.Errorf("%s survives its chat", p)
++		}
++	}
++}
++
++func fileThere(path string) bool {
++	_, err := os.Stat(path)
++	return err == nil
++}
++
++// A model that is known to see nothing gets the question without the pictures and
++// hears what it still can do. One that nobody has described gets them.
++func TestPictures_ForAModelThatCannotSee(t *testing.T) {
++	old := modelInput
++	t.Cleanup(func() { modelInput = old })
++	for _, c := range []struct {
++		os    string
++		input []string
++		sees  bool
++	}{{"1", []string{"text"}, false}, {"1", []string{"text", "image"}, true}, {"1", nil, true}, {"", []string{"text"}, true}} {
++		t.Setenv("KORTEKS_OS_MODE", c.os)
++		modelInput = func(context.Context, string, string) []string { return c.input }
++		srv := newPausedProvider(t)
++		srv.finish()
++		a, sm, chatID := chatAppOn(t, srv.URL)
++		a.providerCfgMgr = provider.NewConfigManager(filepath.Join(t.TempDir(), "providers.json"), make([]byte, 32))
++		if err := a.providerCfgMgr.Set(provider.ProviderConfig{Type: provider.ProviderCustom, Name: "test", BaseURL: srv.URL, Model: "test-model", Enabled: true}); err != nil {
++			t.Fatal(err)
++		}
++		readAll(t, a.SendPicturesStream(context.Background(), chatID, "bunun gibi yap", twoPictures()))
++		if got := srv.requests.containsAny(`"image_url":{`); got != c.sees {
++			t.Errorf("%+v: pictures sent: %v", c, got)
++		}
++		if got := srv.requests.containsAny("design_palette can still read"); got == c.sees {
++			t.Errorf("%+v: told about it: %v", c, got)
++		}
++		if msgs := sm.GetActiveMessagesForSession(chatID); len(msgs) == 0 || msgs[0].Content != "bunun gibi yap" || len(msgs[0].Pictures()) != 2 {
++			t.Errorf("%+v: saved %+v", c, msgs)
++		}
++	}
++}
+diff --git a/internal/sessions/sessions_test.go b/internal/sessions/sessions_test.go
+index acf16abe..b3121669 100644
+--- a/internal/sessions/sessions_test.go
++++ b/internal/sessions/sessions_test.go
+@@ -6,6 +6,8 @@ import (
+ 	"testing"
+ )
+ 
++import "time"
++
+ func TestNewManagerCreatesDirAndDefaultSession(t *testing.T) {
+ 	dir := t.TempDir()
+ 	m, err := NewManager(dir)
+@@ -105,7 +107,9 @@ func TestSetProjectPath(t *testing.T) {
+ 		t.Errorf("GetProjectPath() after SetProjectPath = %q, want %q", got, "/tmp/some-project")
+ 	}
+ 
+-	// Persisted, not just in-memory: reload from disk and confirm it stuck.
++	// Persisted, not just in-memory: reload from disk and confirm it stuck. A chat
++	// without a message would not come back (TestEmptyChatsAreCleaned).
++	m.AddMessageToSession(id, "user", "hello", "", "")
+ 	m2, err := NewManager(dir)
+ 	if err != nil {
+ 		t.Fatalf("NewManager() reload error = %v", err)
+@@ -959,3 +963,39 @@ func TestBlankChatListsFirstAndSameMinuteChatsKeepOrder(t *testing.T) {
+ 		t.Fatalf("after touching a: order = %v", list)
+ 	}
+ }
++
++// Choosing a folder or an agent saved a chat, and every one that was then left piled
++// up in the list with 0 messages.
++func TestEmptyChatsAreCleaned(t *testing.T) {
++	dir := t.TempDir()
++	m, _ := NewManager(dir)
++	empty, used := m.NewChat(), m.NewChat()
++	for _, id := range []string{empty, used} {
++		if err := m.SetCLIProvider(id, "claude-code"); err != nil {
++			t.Fatal(err)
++		}
++	}
++	m.AddPicturesToSession(used, "like this", []string{"/a.png", "/b.png"})
++	if err := os.WriteFile(filepath.Join(dir, "other.json"), []byte(`{"id":"../elsewhere","messages":[]}`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	m, err := NewManager(dir)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if m.SessionExists(empty) || !m.SessionExists(used) {
++		t.Errorf("empty one there: %v, used one there: %v", m.SessionExists(empty), m.SessionExists(used))
++	}
++	if _, err := os.Stat(filepath.Join(dir, empty+".json")); !os.IsNotExist(err) {
++		t.Errorf("its file: %v", err)
++	}
++	msgs := m.GetActiveMessagesForSession(used)
++	if got := msgs[0].Pictures(); len(got) != 2 || got[1] != "/b.png" || !m.FilesInUse()["/b.png"] {
++		t.Errorf("pictures = %v", got)
++	}
++	for _, c := range m.ListChats() {
++		if c.ID == used && (c.UpdatedMS == 0 || time.Since(time.UnixMilli(c.UpdatedMS)) > time.Minute || c.Title != "like this") {
++			t.Errorf("listed as %+v", c)
++		}
++	}
++}
+diff --git a/internal/webserver/handlers_send_file_test.go b/internal/webserver/handlers_send_file_test.go
+index 0e130f2b..04213ad6 100644
+--- a/internal/webserver/handlers_send_file_test.go
++++ b/internal/webserver/handlers_send_file_test.go
+@@ -12,6 +12,12 @@ import (
+ 	"memo/internal/api"
+ )
+ 
++import (
++	"encoding/json"
++
++	"memo/internal/sessions"
++)
++
+ type uploadBridge struct {
+ 	*swarmStubBridge
+ 	chatID, msg, name string
+@@ -72,3 +78,77 @@ func TestSendFileStream_HandsTheUploadToItsChat(t *testing.T) {
+ 		t.Errorf("picture=%v chat=%q, want a picture for the open chat", b.picture, b.chatID)
+ 	}
+ }
++
++type picturesBridge struct {
++	uploadBridge
++	pictures []Upload
++}
++
++func (b *picturesBridge) SendPicturesStream(_ context.Context, chatID, userMsg string, pictures []Upload) <-chan api.StreamChunk {
++	b.pictures = pictures
++	return b.SendAttachmentStream(context.Background(), chatID, userMsg, "", nil, true)
++}
++
++func filesRequest(t *testing.T, files ...Upload) *http.Request {
++	t.Helper()
++	var body bytes.Buffer
++	mw := multipart.NewWriter(&body)
++	_ = mw.WriteField("chat_id", "chat-A")
++	for _, f := range files {
++		part, err := mw.CreateFormFile("file", f.Name)
++		if err != nil {
++			t.Fatal(err)
++		}
++		_, _ = part.Write(f.Data)
++	}
++	_ = mw.Close()
++	req := httptest.NewRequest(http.MethodPost, "/api/send_file/stream", &body)
++	req.Header.Set("Content-Type", mw.FormDataContentType())
++	return req
++}
++
++func TestSendFileStream_SeveralPictures(t *testing.T) {
++	png := func(mark byte) Upload {
++		return Upload{Name: string(mark) + ".png", Data: append([]byte("\x89PNG\r\n\x1a\n"), bytes.Repeat([]byte{mark}, 32)...)}
++	}
++	b := &picturesBridge{uploadBridge: uploadBridge{swarmStubBridge: &swarmStubBridge{}}}
++	s := &Server{fullBridge: b}
++	send := func(files ...Upload) int {
++		w := httptest.NewRecorder()
++		s.handleSendFileStream(w, filesRequest(t, files...))
++		return w.Code
++	}
++	if code := send(png('a'), png('b'), png('c')); code != http.StatusOK || len(b.pictures) != 3 || b.pictures[2].Name != "c.png" || b.pictures[0].Data[8] != 'a' || b.chatID != "chat-A" {
++		t.Fatalf("status %d, handed over %d pictures to %q", code, len(b.pictures), b.chatID)
++	}
++	b.pictures = nil
++	if code := send(png('a')); code != http.StatusOK || b.pictures != nil || b.name != "a.png" {
++		t.Errorf("one picture goes the way it always went: %d", code)
++	}
++	big := png('x')
++	big.Data = append(big.Data, make([]byte, maxPictureBytes)...)
++	for name, files := range map[string][]Upload{
++		"five":       {png('a'), png('b'), png('c'), png('d'), png('e')},
++		"a document": {png('a'), {Name: "a.txt", Data: []byte("text")}},
++		"too large":  {png('a'), big},
++	} {
++		if code := send(files...); code != http.StatusBadRequest || b.pictures != nil {
++			t.Errorf("%s: status %d", name, code)
++		}
++	}
++}
++
++// A chat in which nothing was said is nobody's business but the window's.
++func TestChats_EmptyOnesOnlyOnRequest(t *testing.T) {
++	s := &Server{bridge: &mockBridge{chats: func() interface{} {
++		return []sessions.SessionInfo{{ID: "empty"}, {ID: "used", MsgCount: 2}}
++	}}}
++	for query, want := range map[string]int{"": 1, "?empty=1": 2} {
++		w := httptest.NewRecorder()
++		s.handleChats(w, httptest.NewRequest(http.MethodGet, "/api/chats"+query, nil))
++		var got []sessions.SessionInfo
++		if err := json.Unmarshal(w.Body.Bytes(), &got); err != nil || len(got) != want || got[len(got)-1].ID != "used" {
++			t.Errorf("%q: %s", query, w.Body)
++		}
++	}
++}

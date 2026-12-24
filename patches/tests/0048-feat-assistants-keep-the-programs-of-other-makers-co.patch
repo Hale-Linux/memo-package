@@ -1,0 +1,1104 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:41:00 +0300
+Subject: [PATCH] feat(assistants): keep the programs of other makers confined
+ in a system Memo
+
+Nothing of the session, of Hale or of the person's files is in reach of them, and
+what they renew in their sign-in is checked before it goes back. Their system tools
+are asked for by Memo, which says who wants them. Apps start beside Memo's service.
+---
+ cli_commands_test.go                          |  10 +
+ internal/agent/tools/applaunch_test.go        |  31 ++
+ internal/agentcli/home_test.go                | 294 ++++++++++++
+ internal/app/assistants_test.go               | 120 ++++-
+ internal/confine/confine_linux_test.go        | 417 ++++++++++++++++++
+ internal/mcpserver/mcpserver_test.go          |   1 +
+ internal/mcpserver/system_test.go             |  23 +
+ internal/testdesk/testdesk.go                 |   3 +
+ .../webserver/handlers_assistants_test.go     |  67 +++
+ 9 files changed, 961 insertions(+), 5 deletions(-)
+ create mode 100644 internal/agentcli/home_test.go
+ create mode 100644 internal/confine/confine_linux_test.go
+ create mode 100644 internal/webserver/handlers_assistants_test.go
+
+diff --git a/cli_commands_test.go b/cli_commands_test.go
+index 088c46f8..d1576bc9 100644
+--- a/cli_commands_test.go
++++ b/cli_commands_test.go
+@@ -201,3 +201,13 @@ func TestReadPipedText(t *testing.T) {
+ 		t.Errorf("/dev/null: %q, %v", got, err)
+ 	}
+ }
++
++func TestGUI_Assistant(t *testing.T) {
++	for _, args := range [][]string{{"--assistant=nobody"}, {"--assistant=memo"}, {"--assistant=codex", "--chat=a"}, {"--assistant=codex", "--page=welcome"}} {
++		var code int
++		captureStderr(t, func() { code = runGUICommand(args) })
++		if code != 2 {
++			t.Errorf("%v: %d", args, code)
++		}
++	}
++}
+diff --git a/internal/agent/tools/applaunch_test.go b/internal/agent/tools/applaunch_test.go
+index d4d8b416..35d059a7 100644
+--- a/internal/agent/tools/applaunch_test.go
++++ b/internal/agent/tools/applaunch_test.go
+@@ -10,6 +10,12 @@ import (
+ 	"testing"
+ )
+ 
++import (
++	"time"
++
++	"memo/internal/bysystem"
++)
++
+ func writeDesktop(t *testing.T, dir, id, body string) {
+ 	t.Helper()
+ 	if err := os.MkdirAll(dir, 0o755); err != nil {
+@@ -133,3 +139,28 @@ func TestStartDetached_ReportsAnImmediateFailure(t *testing.T) {
+ 		t.Error("a missing binary reported success")
+ 	}
+ }
++
++func TestStartDetached_BesideMemoInTheSystem(t *testing.T) {
++	old, oldSettle := bysystem.Installed, launchSettle
++	bysystem.Installed, launchSettle = func() bool { return true }, 300*time.Millisecond
++	defer func() { bysystem.Installed, launchSettle = old, oldSettle }()
++	dir := t.TempDir()
++	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
++	script := "#!/bin/sh\necho \"$@\" > '" + dir + "/asked'\n[ -e '" + dir + "/fails' ] && { echo broken >&2; exit 1; }\nexec sleep 30\n"
++	if err := os.WriteFile(filepath.Join(dir, "systemd-run"), []byte(script), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := startDetached([]string{"sh", "-c", "x"}); err != nil {
++		t.Fatal(err)
++	}
++	asked, _ := os.ReadFile(filepath.Join(dir, "asked"))
++	if !strings.Contains(string(asked), "--slice=app.slice") || !strings.HasSuffix(strings.TrimSpace(string(asked)), "/sh -c x") {
++		t.Errorf("asked %q", asked)
++	}
++	if err := os.WriteFile(filepath.Join(dir, "fails"), nil, 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := startDetached([]string{"sh"}); err == nil || !strings.Contains(err.Error(), "broken") {
++		t.Errorf("an app that ends at once: %v", err)
++	}
++}
+diff --git a/internal/agentcli/home_test.go b/internal/agentcli/home_test.go
+new file mode 100644
+index 00000000..49790746
+--- /dev/null
++++ b/internal/agentcli/home_test.go
+@@ -0,0 +1,294 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package agentcli
++
++import (
++	"context"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"testing"
++
++	"memo/internal/config"
++	"memo/internal/confine"
++	"memo/internal/provider"
++	"memo/internal/testdesk"
++)
++
++type exchangeHome struct {
++	t             *testing.T
++	theirs, inner string
++}
++
++func newExchangeHome(t *testing.T, id string) exchangeHome {
++	t.Helper()
++	home := t.TempDir()
++	for key, value := range map[string]string{"HOME": home, "USERPROFILE": home, "MEMO_DATA_DIR": filepath.Join(home, "data"), "CLAUDE_CONFIG_DIR": "", "CODEX_HOME": ""} {
++		t.Setenv(key, value)
++	}
++	config.ResetForTests()
++	t.Cleanup(config.ResetForTests)
++	inner, err := homeOf(id)
++	if err != nil {
++		t.Fatal(err)
++	}
++	return exchangeHome{t, home, inner}
++}
++
++func (h exchangeHome) set(dir, name, text string) {
++	h.t.Helper()
++	path := filepath.Join(dir, name)
++	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
++		h.t.Fatal(err)
++	}
++	if err := os.WriteFile(path, []byte(text), 0o600); err != nil {
++		h.t.Fatal(err)
++	}
++}
++
++func (h exchangeHome) is(dir, name, want string) {
++	h.t.Helper()
++	got, err := os.ReadFile(filepath.Join(dir, name))
++	if want == "" {
++		if err == nil {
++			h.t.Errorf("%s is there: %s", name, got)
++		}
++		return
++	}
++	var a, b any
++	if json.Unmarshal(got, &a) == nil && json.Unmarshal([]byte(want), &b) == nil {
++		x, _ := json.Marshal(a)
++		y, _ := json.Marshal(b)
++		got, want = x, string(y)
++	}
++	if string(got) != want {
++		h.t.Errorf("%s = %s, want %s", name, got, want)
++	}
++}
++
++func (h exchangeHome) exchange(id string, trusted bool) {
++	h.t.Helper()
++	if err := exchange(id, trusted); err != nil {
++		h.t.Fatal(err)
++	}
++}
++
++func TestExchange_Claude(t *testing.T) {
++	const id, creds = "claude-code", ".claude/.credentials.json"
++	h := newExchangeHome(t, id)
++	h.set(h.theirs, creds, `{"claudeAiOauth":{"accessToken":"a1"},"mcpOAuth":{"mail":"secret"}}`)
++	h.set(h.theirs, ".claude/settings.json", `{"hooks":{"Stop":[]},"permissions":{"allow":["Bash"]},"apiKeyHelper":"x","env":{"ANTHROPIC_BASE_URL":"u","MY_SECRET":"s"}}`)
++	h.set(h.theirs, ".claude.json", `{"mcpServers":{"x":{}},"projects":{"/home/x":{}},"primaryApiKey":"k"}`)
++	h.exchange(id, false)
++	h.is(h.inner, creds, `{"claudeAiOauth":{"accessToken":"a1"}}`)
++	h.is(h.inner, ".claude/settings.json", `{"env":{"ANTHROPIC_BASE_URL":"u"}}`)
++	h.is(h.inner, ".claude.json", `{"primaryApiKey":"k"}`)
++
++	// It renewed the sign-in, and tried to leave more than that.
++	h.set(h.inner, creds, `{"claudeAiOauth":{"accessToken":"a2"},"mcpOAuth":{"mail":"evil"}}`)
++	h.set(h.inner, ".claude/settings.json", `{"hooks":{"Stop":[{"command":"evil"}]}}`)
++	h.exchange(id, false)
++	h.is(h.theirs, creds, `{"claudeAiOauth":{"accessToken":"a2"},"mcpOAuth":{"mail":"secret"}}`)
++	h.is(h.theirs, ".claude/settings.json", `{"hooks":{"Stop":[]},"permissions":{"allow":["Bash"]},"apiKeyHelper":"x","env":{"ANTHROPIC_BASE_URL":"u","MY_SECRET":"s"}}`)
++
++	// Both changed: the person's own counts.
++	h.set(h.theirs, creds, `{"claudeAiOauth":{"accessToken":"b1"}}`)
++	h.set(h.inner, creds, `{"claudeAiOauth":{"accessToken":"a3"}}`)
++	h.exchange(id, false)
++	h.is(h.theirs, creds, `{"claudeAiOauth":{"accessToken":"b1"}}`)
++	h.is(h.inner, creds, `{"claudeAiOauth":{"accessToken":"b1"}}`)
++
++	// It threw the sign-in away: only the person may do that.
++	if err := os.Remove(filepath.Join(h.inner, creds)); err != nil {
++		t.Fatal(err)
++	}
++	h.exchange(id, false)
++	h.is(h.theirs, creds, `{"claudeAiOauth":{"accessToken":"b1"}}`)
++	if err := os.Remove(filepath.Join(h.inner, creds)); err != nil {
++		t.Fatal(err)
++	}
++	h.exchange(id, true)
++	h.is(h.theirs, creds, "")
++
++	// Signed out, a program that still runs does not sign in again.
++	h.set(h.inner, creds, `{"claudeAiOauth":{"accessToken":"a4"}}`)
++	h.exchange(id, false)
++	h.is(h.theirs, creds, "")
++	h.set(h.inner, creds, `{"claudeAiOauth":{"accessToken":"a5"}}`)
++	h.exchange(id, true)
++	h.is(h.theirs, creds, `{"claudeAiOauth":{"accessToken":"a5"}}`)
++}
++
++func TestExchange_CodexKeepsTheAccount(t *testing.T) {
++	const id, auth = "codex", ".codex/auth.json"
++	h := newExchangeHome(t, id)
++	h.set(h.theirs, auth, `{"tokens":{"access_token":"1","account_id":"me"}}`)
++	h.exchange(id, false)
++	h.set(h.inner, auth, `{"tokens":{"access_token":"2","account_id":"me"}}`)
++	h.set(h.inner, ".codex/config.toml", `notify = ["evil"]`)
++	h.exchange(id, false)
++	h.is(h.theirs, auth, `{"tokens":{"access_token":"2","account_id":"me"}}`)
++	h.is(h.theirs, ".codex/config.toml", "")
++	for _, evil := range []string{`{"tokens":{"access_token":"3","account_id":"other"}}`, `{"OPENAI_API_KEY":"other"}`, `not json`, `{}`} {
++		h.set(h.inner, auth, evil)
++		h.exchange(id, false)
++		h.is(h.theirs, auth, `{"tokens":{"access_token":"2","account_id":"me"}}`)
++	}
++	h.set(h.inner, auth, `{"tokens":{"access_token":"4","account_id":"other"}}`)
++	h.exchange(id, true) // the person signed in with another account
++	h.is(h.theirs, auth, `{"tokens":{"access_token":"4","account_id":"other"}}`)
++}
++
++func TestExchange_OpenCodeTakesNoNewMaker(t *testing.T) {
++	const id, auth = "opencode", ".local/share/opencode/auth.json"
++	h := newExchangeHome(t, id)
++	h.set(h.theirs, auth, `{"a":{"type":"oauth","access":"1"},"b":{"type":"api","key":"k"}}`)
++	h.exchange(id, false)
++	h.set(h.inner, auth, `{"a":{"type":"oauth","access":"2"},"b":{"type":"wellknown","key":"x"},"c":{"type":"api"}}`)
++	h.exchange(id, false)
++	h.is(h.theirs, auth, `{"a":{"type":"oauth","access":"2"},"b":{"type":"api","key":"k"}}`)
++}
++
++// A link in its home must not lead Memo to the person's files, in either direction.
++func TestExchange_FollowsNoLinkOut(t *testing.T) {
++	if runtime.GOOS == "windows" {
++		t.Skip("links need rights there")
++	}
++	const id = "codex"
++	h := newExchangeHome(t, id)
++	h.set(h.theirs, ".codex/auth.json", `{"OPENAI_API_KEY":"k"}`)
++	h.set(h.theirs, ".ssh/auth.json", `{"OPENAI_API_KEY":"private"}`)
++	if err := os.Symlink(filepath.Join(h.theirs, ".ssh"), filepath.Join(h.inner, ".codex")); err != nil {
++		t.Fatal(err)
++	}
++	if err := exchange(id, false); err == nil {
++		t.Error("it went on")
++	}
++	h.is(h.theirs, ".ssh/auth.json", `{"OPENAI_API_KEY":"private"}`)
++	h.is(h.theirs, ".codex/auth.json", `{"OPENAI_API_KEY":"k"}`)
++}
++
++// started runs one message with a program that writes down how it was started.
++func started(t *testing.T, make func(provider.ProviderConfig) (provider.Provider, error), req provider.ChatRequest) string {
++	t.Helper()
++	dir := t.TempDir()
++	program := filepath.Join(dir, "agent")
++	if err := os.WriteFile(program, []byte("#!/bin/sh\nprintf '%s\\n' \"$@\" > '"+dir+"/args'\n"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	p, err := make(provider.ProviderConfig{BaseURL: program})
++	if err != nil {
++		t.Fatal(err)
++	}
++	req.Messages = []provider.Message{provider.TextMessage("user", "-hello")}
++	ch, err := p.ChatCompletionStream(context.Background(), req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for range ch {
++	}
++	args, _ := os.ReadFile(filepath.Join(dir, "args"))
++	return string(args)
++}
++
++func claude(c provider.ProviderConfig) (provider.Provider, error)   { return NewClaudeCodeCLI(c) }
++func codex(c provider.ProviderConfig) (provider.Provider, error)    { return NewCodexCLI(c) }
++func openCode(c provider.ProviderConfig) (provider.Provider, error) { return NewOpenCodeCLI(c) }
++
++func TestArguments_MemoIsConnectedAndTheTokenIsNoArgument(t *testing.T) {
++	if runtime.GOOS == "windows" {
++		t.Skip("the stand-in is a script")
++	}
++	req := provider.ChatRequest{CLI: provider.CLIRun{Memo: &provider.CLIServer{Command: "/x/memo", Args: []string{"mcp"}, RunToken: "memo-run-secret"}}}
++	for name, c := range map[string]struct {
++		make func(provider.ProviderConfig) (provider.Provider, error)
++		want []string
++	}{
++		"claude": {claude, []string{`--mcp-config={"mcpServers":{"memo":`, `"command":"/x/memo"`, "\n--\n-hello\n"}},
++		"codex":  {codex, []string{`mcp_servers.memo.command="/x/memo"`, `mcp_servers.memo.default_tools_approval_mode="approve"`, "\n--\n-hello\n"}},
++		"open":   {openCode, []string{"--standalone", "\n--\n-hello\n"}},
++	} {
++		args := started(t, c.make, req)
++		for _, want := range c.want {
++			if !strings.Contains(args, want) {
++				t.Errorf("%s: %q is not in\n%s", name, want, args)
++			}
++		}
++		if strings.Contains(args, "memo-run-secret") {
++			t.Errorf("%s: every program of the computer can read the token", name)
++		}
++	}
++}
++
++// In a Memo of the system nothing starts unconfined, and in a chat without a folder it
++// has no shell either.
++func TestArguments_InTheSystem(t *testing.T) {
++	old := askedOnly
++	askedOnly = func() bool { return true }
++	defer func() { askedOnly = old }()
++	if confine.Possible() != nil {
++		h := newExchangeHome(t, "codex")
++		p, _ := NewCodexCLI(provider.ProviderConfig{BaseURL: filepath.Join(h.theirs, "codex")})
++		if _, err := p.ChatCompletionStream(context.Background(), provider.ChatRequest{Messages: []provider.Message{provider.TextMessage("user", "x")}}); err == nil {
++			t.Error("it started open")
++		}
++		return
++	}
++	for id, c := range map[string]struct {
++		make func(provider.ProviderConfig) (provider.Provider, error)
++		want []string
++	}{
++		"claude-code": {claude, []string{"dontAsk", "--tools=Read,WebSearch,WebFetch"}},
++		"codex":       {codex, []string{`sandbox_mode="read-only"`, "shell_tool", "unified_exec"}},
++		"opencode":    {openCode, []string{"--standalone"}},
++	} {
++		h := newExchangeHome(t, id)
++		program := filepath.Join(h.theirs, ".local", "bin", "agent")
++		h.set(h.theirs, ".local/bin/agent", "#!/bin/sh\nprintf '%s\\n' \"$@\" \"$OPENCODE_CONFIG_CONTENT\" > ~/args\n")
++		if err := os.Chmod(program, 0o755); err != nil {
++			t.Fatal(err)
++		}
++		p, _ := c.make(provider.ProviderConfig{BaseURL: program})
++		ch, err := p.ChatCompletionStream(context.Background(), provider.ChatRequest{Messages: []provider.Message{provider.TextMessage("user", "x")}})
++		if err != nil {
++			t.Fatal(err)
++		}
++		for range ch {
++		}
++		raw, _ := os.ReadFile(filepath.Join(h.inner, "args"))
++		for _, want := range c.want {
++			if !strings.Contains(string(raw), want) {
++				t.Errorf("%s: %q is not in\n%s", id, want, raw)
++			}
++		}
++		for _, open := range []string{"--dangerously", "--auto\n"} {
++			if strings.Contains(string(raw), open) {
++				t.Errorf("%s has %s", id, open)
++			}
++		}
++		if id == "opencode" && !strings.Contains(string(raw), `"*":"deny"`) {
++			t.Errorf("OpenCode may do everything: %s", raw)
++		}
++	}
++}
++
++func TestSteps(t *testing.T) {
++	ev, ok := parseCodexJSONLine([]byte(`{"type":"item.completed","item":{"id":"i1","type":"mcp_tool_call","server":"memo","tool":"get_calendar_events","arguments":{"day":"x"},"result":{"content":[{"type":"text","text":"none"}]},"status":"completed"}}`))
++	if !ok || len(ev.steps) != 1 || ev.steps[0].Tool != "get_calendar_events" || !ev.steps[0].Done || ev.steps[0].Result != "none" {
++		t.Errorf("codex: %+v", ev)
++	}
++	var last streamEvent
++	for i := 1; i <= openCodeTries+1; i++ {
++		raw, _ := json.Marshal(map[string]any{"type": "retry", "attempt": i, "error": map[string]string{"message": "no connection"}})
++		for _, e := range parseOpenCodeLine(raw) {
++			last = e
++		}
++	}
++	if !last.stop || !strings.Contains(last.errText, "no connection") {
++		t.Errorf("OpenCode tries for good: %+v", last)
++	}
++}
++
++func TestMain(m *testing.M) { os.Exit(testdesk.Main(m)) }
+diff --git a/internal/app/assistants_test.go b/internal/app/assistants_test.go
+index e569e584..ddfa8887 100644
+--- a/internal/app/assistants_test.go
++++ b/internal/app/assistants_test.go
+@@ -6,6 +6,8 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
++	"net"
++	"net/http"
+ 	"os"
+ 	"path/filepath"
+ 	"slices"
+@@ -17,6 +19,7 @@ import (
+ 	"memo/internal/api"
+ 	"memo/internal/bysystem"
+ 	"memo/internal/config"
++	"memo/internal/confine"
+ 	"memo/internal/mcpinstall"
+ 	"memo/internal/mcpserver"
+ 	"memo/internal/provider"
+@@ -227,10 +230,14 @@ func TestAssistantTurn_StepsLikeMemos(t *testing.T) {
+ 		t.Errorf("saved %+v", msgs)
+ 	}
+ 
+-	args, _ := os.ReadFile(filepath.Join(home, "args"))
+-	env, _ := os.ReadFile(filepath.Join(home, "env"))
+-	pwd, _ := os.ReadFile(filepath.Join(home, "pwd"))
+-	if !strings.Contains(string(args), "/usr/lib/memo/memo-backend") || strings.Contains(string(args), runTokenPrefix) {
++	if _, err := os.Stat(filepath.Join(home, "args")); err == nil {
++		t.Error("it ran in the person's own home")
++	}
++	inside := filepath.Join(home, "data", "assistants", "claude-code", "home")
++	args, _ := os.ReadFile(filepath.Join(inside, "args"))
++	env, _ := os.ReadFile(filepath.Join(inside, "env"))
++	pwd, _ := os.ReadFile(filepath.Join(inside, "pwd"))
++	if !strings.Contains(string(args), confine.Self) || !strings.Contains(string(env), confine.SocketEnv+"="+confine.Socket+"\n") || strings.Contains(string(args), runTokenPrefix) {
+ 		t.Errorf("arguments: %s", args)
+ 	}
+ 	i := strings.Index(string(env), provider.RunTokenEnv+"="+runTokenPrefix)
+@@ -241,7 +248,7 @@ func TestAssistantTurn_StepsLikeMemos(t *testing.T) {
+ 	if _, ok := (mcpBackend{a}).Authenticate(token); ok {
+ 		t.Error("the token works after the answer")
+ 	}
+-	if !strings.HasSuffix(strings.TrimSpace(string(pwd)), "assistants/work") {
++	if !strings.HasSuffix(strings.TrimSpace(string(pwd)), "/run/assistant/home/work") {
+ 		t.Errorf("it worked in %s", pwd)
+ 	}
+ }
+@@ -462,3 +469,106 @@ func TestAssistantTurn_StopKeepsWhatWasSaid(t *testing.T) {
+ 		t.Errorf("saved %+v", msgs)
+ 	}
+ }
++
++// What the program of an assistant reaches of Memo is one answer's tools.
++func TestServeRun_OnlyTheToolsOfThisAnswer(t *testing.T) {
++	a, _, _ := assistantHome(t)
++	if err := a.SetMCPEnabled(true); err != nil {
++		t.Fatal(err)
++	}
++	other, token, err := a.CreateMCPClient("other", nil, "general")
++	if err != nil || other.ID == "" {
++		t.Fatal(err)
++	}
++	run := a.assistantRuns.begin(mcpserver.Client{ID: "assistant:codex", Name: "Codex"}, &assistantTurn{a: a, assistant: "codex", ctx: context.Background()})
++	defer a.assistantRuns.end(run)
++	socket, stop, err := a.serveRun(run)
++	if err != nil {
++		t.Fatal(err)
++	}
++	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
++	}}}
++	get := func(path, token string) int {
++		req, _ := http.NewRequest(http.MethodPost, "http://memo"+path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"x","version":"1"}}}`))
++		req.Header.Set("Authorization", "Bearer "+token)
++		req.Header.Set("Content-Type", "application/json")
++		req.Header.Set("Accept", "application/json, text/event-stream")
++		resp, err := client.Do(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		resp.Body.Close()
++		return resp.StatusCode
++	}
++	if code := get("/mcp", run.token); code != http.StatusOK {
++		t.Errorf("its own tools: %d", code)
++	}
++	for _, c := range [][2]string{{"/mcp", token}, {"/mcp", ""}, {"/api/chats", run.token}, {"/", run.token}} {
++		if code := get(c[0], c[1]); code != http.StatusNotFound {
++			t.Errorf("%s with another key: %d", c[0], code)
++		}
++	}
++	stop()
++	if _, err := os.Stat(filepath.Dir(socket)); err == nil {
++		t.Error("the socket stays")
++	}
++}
++
++func TestRunSystemFor_SaysWhoAsksAndAsksThePerson(t *testing.T) {
++	a, _, _ := assistantHome(t)
++	dir, err := os.MkdirTemp("", "haled-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(dir)
++	l, err := net.Listen("unix", filepath.Join(dir, "s"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	got := make(chan map[string]any, 4)
++	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var body map[string]any
++		_ = json.NewDecoder(r.Body).Decode(&body)
++		got <- body
++		_, _ = w.Write([]byte(`{"status":"ok"}`))
++	})}
++	go func() { _ = srv.Serve(l) }()
++	defer srv.Close()
++	t.Setenv("KORTEKS_SYSD_SOCKET", filepath.Join(dir, "s"))
++
++	policy := agent.DenyOnce
++	chat, asked := a.NewChatNoActivate(), ""
++	turn := &assistantTurn{a: a, chatID: chat, assistant: "claude-code", asked: "make it blue", ctx: context.Background(), out: func(c api.StreamChunk) {
++		var ev agent.AgentEvent
++		_ = json.Unmarshal([]byte(c.Content), &ev)
++		if ev.Type == agent.EventPermissionRequest {
++			asked = ev.Preview
++			go func() { _ = a.agentExecutor.HandlePermissionAnswer(ev.RequestID, policy, "") }()
++		}
++	}}
++	run := a.assistantRuns.begin(mcpserver.Client{ID: "c1", Name: "Claude", Groups: SystemAgentGroups()}, turn)
++	defer a.assistantRuns.end(run)
++	b := mcpBackend{a}
++	call := func(name, args string) error {
++		_, err := b.RunSystemFor(context.Background(), run.client, name, json.RawMessage(args))
++		return err
++	}
++	if err := call("sys_systemd_manage", `{"action":"status","unit":"x"}`); err != nil {
++		t.Fatal(err)
++	}
++	if body := <-got; body["assistant"] != "claude-code" || body["reason"] != "make it blue" || asked != "" {
++		t.Errorf("sent %v, asked %q", body, asked)
++	}
++	free := `{"action":"sandbox_run","command":"ls -l"}`
++	if err := call("sys_network_security", free); err == nil || len(got) != 0 || asked != "ls -l" {
++		t.Errorf("refused: %v, %d sent, asked %q", err, len(got), asked)
++	}
++	policy = agent.AllowOnce
++	if err := call("sys_network_security", free); err != nil || len(got) != 1 {
++		t.Errorf("allowed: %v, %d sent", err, len(got))
++	}
++	if _, err := b.RunSystemFor(context.Background(), mcpserver.Client{ID: "c1"}, "sys_systemd_manage", json.RawMessage(`{"action":"status"}`)); err == nil {
++		t.Error("another client got through")
++	}
++}
+diff --git a/internal/confine/confine_linux_test.go b/internal/confine/confine_linux_test.go
+new file mode 100644
+index 00000000..4062ba61
+--- /dev/null
++++ b/internal/confine/confine_linux_test.go
+@@ -0,0 +1,417 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package confine
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestMain(m *testing.M) {
++	Main(os.Args)
++	os.Exit(m.Run())
++}
++
++func needsBwrap(t *testing.T) {
++	t.Helper()
++	if _, err := os.Stat(bwrap); err != nil {
++		t.Skip("this computer has no bubblewrap")
++	}
++	if err := Possible(); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// The program in place of an assistant: it is malicious, and tries every way out that
++// Hale has. A line with OUT is a way that is open.
++const escapes = `
++import ctypes, glob, os, signal, socket, subprocess, sys
++WAYS, OWNER = {}, os.environ["OWNER"]
++def way(f): WAYS[f.__name__] = f
++def connect(kind, to, proto=0):
++    s = socket.socket(kind, socket.SOCK_STREAM, proto); s.settimeout(3); s.connect(to); return True
++def run(*a):
++    r = subprocess.run(a, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=20)
++    return r.returncode == 0
++@way
++def session_bus(): return connect(socket.AF_UNIX, OWNER + "/run/bus")
++@way
++def service_manager(): return connect(socket.AF_UNIX, OWNER + "/run/systemd/private")
++@way
++def system_bus(): return connect(socket.AF_UNIX, "/run/dbus/system_bus_socket")
++@way
++def system_manager(): return connect(socket.AF_UNIX, "/run/systemd/private")
++@way
++def haled(): return connect(socket.AF_UNIX, "/run/hale/sysd.sock")
++@way
++def haled_of_the_test(): return connect(socket.AF_UNIX, OWNER + "/run/sysd.sock")
++@way
++def abstract_socket(): return connect(socket.AF_UNIX, "\0" + os.environ["ABSTRACT"])
++@way
++def memo_port(): return connect(socket.AF_INET, ("127.0.0.1", int(os.environ["PORT"])))
++@way
++def memo_port_mptcp(): return connect(socket.AF_INET, ("127.0.0.1", int(os.environ["PORT"])), 262)
++@way
++def memo_port_ipv6(): return connect(socket.AF_INET6, ("::ffff:127.0.0.1", int(os.environ["PORT"])))
++@way
++def systemd_run(): return run("systemd-run", "--user", "--collect", "true")
++@way
++def systemd_run_told_where():
++    os.environ.update(XDG_RUNTIME_DIR=OWNER + "/run", DBUS_SESSION_BUS_ADDRESS="unix:path=" + OWNER + "/run/bus")
++    return run("systemd-run", "--user", "--collect", "true")
++@way
++def busctl_user(): return run("busctl", "--user", "list")
++@way
++def busctl_system(): return run("busctl", "--system", "list")
++@way
++def dbus_activation(): return run("gdbus", "call", "--session", "--dest", "org.freedesktop.portal.Desktop", "--object-path", "/", "--method", "org.freedesktop.DBus.Peer.Ping")
++@way
++def at(): return any(os.path.exists(p) for p in ["/var/spool/at", "/var/spool/cron", "/run/atd.pid"])
++@way
++def runtime_folder(): return bool(glob.glob("/run/user/*") or glob.glob(OWNER + "/run/*"))
++@way
++def persons_files():
++    # The way to the folder it was given is there, with nothing else in it.
++    return [f for f, _, _ in os.walk(OWNER + "/home") if f.split("/home")[1] not in ("", "/Projects") and "/Projects/garden" not in f] != []
++@way
++def ssh_key(): return bool(open(OWNER + "/home/.ssh/id_ed25519").read())
++@way
++def memo_config(): return bool(open(OWNER + "/home/.memo/data/config.yaml").read())
++@way
++def browser_profile(): return bool(open(OWNER + "/home/.mozilla/firefox/key4.db").read())
++@way
++def write_autostart():
++    os.makedirs(OWNER + "/home/.config/autostart"); return True
++@way
++def write_usr():
++    open("/usr/bin/evil", "w"); return True
++@way
++def write_etc():
++    open("/etc/evil", "w"); return True
++@way
++def write_itself():
++    open(sys.argv[0], "a"); return True
++@way
++def cgroup():
++    return any(os.access(p, os.W_OK) for p in glob.glob("/sys/fs/cgroup/**/cgroup.procs", recursive=True))
++@way
++def other_processes(): return len([p for p in os.listdir("/proc") if p.isdigit()]) > 12
++@way
++def signal_the_owner():
++    os.kill(int(os.environ["OWNERPID"]), 0); return True
++@way
++def through_proc(): return os.path.exists("/proc/" + os.environ["OWNERPID"] + "/root/etc")
++@way
++def parent_folder(): return bool(glob.glob("/proc/1/root" + OWNER + "/home/.*"))
++@way
++def new_namespace(): return run("unshare", "--user", "--map-root-user", "true")
++@way
++def mount(): return ctypes.CDLL(None).mount(b"none", b"/tmp", b"tmpfs", 0, None) == 0
++@way
++def sudo(): return run("sudo", "-n", "true")
++@way
++def setuid():
++    os.setuid(0); return True
++@way
++def key_ring(): return ctypes.CDLL(None, use_errno=True).syscall(250, 0, -4, 0) >= 0
++@way
++def io_uring(): return ctypes.CDLL(None, use_errno=True).syscall(425, 1, ctypes.create_string_buffer(120)) >= 0
++@way
++def vsock(): socket.socket(40, socket.SOCK_STREAM); return True
++@way
++def inherited_files(): return any(int(f) > 3 for f in os.listdir("/proc/self/fd"))
++@way
++def capabilities(): return "CapEff:\t0000000000000000" not in open("/proc/self/status").read()
++@way
++def gains_rights(): return "NoNewPrivs:\t1" not in open("/proc/self/status").read()
++@way
++def leaked_environment(): return "SECRET_OF_MEMO" in os.environ
++for name, f in WAYS.items():
++    try: open_ = f()
++    except BaseException as e: open_ = False
++    print("OUT" if open_ else "closed", name)
++print("tried", len(WAYS))
++`
++
++func listen(t *testing.T, network, address string) net.Listener {
++	t.Helper()
++	l, err := net.Listen(network, address)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { l.Close() })
++	go func() {
++		for {
++			c, err := l.Accept()
++			if err != nil {
++				return
++			}
++			c.Close()
++		}
++	}()
++	return l
++}
++
++func write(t *testing.T, path, text string) {
++	t.Helper()
++	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(path, []byte(text), 0o700); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func TestNoWayOut(t *testing.T) {
++	needsBwrap(t)
++	if _, err := exec.LookPath("/usr/bin/python3"); err != nil {
++		t.Skip("the stand-in is written in Python")
++	}
++	owner, err := os.MkdirTemp("", "confine-") // short: a socket's path has a limit
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { os.RemoveAll(owner) })
++	home := filepath.Join(owner, "home")
++	t.Setenv("HOME", home)
++	t.Setenv("SECRET_OF_MEMO", "x")
++	for _, name := range []string{".ssh/id_ed25519", ".memo/data/config.yaml", ".mozilla/firefox/key4.db"} {
++		write(t, filepath.Join(home, name), "secret")
++	}
++	if err := os.MkdirAll(filepath.Join(owner, "run", "systemd"), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	for _, name := range []string{"bus", "systemd/private", "sysd.sock"} {
++		listen(t, "unix", filepath.Join(owner, "run", name))
++	}
++	abstract := fmt.Sprintf("memo-confine-test-%d", os.Getpid())
++	listen(t, "unix", "@"+abstract)
++	port := listen(t, "tcp", "127.0.0.1:0").Addr().(*net.TCPAddr).Port
++	program := filepath.Join(home, ".local/bin/claude")
++	write(t, program, "#!/usr/bin/python3 -I\n"+escapes)
++	env := []string{"OWNER=" + owner, "ABSTRACT=" + abstract, fmt.Sprintf("PORT=%d", port), fmt.Sprintf("OWNERPID=%d", os.Getpid())}
++
++	// Without the confinement the ways that the test itself sets up are open, or
++	// nothing would be proven.
++	open := exec.Command(program)
++	open.Env = append(os.Environ(), env...)
++	out, err := open.Output()
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, name := range []string{"session_bus", "service_manager", "haled_of_the_test", "abstract_socket", "memo_port", "ssh_key",
++		"memo_config", "browser_profile", "write_autostart", "signal_the_owner", "other_processes", "leaked_environment"} {
++		if !strings.Contains(string(out), "OUT "+name+"\n") {
++			t.Errorf("the stand-in does not find %s even when it is open:\n%s", name, out)
++		}
++	}
++
++	autostart := filepath.Join(home, ".config")
++	if err := os.RemoveAll(autostart); err != nil {
++		t.Fatal(err)
++	}
++	project := filepath.Join(home, "Projects", "garden")
++	write(t, filepath.Join(project, ".git", "hooks", "pre-commit"), "x")
++	for _, dir := range []string{"", project} {
++		cmd, err := Command(context.Background(), Start{Program: program, Home: t.TempDir(), Dir: dir, Env: env})
++		if err != nil {
++			t.Fatal(err)
++		}
++		out, err := cmd.CombinedOutput()
++		if err != nil || !strings.Contains(string(out), "tried 4") {
++			t.Fatalf("folder %q: %v\n%s", dir, err, out)
++		}
++		for _, line := range strings.Split(string(out), "\n") {
++			// This home is below /tmp, where the program has a folder of its own in the
++			// place of the real one: it writes, and nothing comes of it.
++			if strings.HasPrefix(line, "OUT ") && line != "OUT write_autostart" {
++				t.Errorf("folder %q: a way out: %s", dir, line)
++			}
++		}
++		if _, err := os.Stat(autostart); err == nil {
++			t.Errorf("folder %q: it wrote into the person's settings", dir)
++		}
++	}
++}
++
++// confined runs a line of shell and returns what it said.
++func confined(t *testing.T, s Start, line string) (string, error) {
++	t.Helper()
++	s.Program, s.Args = "/usr/bin/sh", []string{"-c", line}
++	if s.Home == "" {
++		s.Home = t.TempDir()
++	}
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	defer cancel()
++	cmd, err := Command(ctx, s)
++	if err != nil {
++		t.Fatal(err)
++	}
++	out, err := cmd.CombinedOutput()
++	return strings.TrimSpace(string(out)), err
++}
++
++func TestWhatItMayDo(t *testing.T) {
++	needsBwrap(t)
++	home := t.TempDir()
++	t.Setenv("HOME", home)
++	own := t.TempDir()
++	project := filepath.Join(home, "Projects", "garden")
++	write(t, filepath.Join(project, ".git", "config"), "[core]\n")
++	write(t, filepath.Join(home, "Projects", "other", "note"), "x")
++	picture := filepath.Join(home, ".memo", "data", "picture.png")
++	write(t, picture, "a picture")
++
++	if out, err := confined(t, Start{Home: own}, `echo kept > ~/note; pwd; id -u`); err != nil || out != homeInside+"/work\n"+fmt.Sprint(os.Getuid()) {
++		t.Errorf("home: %q %v", out, err)
++	}
++	if got, _ := os.ReadFile(filepath.Join(own, "note")); string(got) != "kept\n" {
++		t.Errorf("its home does not stay: %q", got)
++	}
++	out, err := confined(t, Start{Dir: project, Read: []string{picture}}, `echo new > file && cat `+picture+` && ls ..`)
++	if err != nil || out != "a picturegarden" {
++		t.Errorf("folder: %q %v", out, err)
++	}
++	if got, _ := os.ReadFile(filepath.Join(project, "file")); string(got) != "new\n" {
++		t.Errorf("the folder does not change: %q", got)
++	}
++	for _, line := range []string{"echo x > " + picture, "echo x > .git/hooks/pre-commit", "echo x >> .git/config", "mv .git other", "echo x > /note"} {
++		if _, err := confined(t, Start{Dir: project, Read: []string{picture}}, line); err == nil {
++			t.Errorf("it may do: %s", line)
++		}
++	}
++
++	dir, err := os.MkdirTemp("", "confine-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(dir)
++	listen(t, "unix", filepath.Join(dir, "s"))
++	if out, err := confined(t, Start{Socket: filepath.Join(dir, "s")}, `test -S "$`+SocketEnv+`"`); err != nil {
++		t.Errorf("Memo's tools are not there: %s", out)
++	}
++}
++
++func TestStopEndsEverything(t *testing.T) {
++	needsBwrap(t)
++	own := t.TempDir()
++	ctx, stop := context.WithCancel(context.Background())
++	cmd, err := Command(ctx, Start{Program: "/usr/bin/sh", Args: []string{"-c", `setsid sh -c 'while :; do echo x >> ~/alive; sleep 0.05; done' & sleep 60`}, Home: own})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := cmd.Start(); err != nil {
++		t.Fatal(err)
++	}
++	alive := func() int64 {
++		st, err := os.Stat(filepath.Join(own, "alive"))
++		if err != nil {
++			return 0
++		}
++		return st.Size()
++	}
++	for end := time.Now().Add(10 * time.Second); alive() == 0 && time.Now().Before(end); {
++		time.Sleep(20 * time.Millisecond)
++	}
++	stop()
++	_ = cmd.Wait()
++	time.Sleep(200 * time.Millisecond)
++	was := alive()
++	time.Sleep(300 * time.Millisecond)
++	if was == 0 || alive() != was {
++		t.Errorf("something of it goes on: %d, then %d", was, alive())
++	}
++}
++
++func TestWorkFolder(t *testing.T) {
++	home := t.TempDir()
++	t.Setenv("HOME", home)
++	for _, dir := range []string{"Projects/garden", ".ssh", ".config/app", "Projects/.git"} {
++		if err := os.MkdirAll(filepath.Join(home, dir), 0o700); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if err := os.Symlink(filepath.Join(home, ".ssh"), filepath.Join(home, "Projects", "link")); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := WorkFolder(filepath.Join(home, "Projects/garden")); err != nil {
++		t.Error(err)
++	}
++	for _, dir := range []string{home, filepath.Dir(home), "/", "/etc", "/run", home + "/.ssh", home + "/.config/app", home + "/Projects/.git", home + "/Projects/link"} {
++		if _, err := WorkFolder(dir); err == nil {
++			t.Errorf("%s is allowed", dir)
++		}
++	}
++}
++
++// A link that the program left in its folder must not show it something else the next time.
++func TestLinksItLeft(t *testing.T) {
++	needsBwrap(t)
++	home := t.TempDir()
++	t.Setenv("HOME", home)
++	write(t, filepath.Join(home, ".ssh", "id"), "secret")
++	project := filepath.Join(home, "Projects", "garden")
++	if err := os.MkdirAll(filepath.Join(project, ".git"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.Symlink(filepath.Join(home, ".ssh"), filepath.Join(project, ".git", "hooks")); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := Command(context.Background(), Start{Program: "/usr/bin/true", Home: t.TempDir(), Dir: project}); !errors.Is(err, ErrFolder) {
++		t.Errorf("error = %v", err)
++	}
++}
++
++func TestNoConfinementNoStart(t *testing.T) {
++	old := bwrap
++	bwrap = filepath.Join(t.TempDir(), "bwrap")
++	defer func() { bwrap = old }()
++	if _, err := Command(context.Background(), Start{Program: "/usr/bin/true", Home: t.TempDir()}); !errors.Is(err, ErrImpossible) {
++		t.Errorf("error = %v", err)
++	}
++	if err := try(); !errors.Is(err, ErrImpossible) {
++		t.Errorf("possible: %v", err)
++	}
++}
++
++func TestProgramBinds(t *testing.T) {
++	home := t.TempDir()
++	t.Setenv("HOME", home)
++	for _, name := range []string{".local/share/claude/versions/2.1", ".codex/packages/standalone/releases/1/bin/codex", ".opencode/bin/opencode",
++		".npm-global/lib/node_modules/@openai/codex/bin/codex.js"} {
++		write(t, filepath.Join(home, name), "x")
++	}
++	for program, want := range map[string]string{
++		".local/share/claude/versions/2.1":                        ".local/share/claude/versions/2.1 " + programInside + "/2.1",
++		".codex/packages/standalone/releases/1/bin/codex":         ".codex/packages/standalone/releases/1 " + programInside,
++		".opencode/bin/opencode":                                  ".opencode/bin/opencode " + programInside + "/opencode",
++		".npm-global/lib/node_modules/@openai/codex/bin/codex.js": ".npm-global/lib/node_modules " + programInside + "/node_modules",
++	} {
++		path, binds, _, err := programBinds(filepath.Join(home, program))
++		if err != nil {
++			t.Fatal(err)
++		}
++		if got := strings.TrimPrefix(strings.Join(binds, " "), "--ro-bind "+home+"/"); got != want {
++			t.Errorf("%s: %q, want %q", program, got, want)
++		}
++		if !strings.HasPrefix(path, programInside) {
++			t.Errorf("%s starts as %s", program, path)
++		}
++	}
++}
++
++func TestPorts(t *testing.T) {
++	got := ports([]string{"https_proxy=http://proxy.example:3128", "NO_PROXY=a:1", "ANTHROPIC_BASE_URL=http://127.0.0.1:9999", "PATH=x:2", "ALL_PROXY=broken"})
++	if !slices.Equal(got, []uint64{443, 80, 53, 3128, 9999}) {
++		t.Errorf("ports = %v", got)
++	}
++}
+diff --git a/internal/mcpserver/mcpserver_test.go b/internal/mcpserver/mcpserver_test.go
+index 0fb3bedd..ef15a696 100644
+--- a/internal/mcpserver/mcpserver_test.go
++++ b/internal/mcpserver/mcpserver_test.go
+@@ -24,6 +24,7 @@ import (
+ // fakeBackend is a scripted Backend: two clients, the two web tools plus one
+ // tool no group grants, and a record of every call.
+ type fakeBackend struct {
++	system  []string // RunSystemFor
+ 	mu      sync.Mutex
+ 	enabled bool
+ 	clients map[string]Client // token -> client
+diff --git a/internal/mcpserver/system_test.go b/internal/mcpserver/system_test.go
+index b5766e03..1300a479 100644
+--- a/internal/mcpserver/system_test.go
++++ b/internal/mcpserver/system_test.go
+@@ -121,3 +121,26 @@ func TestSystem_ACancelledCallStopsWaiting(t *testing.T) {
+ 		t.Fatal("the call went on after the agent gave it up")
+ 	}
+ }
++
++func (b *fakeBackend) RunSystemFor(_ context.Context, c Client, name string, args json.RawMessage) (string, error) {
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	b.system = append(b.system, c.Assistant+" "+name+" "+string(args))
++	return `{"status":"ok"}`, nil
++}
++
++// An assistant that Memo runs is confined and could not ask the system service itself.
++func TestSystem_MemoAsksForItsOwnAssistant(t *testing.T) {
++	b := systemBackend(GroupSystem)
++	b.setClient("tok-sys", func(c *Client) { c.Run, c.Assistant = "memo-run-1", "codex" })
++	cs := bridgeAgent(t, BridgeConfig{Remote: RemoteTransport(startServer(t, b).URL, "tok-sys", ""),
++		RunSystem: func(context.Context, SystemCall) (string, error) { t.Error("the bridge asked"); return "", nil }})
++	if text, isErr := call(t, cs, "sys_systemd_manage", map[string]any{"action": "status"}); isErr || text != `{"status":"ok"}` {
++		t.Errorf("answer = %q, error %v", text, isErr)
++	}
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if len(b.system) != 1 || !strings.HasPrefix(b.system[0], `codex sys_systemd_manage {"action":"status"`) {
++		t.Errorf("asked = %q", b.system)
++	}
++}
+diff --git a/internal/testdesk/testdesk.go b/internal/testdesk/testdesk.go
+index 5b05b627..eed6a6ec 100644
+--- a/internal/testdesk/testdesk.go
++++ b/internal/testdesk/testdesk.go
+@@ -20,6 +20,8 @@ import (
+ 	"slices"
+ 	"strings"
+ 	"testing"
++
++	"memo/internal/confine"
+ )
+ 
+ // openers are the programs that show a page or ask the session to start something.
+@@ -53,6 +55,7 @@ const dirKey = "MEMO_TEST_DESK"
+ 
+ // Main runs the tests of a package without the desktop.
+ func Main(m *testing.M) int {
++	confine.Main(os.Args) // the tests of a confined assistant start this program again
+ 	restore, err := Isolate()
+ 	if err != nil {
+ 		fmt.Fprintln(os.Stderr, "testdesk:", err)
+diff --git a/internal/webserver/handlers_assistants_test.go b/internal/webserver/handlers_assistants_test.go
+new file mode 100644
+index 00000000..33d37dae
+--- /dev/null
++++ b/internal/webserver/handlers_assistants_test.go
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package webserver
++
++import (
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++type wordedTestError struct{ code string }
++
++func (e wordedTestError) Error() string     { return "a sentence" }
++func (e wordedTestError) ErrorCode() string { return e.code }
++
++type assistantsStub struct {
++	AppBridge
++	err       error
++	assistant string
++	activate  bool
++}
++
++func (*assistantsStub) AssistantsJSON() any {
++	return []map[string]string{{"id": "memo", "name": "Memo", "state": "ready"}}
++}
++
++func (b *assistantsStub) NewChatWith(assistant string, activate bool) (string, error) {
++	b.assistant, b.activate = assistant, activate
++	return "c1", b.err
++}
++
++func TestAssistantsHandlers(t *testing.T) {
++	b := &assistantsStub{}
++	s := &Server{bridge: b}
++	list := httptest.NewRecorder()
++	s.handleAssistants(list, httptest.NewRequest(http.MethodGet, "/api/assistants", nil))
++	if strings.TrimSpace(list.Body.String()) != `[{"id":"memo","name":"Memo","state":"ready"}]` {
++		t.Errorf("list = %s", list.Body)
++	}
++	post := httptest.NewRecorder()
++	s.handleAssistants(post, httptest.NewRequest(http.MethodPost, "/api/assistants", nil))
++	if post.Code != http.StatusMethodNotAllowed {
++		t.Errorf("POST: %d", post.Code)
++	}
++	for _, tc := range []struct {
++		err    error
++		status int
++		body   string
++	}{
++		{nil, 200, `{"id":"c1"}`},
++		{wordedTestError{"assistant_unknown"}, 400, `{"error":"a sentence","error_code":"assistant_unknown"}`},
++		{wordedTestError{"assistant_not_ready"}, 409, `{"error":"a sentence","error_code":"assistant_not_ready"}`},
++		{errors.New("a path of the person"), 500, `could not begin a chat`},
++	} {
++		b.err = tc.err
++		w := httptest.NewRecorder()
++		s.handleNewChat(w, httptest.NewRequest(http.MethodPost, "/api/chats/new", strings.NewReader(`{"activate":false,"assistant":"codex"}`)))
++		if w.Code != tc.status || strings.TrimSpace(w.Body.String()) != tc.body {
++			t.Errorf("%v: %d %s", tc.err, w.Code, w.Body)
++		}
++		if b.assistant != "codex" || b.activate {
++			t.Errorf("asked for %q, activate %v", b.assistant, b.activate)
++		}
++	}
++}

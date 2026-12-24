@@ -1,0 +1,589 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:26:59 +0300
+Subject: [PATCH] feat(welcome): greet the person when the system brought Memo
+
+After the setup of the system Memo's window opened with a page of its settings
+for a subscription, and with the long setup of a Memo of one's own otherwise.
+It has a welcome of its own now: how it should think, the sign-in or key right
+there, what it does alone and what it asks for, and a first question. It
+begins where the setup of the system ended and comes once.
+---
+ .../test/widgets/system_welcome_test.dart     | 277 ++++++++++++++++++
+ internal/app/welcome_test.go                  | 198 +++++++++++++
+ internal/webserver/admin_gate_test.go         |   2 +
+ internal/webserver/handlers_welcome_test.go   |  63 ++++
+ 4 files changed, 540 insertions(+)
+ create mode 100644 frontend/test/widgets/system_welcome_test.dart
+ create mode 100644 internal/app/welcome_test.go
+ create mode 100644 internal/webserver/handlers_welcome_test.go
+
+diff --git a/frontend/test/widgets/system_welcome_test.dart b/frontend/test/widgets/system_welcome_test.dart
+new file mode 100644
+index 00000000..5bc28f65
+--- /dev/null
++++ b/frontend/test/widgets/system_welcome_test.dart
+@@ -0,0 +1,277 @@
++import 'dart:convert';
++
++import 'package:dio/dio.dart';
++// Match the app's supported SDK; newer CI Flutter deprecates this import.
++// ignore: deprecated_member_use
++import 'package:flutter/material.dart';
++import 'package:flutter/foundation.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:flutter_test/flutter_test.dart';
++import 'package:memo_flutter/core/api_client.dart';
++import 'package:memo_flutter/core/l10n.dart';
++import 'package:memo_flutter/core/open_page.dart';
++import 'package:memo_flutter/core/system_install.dart';
++import 'package:memo_flutter/core/theme.dart';
++import 'package:memo_flutter/providers/auth_gate_provider.dart';
++import 'package:memo_flutter/providers/chat_provider.dart';
++import 'package:memo_flutter/providers/settings_provider.dart';
++import 'package:memo_flutter/providers/welcome_provider.dart';
++import 'package:memo_flutter/widgets/setup_wizard_view.dart';
++import 'package:shared_preferences/shared_preferences.dart';
++
++Map<String, Object> _words(String tr, String en) => {'tr': tr, 'en': en};
++
++final _catalogue = {
++  'choices': [
++    for (final mode in ['free', 'key', 'subscription', 'local', 'agents', 'later'])
++      {
++        'mode': mode,
++        'name': _words('$mode adı', '$mode name'),
++        'text': _words('Uzunca bir açıklama. ' * 6, 'A rather long description. ' * 6),
++        'detail': _words('Ayrıntı. ' * 40, 'Detail. ' * 40),
++      },
++  ],
++  'services': [
++    {'id': 'codex', 'name': 'ChatGPT', 'text': _words('metin', 'text')},
++    {'id': 'claude', 'name': 'Claude', 'text': _words('metin', 'text')},
++  ],
++  'providers': [
++    {'id': 'groq', 'name': 'Groq', 'free': true, 'key_prefixes': ['gsk_'], 'key_url': 'https://keys.example', 'text': _words('metin', 'text')},
++    {'id': 'openai', 'name': 'OpenAI', 'key_prefixes': ['sk-'], 'text': _words('metin', 'text')},
++  ],
++  'models': [
++    {'id': 'small', 'name': 'Small', 'bytes': 3000000000, 'text': _words('metin', 'text')},
++    {'id': 'large', 'name': 'Large', 'bytes': 7000000000, 'text': _words('metin', 'text')},
++  ],
++  'agents': [
++    {'id': 'opencode', 'name': 'OpenCode', 'text': _words('metin', 'text')},
++  ],
++};
++
++/// Memo as far as the welcome goes.
++class _Memo implements HttpClientAdapter {
++  _Memo(this.welcome);
++  Map<String, Object?> welcome;
++  final chosen = <Map<String, dynamic>>[];
++  Map<String, Object?> answer = {'ok': true};
++  Map<String, Object?> login = {};
++  int ended = 0;
++
++  @override
++  Future<ResponseBody> fetch(RequestOptions o, Stream<Uint8List>? body, Future<void>? cancel) async {
++    Object? out = <String, Object?>{};
++    final data = o.data is Map ? Map<String, dynamic>.from(o.data as Map) : <String, dynamic>{};
++    switch (o.path) {
++      case '/api/welcome' when o.method == 'GET':
++        out = welcome;
++      case '/api/welcome' when data['done'] == true:
++        ended++;
++        welcome = {'show': false};
++      case '/api/welcome':
++        chosen.add(Map<String, dynamic>.from(data['choice'] as Map));
++        out = answer;
++      case '/api/subscriptions':
++        out = {
++          'bundled': true,
++          'providers': ['claude', 'codex'],
++          'login': login,
++          if (data['action'] == 'login') 'auth_url': 'https://sign-in.example/x',
++        };
++      case '/api/memory/enabled':
++        out = {'enabled': true};
++    }
++    return ResponseBody.fromString(jsonEncode(out), 200, headers: {
++      Headers.contentTypeHeader: [Headers.jsonContentType],
++    });
++  }
++
++  @override
++  void close({bool force = false}) {}
++}
++
++/// Answers of Memo need a little time, not only frames.
++Future<void> _settle(WidgetTester tester) async {
++  for (var i = 0; i < 8; i++) {
++    await tester.pump(const Duration(milliseconds: 60));
++  }
++}
++
++void main() {
++  late ProviderContainer container;
++
++  setUp(() => debugPartOfSystem = true);
++  tearDown(() {
++    debugPartOfSystem = null;
++    debugOpenPage = null;
++    L10n.setLocale(MemoLocale.en);
++  });
++
++  Future<_Memo> pump(
++    WidgetTester tester,
++    Map<String, Object?> welcome, {
++    MemoLocale locale = MemoLocale.en,
++    Brightness brightness = Brightness.dark,
++    Size size = const Size(1100, 800),
++    double text = 1,
++  }) async {
++    L10n.setLocale(locale);
++    tester.view.physicalSize = size;
++    tester.view.devicePixelRatio = 1;
++    addTearDown(tester.view.reset);
++    SharedPreferences.setMockInitialValues({'memo_setup_complete': true});
++    final prefs = await SharedPreferences.getInstance();
++    final memo = _Memo({'show': true, 'catalogue': _catalogue, 'best_model': 'small', ...welcome});
++    final api = MemoApiClient(baseUrl: 'http://fixture.invalid')..dio.httpClientAdapter = memo;
++    container = ProviderContainer(overrides: [
++      prefsProvider.overrideWithValue(prefs),
++      apiClientProvider.overrideWithValue(api),
++      authGateProvider.overrideWith((ref) => Stream.value(const AuthGateInfo(AuthGateState.ok))),
++      setupCompleteProvider.overrideWith((ref) => SetupCompleteNotifier(ref, prefs, confirmWithBackend: false)),
++    ]);
++    addTearDown(container.dispose);
++    await tester.pumpWidget(UncontrolledProviderScope(
++      container: container,
++      child: MaterialApp(
++        theme: brightness == Brightness.dark ? MemoTheme.darkThemeData : MemoTheme.themeData,
++        home: MediaQuery(
++          data: MediaQueryData(size: size, textScaler: TextScaler.linear(text)),
++          child: const Scaffold(body: SetupWizardOverlay()),
++        ),
++      ),
++    ));
++    await _settle(tester);
++    return memo;
++  }
++
++  Future<void> tap(WidgetTester tester, String key) async {
++    final at = find.byKey(Key(key));
++    await tester.ensureVisible(at);
++    await _settle(tester);
++    await tester.tap(at);
++    await _settle(tester);
++  }
++
++  testWidgets('who decided nothing chooses, sees what Memo may do, and asks', (tester) async {
++    final memo = await pump(tester, {});
++    expect(find.text(L10n.t('greet_title')), findsOneWidget);
++    expect(find.byKey(const Key('welcome_later')), findsOneWidget);
++    expect(find.text('later name'), findsNothing);
++    await tap(tester, 'welcome_next');
++    expect(memo.chosen.single, {'mode': 'free'});
++    expect(find.text(L10n.t('greet_may_title')), findsOneWidget);
++    await tap(tester, 'welcome_next');
++    await tap(tester, 'welcome_try_2');
++    expect(memo.ended, 1);
++    expect(container.read(composerDraftProvider), L10n.t('greet_try_2'));
++    expect(find.byKey(const Key('system_welcome')), findsNothing);
++    expect(container.read(launchpadSeenProvider) && container.read(tourSeenProvider), isTrue);
++
++    container.invalidate(welcomeProvider);
++    await _settle(tester);
++    expect(find.byKey(const Key('system_welcome')), findsNothing);
++  });
++
++  testWidgets('a subscription chosen in the setup begins with the sign-in', (tester) async {
++    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
++    final opened = <Uri>[];
++    debugOpenPage = (page) async {
++      opened.add(page);
++      return false; // no browser on this computer
++    };
++    final memo = await pump(tester, {'mode': 'subscription', 'service': 'codex'});
++    expect(find.text(L10n.t('greet_sub_title')), findsOneWidget);
++    expect(find.byKey(const Key('welcome_next')), findsNothing);
++    await tester.tap(find.byKey(const Key('welcome_sign_in')));
++    await _settle(tester);
++    expect(memo.chosen.single, {'mode': 'subscription', 'service': 'codex'});
++    expect(opened, hasLength(1));
++    expect(find.text('https://sign-in.example/x'), findsOneWidget);
++    expect(find.text(L10n.t('subs_no_browser')), findsOneWidget);
++
++    memo.login = {'provider': 'codex', 'done': true};
++    await tester.pump(const Duration(seconds: 2));
++    await _settle(tester);
++    expect(memo.chosen, hasLength(2), reason: 'it answers from now on');
++    expect(find.text(L10n.t('greet_may_title')), findsOneWidget);
++    debugDefaultTargetPlatformOverride = null;
++  });
++
++  testWidgets('who signed in while installing is not asked again', (tester) async {
++    await pump(tester, {'mode': 'subscription', 'service': 'codex', 'signed_in': true});
++    expect(find.text(L10n.t('greet_may_title')), findsOneWidget);
++    await tap(tester, 'welcome_back');
++    expect(find.text(L10n.t('greet_title')), findsOneWidget);
++  });
++
++  testWidgets('a key names its maker, and a wrong one says so', (tester) async {
++    final memo = await pump(tester, {});
++    await tap(tester, 'welcome_key');
++    await tap(tester, 'welcome_next');
++    FilledButton next() => tester.widget(find.byKey(const Key('welcome_next')));
++    expect(next().onPressed, isNull);
++    await tester.enterText(find.byType(TextField), ' gsk_abc ');
++    await _settle(tester);
++    memo.answer = {'ok': false, 'problem': {'tr': 'Anahtar geçersiz.', 'en': 'The key is not valid.'}};
++    await tap(tester, 'welcome_next');
++    expect(memo.chosen.single, {'mode': 'key', 'provider': 'groq', 'api_key': 'gsk_abc'});
++    expect(find.text('The key is not valid.'), findsOneWidget);
++    memo.answer = {'ok': true};
++    await tap(tester, 'welcome_next');
++    expect(find.text(L10n.t('greet_may_title')), findsOneWidget);
++  });
++
++  testWidgets('a model and an agent are chosen', (tester) async {
++    final memo = await pump(tester, {});
++    await tap(tester, 'welcome_local');
++    await tap(tester, 'welcome_next');
++    await tap(tester, 'welcome_next');
++    expect(memo.chosen.last, {'mode': 'local', 'model': 'small'});
++    await tap(tester, 'welcome_back');
++    await tap(tester, 'welcome_agents');
++    await tap(tester, 'welcome_next');
++    await tap(tester, 'welcome_agent_opencode');
++    await tap(tester, 'welcome_next');
++    expect(memo.chosen.last, {'mode': 'agents', 'agents': ['opencode']});
++    await tap(tester, 'welcome_next');
++    expect(find.byKey(const Key('welcome_try_1')), findsNothing);
++  });
++
++  testWidgets('later ends it too', (tester) async {
++    final memo = await pump(tester, {});
++    await tap(tester, 'welcome_later');
++    expect(memo.ended, 1);
++    expect(memo.chosen, isEmpty);
++    expect(find.byKey(const Key('system_welcome')), findsNothing);
++  });
++
++  testWidgets('a chat that the desktop opens is not covered', (tester) async {
++    final memo = await pump(tester, {});
++    container.read(welcomePutOffProvider.notifier).state = true;
++    await _settle(tester);
++    expect(find.byKey(const Key('system_welcome')), findsNothing);
++    expect(memo.ended, 0);
++  });
++
++  testWidgets('a Memo without a system does not even ask', (tester) async {
++    debugPartOfSystem = false;
++    await pump(tester, {});
++    expect(find.byKey(const Key('system_welcome')), findsNothing);
++  });
++
++  for (final locale in MemoLocale.values) {
++    for (final brightness in Brightness.values) {
++      testWidgets('every step fits a small window with large text ($locale, $brightness)', (tester) async {
++        await pump(tester, {}, locale: locale, brightness: brightness, size: const Size(420, 560), text: 1.6);
++        for (final mode in ['subscription', 'key', 'local', 'agents', 'free']) {
++          await tap(tester, 'welcome_$mode');
++          await tap(tester, 'welcome_next');
++          expect(tester.takeException(), isNull, reason: mode);
++          if (mode != 'free') await tap(tester, 'welcome_back');
++        }
++        await tap(tester, 'welcome_next');
++        expect(find.byKey(const Key('welcome_try_1')), findsOneWidget);
++        expect(tester.takeException(), isNull);
++      });
++    }
++  }
++}
+diff --git a/internal/app/welcome_test.go b/internal/app/welcome_test.go
+new file mode 100644
+index 00000000..4d2c948d
+--- /dev/null
++++ b/internal/app/welcome_test.go
+@@ -0,0 +1,198 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"memo/internal/config"
++	"memo/internal/provider"
++)
++
++// welcomeApp is a running Memo of a system, with what the setup had left before.
++func welcomeApp(t *testing.T, before *SetupChoice) *App {
++	t.Helper()
++	dir := t.TempDir()
++	t.Setenv("HOME", dir)
++	t.Setenv("MEMO_DATA_DIR", filepath.Join(dir, "data"))
++	t.Setenv("LC_ALL", "tr_TR.UTF-8")
++	onlyPrograms(t, "sh")
++	config.ResetForTests()
++	t.Cleanup(config.ResetForTests)
++	file := filepath.Join(dir, "setup.json")
++	catalogue := strings.TrimSuffix(strings.TrimSpace(setupCatalogueJSON), "}") + `,"services":[{"id":"codex"},{"id":"claude","agent":"claude-code"}],"agents":[{"id":"claude-code"},{"id":"opencode"}]}`
++	if err := os.WriteFile(file, []byte(catalogue), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	bySystem, setup, memory, graphics := welcomeBySystem, welcomeSetup, computerMemoryMB, computerGraphicsMB
++	t.Cleanup(func() {
++		welcomeBySystem, welcomeSetup, computerMemoryMB, computerGraphicsMB = bySystem, setup, memory, graphics
++	})
++	welcomeBySystem, welcomeSetup = func() bool { return true }, func() (string, error) { return file, nil }
++	computerMemoryMB, computerGraphicsMB = func() int { return 8000 }, func() int { return 0 }
++	if before != nil {
++		c, err := LoadSetupCatalogue(file)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if res := SetUp(context.Background(), c, *before); !res.OK {
++			t.Fatalf("the setup: %+v", res)
++		}
++	}
++	a, _ := newTestAppForCLI(t)
++	cfg, err := config.Load(config.ConfigFilePath())
++	if err != nil {
++		t.Fatal(err)
++	}
++	a.cfg = cfg
++	a.providerCfgMgr = provider.NewConfigManager(config.DataPath("providers.json"), nil)
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	a.lifecycleCtx = ctx
++	return a
++}
++
++func TestWelcome_BeginsWhereTheSetupEnded(t *testing.T) {
++	a := welcomeApp(t, &SetupChoice{Mode: "subscription", Service: "codex"})
++	w := a.GetWelcome()
++	if !w.Show || w.Again || w.Mode != "subscription" || w.Service != "codex" || w.SignedIn || w.BestModel != "middle" {
++		t.Errorf("%+v", w)
++	}
++	var words struct{ Providers []struct{ Name string } }
++	if json.Unmarshal(w.Catalogue, &words) != nil || len(words.Providers) != 2 {
++		t.Errorf("the catalogue: %s", w.Catalogue)
++	}
++	if err := a.EndWelcome(); err != nil {
++		t.Fatal(err)
++	}
++	if w = a.GetWelcome(); w.Show || w.Catalogue != nil {
++		t.Errorf("it comes again: %+v", w)
++	}
++	if err := a.SetOnboardingComplete(false); err != nil { // "run the setup again"
++		t.Fatal(err)
++	}
++	if w = a.GetWelcome(); !w.Show || !w.Again {
++		t.Errorf("asked for in the settings: %+v", w)
++	}
++}
++
++func TestWelcome_WhoComesAndWhoDoesNot(t *testing.T) {
++	a := welcomeApp(t, nil) // decided nothing
++	if w := a.GetWelcome(); !w.Show || w.Mode != "" || w.Again {
++		t.Errorf("without a choice: %+v", w)
++	}
++	// Somebody from before the welcome, who has used Memo for months.
++	if err := a.SetOnboardingComplete(true); err != nil {
++		t.Fatal(err)
++	}
++	if a.GetWelcome().Show {
++		t.Error("it greets somebody it knows")
++	}
++	if err := a.SetOnboardingComplete(false); err != nil {
++		t.Fatal(err)
++	}
++	welcomeSetup = func() (string, error) { return "", errors.New("gone") }
++	if a.GetWelcome().Show {
++		t.Error("shown without anything to choose from")
++	}
++	welcomeBySystem = func() bool { return false }
++	if a.GetWelcome().Show {
++		t.Error("shown by a Memo that nobody's system brought")
++	}
++	if _, err := a.ChooseInWelcome(context.Background(), SetupChoice{Mode: "free"}); err == nil {
++		t.Error("took a choice there")
++	}
++}
++
++func TestWelcome_ChoicesWorkAtOnce(t *testing.T) {
++	a := welcomeApp(t, nil)
++	choose := func(choice SetupChoice) SetupResult {
++		t.Helper()
++		res, err := a.ChooseInWelcome(context.Background(), choice)
++		if err != nil {
++			t.Fatal(err)
++		}
++		return res
++	}
++	if res := choose(SetupChoice{Mode: "free"}); !res.OK || a.cfg.ActiveProvider != "Kilo" || a.cfg.Memory.DreamEnabled {
++		t.Errorf("free: %+v, %q answers", res, a.cfg.ActiveProvider)
++	}
++	vendorAnswers(t, []string{"openai/gpt-oss-20b"}, true, nil)
++	if res := choose(SetupChoice{Mode: "key", APIKey: "gsk_1"}); !res.OK || !res.KeyChecked || a.cfg.ActiveProvider != "Groq" {
++		t.Errorf("key: %+v, %q answers", res, a.cfg.ActiveProvider)
++	}
++	if res := choose(SetupChoice{Mode: "key", APIKey: "what"}); res.OK || res.Problem == nil || a.cfg.ActiveProvider != "Groq" {
++		t.Errorf("a key of nobody: %+v", res)
++	}
++	if res := choose(SetupChoice{Mode: "agents", Agents: []string{"opencode"}}); !res.OK || strings.Join(agentsToFetch(t), " ") != "opencode" {
++		t.Errorf("agents: %+v, %v", res, agentsToFetch(t))
++	}
++	// Not signed in yet: what answered before goes on until then.
++	choose(SetupChoice{Mode: "free"})
++	if res := choose(SetupChoice{Mode: "subscription", Service: "claude"}); res.Pending != pendingSignIn || a.cfg.ActiveProvider != "Kilo" {
++		t.Errorf("subscription: %+v, %q answers", res, a.cfg.ActiveProvider)
++	}
++	if got := strings.Join(agentsToFetch(t), " "); got != "claude-code opencode" {
++		t.Errorf("agents to fetch: %s", got)
++	}
++	if s, ok := readChosenService(); !ok || !s.Shown || s.Service != "claude" {
++		t.Errorf("the service: %+v", s)
++	}
++	if w := a.GetWelcome(); w.Mode != "subscription" || w.Service != "claude" {
++		t.Errorf("%+v", w)
++	}
++}
++
++func TestWelcome_TheSubscriptionAnswersAfterTheSignIn(t *testing.T) {
++	a := welcomeApp(t, &SetupChoice{Mode: "free"})
++	pause := useServicePause
++	useServicePause = 5 * time.Millisecond
++	t.Cleanup(func() { useServicePause = pause })
++	go func() {
++		time.Sleep(30 * time.Millisecond) // until its models are known
++		_ = a.UpdateProvider(provider.ProviderConfig{Name: subsProviderName, Type: provider.ProviderCustom, BaseURL: "http://127.0.0.1:1/v1", APIKey: "k", Model: "gpt-5", Enabled: true})
++	}()
++	a.useService(context.Background(), "codex", "Kilo")
++	if p, ok := a.subsMarkerConfig(); !ok || a.cfg.ActiveProvider != p.Name {
++		t.Errorf("%q answers", a.cfg.ActiveProvider)
++	}
++
++	a.useService(context.Background(), "claude", "Kilo")
++	if a.cfg.ActiveProvider != "" {
++		t.Errorf("%q answers instead of Claude Code", a.cfg.ActiveProvider)
++	}
++	claude := false
++	for _, p := range a.providerCfgMgr.GetEnabled() {
++		if p.Name == "Kilo" {
++			t.Error("the free model still answers new chats")
++		}
++		claude = claude || p.Type == provider.ProviderClaudeCodeCLI
++	}
++	if !claude {
++		t.Error("Claude Code was not added")
++	}
++}
++
++// The window opens by itself once, for a sign-in that waits.
++func TestWelcome_LeadsToTheSignInOnce(t *testing.T) {
++	a := welcomeApp(t, &SetupChoice{Mode: "subscription", Service: "codex"})
++	opened := 0
++	open := openSignInPage
++	openSignInPage = func() error { opened++; return nil }
++	t.Cleanup(func() { openSignInPage = open })
++	a.leadToSignIn()
++	a.leadToSignIn()
++	if opened != 1 {
++		t.Errorf("opened %d times", opened)
++	}
++	if !a.GetWelcome().Show {
++		t.Error("nothing to see there")
++	}
++}
+diff --git a/internal/webserver/admin_gate_test.go b/internal/webserver/admin_gate_test.go
+index 07235909..28c0c6c8 100644
+--- a/internal/webserver/admin_gate_test.go
++++ b/internal/webserver/admin_gate_test.go
+@@ -120,6 +120,8 @@ func TestDestructiveEndpoints_AdminOnly(t *testing.T) {
+ 		{"POST", "/api/notices/dismiss"},
+ 		{"PUT", "/api/privacy/only-this-computer"},
+ 		{"PUT", "/api/pause"},
++		{"GET", "/api/welcome"},
++		{"POST", "/api/welcome"},
+ 		{"GET", "/api/twin/events"},
+ 		{"GET", "/api/v1/twin/events"},
+ 		{"POST", "/api/twin/approve_action"},
+diff --git a/internal/webserver/handlers_welcome_test.go b/internal/webserver/handlers_welcome_test.go
+new file mode 100644
+index 00000000..3602f27f
+--- /dev/null
++++ b/internal/webserver/handlers_welcome_test.go
+@@ -0,0 +1,63 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package webserver
++
++import (
++	"context"
++	"errors"
++	"net/http"
++	"net/http/httptest"
++	"strings"
++	"testing"
++)
++
++type welcomeFake struct {
++	FullBridge
++	ended  int
++	choice string
++	fail   bool
++}
++
++func (f *welcomeFake) WelcomeJSON() any { return map[string]bool{"show": true} }
++func (f *welcomeFake) EndWelcome() error {
++	f.ended++
++	return nil
++}
++func (f *welcomeFake) ChooseWelcomeJSON(_ context.Context, raw []byte) (any, error) {
++	f.choice = string(raw)
++	if f.fail {
++		return nil, errors.New("secret-key")
++	}
++	return map[string]bool{"ok": true}, nil
++}
++
++func TestHandleWelcome(t *testing.T) {
++	f := &welcomeFake{}
++	s := &Server{fullBridge: f}
++	ask := func(method, body string) *httptest.ResponseRecorder {
++		w := httptest.NewRecorder()
++		s.handleWelcome(w, httptest.NewRequest(method, "/api/welcome", strings.NewReader(body)))
++		return w
++	}
++	if w := ask(http.MethodGet, ""); w.Code != 200 || !strings.Contains(w.Body.String(), `"show":true`) {
++		t.Errorf("%d %s", w.Code, w.Body)
++	}
++	if w := ask(http.MethodPost, `{"choice":{"mode":"free"}}`); w.Code != 200 || f.choice != `{"mode":"free"}` || f.ended != 0 {
++		t.Errorf("%d %s, %q", w.Code, w.Body, f.choice)
++	}
++	if w := ask(http.MethodPost, `{"done":true}`); w.Code != 200 || f.ended != 1 {
++		t.Errorf("%d %s", w.Code, w.Body)
++	}
++	for _, body := range []string{"", "{}", `{"done":true,"choice":{}}`, "[]", `{"choice":{"api_key":"` + strings.Repeat("k", 70<<10) + `"}}`} {
++		if w := ask(http.MethodPost, body); w.Code != http.StatusBadRequest {
++			t.Errorf("%.40s: %d", body, w.Code)
++		}
++	}
++	if w := ask(http.MethodPut, ""); w.Code != http.StatusMethodNotAllowed {
++		t.Errorf("PUT: %d", w.Code)
++	}
++	f.fail = true
++	if w := ask(http.MethodPost, `{"choice":{"mode":"key"}}`); w.Code != 500 || strings.Contains(w.Body.String(), "secret") {
++		t.Errorf("%d %s", w.Code, w.Body)
++	}
++}

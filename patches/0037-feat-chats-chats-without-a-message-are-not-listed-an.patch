@@ -1,0 +1,912 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:05:25 +0300
+Subject: [PATCH] feat(chats): chats without a message are not listed, and
+ several pictures per message
+
+Choosing a folder or an agent saved a chat, so every one that was then left piled up
+with 0 messages. They are taken away at the start and nobody but the window hears of
+an empty one.
+
+A message can come with up to four pictures. The design tools read them out of the
+sealed store, and a model that is known to see nothing gets the question without
+them and is told what it can do instead.
+---
+ frontend/lib/core/api_client.dart           |   4 +-
+ frontend/lib/models/chat.dart               |  13 ++
+ frontend/lib/widgets/chat_message_list.dart |   4 +-
+ frontend/lib/widgets/chat_sidebar.dart      |  15 ++-
+ frontend/lib/widgets/command_palette.dart   |   2 +-
+ frontend/lib/widgets/twin_dialog.dart       |   2 +-
+ internal/app/app.go                         |   2 +
+ internal/app/attachments.go                 |  97 ++++++++++----
+ internal/app/chat.go                        |  37 ++++--
+ internal/app/chat_repeat.go                 |   2 +
+ internal/app/pictures.go                    | 135 ++++++++++++++++++++
+ internal/llama/llama.go                     |   3 +
+ internal/sessions/files.go                  |  17 ++-
+ internal/sessions/sessions.go               |  33 +++++
+ internal/webserver/handlers_flutter.go      |  71 +++++++++-
+ internal/webserver/server.go                |  10 +-
+ 16 files changed, 396 insertions(+), 51 deletions(-)
+ create mode 100644 internal/app/pictures.go
+
+diff --git a/frontend/lib/core/api_client.dart b/frontend/lib/core/api_client.dart
+index 6602b66e..36d7b776 100644
+--- a/frontend/lib/core/api_client.dart
++++ b/frontend/lib/core/api_client.dart
+@@ -699,8 +699,10 @@ class MemoApiClient {
+   }
+ 
+   /// Get all chats list.
++  /// Every chat, also those in which nothing was said yet: the open one may be such
++  /// a chat. Lists for the person leave them out (ChatSession.hasBegun).
+   Future<List<ChatSession>> listChats() async {
+-    final res = await _dio.get('/api/chats');
++    final res = await _dio.get('/api/chats', queryParameters: {'empty': '1'});
+     if (res.data is List) {
+       return (_guard<List>(
+         res.data,
+diff --git a/frontend/lib/models/chat.dart b/frontend/lib/models/chat.dart
+index e05a67d6..805be7d2 100644
+--- a/frontend/lib/models/chat.dart
++++ b/frontend/lib/models/chat.dart
+@@ -8,6 +8,9 @@ class ChatMessage {
+   final String content;
+   final String? thinking;
+   final String? imagePath;
++
++  /// Further pictures of the same message.
++  final List<String> moreImages;
+   final String? filePath;
+ 
+   /// The document this message came with, as the person called it.
+@@ -40,6 +43,7 @@ class ChatMessage {
+     required this.content,
+     this.thinking,
+     this.imagePath,
++    this.moreImages = const [],
+     this.filePath,
+     this.fileName = '',
+     this.fileReadPercent = 0,
+@@ -60,6 +64,7 @@ class ChatMessage {
+         content: json['content'] as String? ?? '',
+         thinking: json['thinking'] as String?,
+         imagePath: json['image_path'] as String?,
++        moreImages: [for (final p in json['more_images'] as List? ?? const []) '$p'],
+         filePath: json['file_path'] as String?,
+         fileName: json['file_name'] as String? ?? '',
+         fileReadPercent: (json['file_read_pct'] as num?)?.toInt() ?? 0,
+@@ -79,6 +84,7 @@ class ChatMessage {
+         content: newContent,
+         thinking: thinking,
+         imagePath: imagePath,
++        moreImages: moreImages,
+         filePath: filePath,
+         fileName: fileName,
+         fileReadPercent: fileReadPercent,
+@@ -99,6 +105,7 @@ class ChatMessage {
+         'content': content,
+         if (thinking != null) 'thinking': thinking,
+         if (imagePath != null) 'image_path': imagePath,
++        if (moreImages.isNotEmpty) 'more_images': moreImages,
+         if (filePath != null) 'file_path': filePath,
+         if (fileName.isNotEmpty) 'file_name': fileName,
+         if (fileReadPercent > 0) 'file_read_pct': fileReadPercent,
+@@ -115,6 +122,9 @@ class ChatMessage {
+ 
+   bool get isUser => role == 'user';
+   bool get isAssistant => role == 'assistant';
++  /// All pictures of the message.
++  List<String> get images => [if (hasImage) imagePath!, ...moreImages];
++
+   bool get hasImage => imagePath != null && imagePath!.isNotEmpty;
+   bool get hasFile => fileLabel.isNotEmpty;
+ 
+@@ -215,6 +225,9 @@ class ChatSession {
+     this.pinned = false,
+   });
+ 
++  /// Something was said in it. Before that nobody would look for it in a list.
++  bool get hasBegun => msgCount > 0;
++
+   bool get isAgentChat => projectPath != null && projectPath!.isNotEmpty;
+ 
+   factory ChatSession.fromJson(Map<String, dynamic> json) => ChatSession(
+diff --git a/frontend/lib/widgets/chat_message_list.dart b/frontend/lib/widgets/chat_message_list.dart
+index 75b4a397..fcf06fd5 100644
+--- a/frontend/lib/widgets/chat_message_list.dart
++++ b/frontend/lib/widgets/chat_message_list.dart
+@@ -801,12 +801,12 @@ class _MessageBubbleState extends State<_MessageBubble> {
+                 ),
+               ),
+             ),
+-          if (widget.message.hasImage)
++          for (final image in widget.message.images)
+             Padding(
+               padding: const EdgeInsets.only(bottom: 8),
+               child: ClipRRect(
+                 borderRadius: BorderRadius.circular(MemoTheme.radiusSm),
+-                child: ChatImage(path: widget.message.imagePath!),
++                child: ChatImage(path: image),
+               ),
+             ),
+           if (widget.message.hasFile)
+diff --git a/frontend/lib/widgets/chat_sidebar.dart b/frontend/lib/widgets/chat_sidebar.dart
+index 1e0d8c56..9a26549c 100644
+--- a/frontend/lib/widgets/chat_sidebar.dart
++++ b/frontend/lib/widgets/chat_sidebar.dart
+@@ -221,6 +221,15 @@ class _ChatSidebarState extends ConsumerState<ChatSidebar> {
+     final streamingChats = ref.watch(streamingChatsProvider).valueOrNull ?? const {};
+     final finishedStreamingChats = ref.watch(streamingJustFinishedChatsProvider);
+ 
++    // The first message of a new chat has just gone out: now it belongs in the list.
++    ref.listen(streamingChatsProvider, (_, next) {
++      final running = next.valueOrNull ?? const <String>{};
++      final chats = ref.read(chatListProvider).valueOrNull ?? const <ChatSession>[];
++      if (chats.any((chat) => !chat.hasBegun && running.contains(chat.id))) {
++        ref.invalidate(chatListProvider);
++      }
++    });
++
+     // Nothing is left to undo.
+     ref.listen<Set<String>>(chatDeletionProvider, (_, next) {
+       if (next.isEmpty) _messages.currentState?.hideCurrentSnackBar();
+@@ -287,7 +296,7 @@ class _ChatSidebarState extends ConsumerState<ChatSidebar> {
+               onClear: _clearSearch,
+               onSubmitted: () {
+                 final chats = (ref.read(chatListProvider).valueOrNull ?? const <ChatSession>[])
+-                    .where((chat) => !ref.read(chatDeletionProvider).contains(chat.id))
++                    .where((chat) => chat.hasBegun && !ref.read(chatDeletionProvider).contains(chat.id))
+                     .toList();
+                 final first = _entries(chats).whereType<_ChatEntry>().firstOrNull;
+                 if (_query.isNotEmpty && first != null) _open(first.chat.id);
+@@ -321,7 +330,9 @@ class _ChatSidebarState extends ConsumerState<ChatSidebar> {
+                     // path) — otherwise CLI chat history is invisible in the GUI.
+                     final chats = [
+                       for (final chat in allChats)
+-                        if (!deleted.contains(chat.id)) chat,
++                        if (!deleted.contains(chat.id) &&
++                            (chat.hasBegun || streamingChats.contains(chat.id)))
++                          chat,
+                     ];
+                     if (chats.isEmpty) return _note(L10n.t('no_chats'));
+ 
+diff --git a/frontend/lib/widgets/command_palette.dart b/frontend/lib/widgets/command_palette.dart
+index 6030e360..510fc592 100644
+--- a/frontend/lib/widgets/command_palette.dart
++++ b/frontend/lib/widgets/command_palette.dart
+@@ -79,7 +79,7 @@ List<PaletteItem> paletteItems(
+   final openId = ref.read(activeChatIdProvider).valueOrNull;
+   final chats = [
+     for (final chat in ref.read(chatListProvider).valueOrNull ?? const <ChatSession>[])
+-      if (!deleted.contains(chat.id)) chat,
++      if (chat.hasBegun && !deleted.contains(chat.id)) chat,
+   ];
+   final design = ref.read(appearanceProvider).design;
+   final mode = ref.read(themeModeProvider);
+diff --git a/frontend/lib/widgets/twin_dialog.dart b/frontend/lib/widgets/twin_dialog.dart
+index f61377cb..b51bcca7 100644
+--- a/frontend/lib/widgets/twin_dialog.dart
++++ b/frontend/lib/widgets/twin_dialog.dart
+@@ -677,7 +677,7 @@ class _TwinDialogState extends ConsumerState<TwinDialog>
+ 
+   Future<void> _openTask(Map<String, dynamic> action) async {
+     final api = ref.read(apiClientProvider);
+-    final chats = await api.listChats();
++    final chats = (await api.listChats()).where((chat) => chat.hasBegun).toList();
+     if (!mounted) return;
+     final result = await showDialog<Map<String, dynamic>>(
+       context: context,
+diff --git a/internal/app/app.go b/internal/app/app.go
+index 4ca16618..3d018f98 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -871,6 +871,8 @@ func (a *App) Startup(ctx context.Context) {
+ 	// on the next turn.
+ 	beta.SetGate(a.GetBeta)
+ 	a.agentExecutor = agent.NewExecutor(basePath, providerRouter, providerCfgMgr, a.getSessionManager())
++	find := a.attachedPicture
++	agent.AttachedPicture.Store(&find)
+ 	a.agentExecutor.SetProjectChecker(a.projectManager())
+ 	a.agentExecutor.SetBypassPermissions(a.cfg.Mood.SystemManagement)
+ 	a.agentExecutor.SetMaxIterations(a.cfg.AgentMode.MaxIterations)
+diff --git a/internal/app/attachments.go b/internal/app/attachments.go
+index de048ca0..1831bd9b 100644
+--- a/internal/app/attachments.go
++++ b/internal/app/attachments.go
+@@ -20,6 +20,8 @@ import (
+ 	"memo/internal/truncate"
+ )
+ 
++import "memo/internal/webserver"
++
+ // turnAttachment is the picture or the document a message came with.
+ type turnAttachment struct {
+ 	name string // as the person called it
+@@ -28,6 +30,7 @@ type turnAttachment struct {
+ 	// one persistChatImage keeps.
+ 	picture []byte
+ 	mime    string
++	more    []*turnAttachment // further pictures of the same message
+ 
+ 	// A document: its text, and how much of it the model gets to see.
+ 	text    string
+@@ -40,6 +43,24 @@ func (t *turnAttachment) dataURL() string {
+ 	return "data:" + t.mime + ";base64," + base64.StdEncoding.EncodeToString(t.picture)
+ }
+ 
++func (t *turnAttachment) dataURLs() []string {
++	urls := []string{t.dataURL()}
++	for _, m := range t.more {
++		urls = append(urls, m.dataURL())
++	}
++	return urls
++}
++
++func pictureAttachment(files []webserver.Upload) *turnAttachment {
++	all := make([]*turnAttachment, len(files))
++	for i, f := range files {
++		// The caller may reuse its upload buffer once this returns.
++		all[i] = &turnAttachment{name: attachmentName(f.Name), picture: append([]byte{}, f.Data...), mime: detectMime(f.Name, f.Data)}
++	}
++	all[0].more = all[1:]
++	return all[0]
++}
++
+ // fitDocument returns the document as the model sees it, cut to maxTokens.
+ func (t *turnAttachment) fitDocument(maxTokens int) string {
+ 	text, pct := doctext.Cut(t.text, maxTokens*truncate.CharsPerTokenEstimate)
+@@ -55,8 +76,12 @@ func (t *turnAttachment) fitDocument(maxTokens int) string {
+ func (t *turnAttachment) save(sm *sessions.Manager, chatID, userMsg string) (imagePath, filePath string) {
+ 	if t.isPicture() {
+ 		stored := persistChatImage(t.name, t.picture)
++		paths := []string{stored}
++		for _, m := range t.more {
++			paths = append(paths, persistChatImage(m.name, m.picture))
++		}
+ 		if sm != nil {
+-			sm.AddMessageToSession(chatID, "user", userMsg, stored, "")
++			sm.AddPicturesToSession(chatID, userMsg, paths)
+ 		}
+ 		return stored, ""
+ 	}
+@@ -117,8 +142,13 @@ func (a *App) documentTokens(ctx context.Context) int {
+ // to the open chat when chatID is empty. In Incognito the chat does not matter.
+ // A chat that a CLI provider answers gets the file handed to that CLI.
+ func (a *App) SendAttachmentStream(ctx context.Context, chatID, userMsg, name string, data []byte, picture bool) <-chan api.StreamChunk {
+-	logx.Printf(">> SendAttachmentStream(%s): %d chars with %d bytes (picture=%v)", chatID, len(userMsg), len(data), picture)
+-	name = attachmentName(name)
++	return a.sendAttachment(ctx, chatID, userMsg, []webserver.Upload{{Name: name, Data: data}}, picture)
++}
++
++// sendAttachment is SendAttachmentStream for one document or several pictures.
++func (a *App) sendAttachment(ctx context.Context, chatID, userMsg string, files []webserver.Upload, picture bool) <-chan api.StreamChunk {
++	name, data := attachmentName(files[0].Name), files[0].Data
++	logx.Printf(">> SendAttachmentStream(%s): %d chars with %d file(s), the first of %d bytes (picture=%v)", chatID, len(userMsg), len(files), len(data), picture)
+ 	ctx = a.withPrivacyDecided(ctx)
+ 	sm := a.getSessionManager()
+ 	forceAgent := false
+@@ -131,16 +161,14 @@ func (a *App) SendAttachmentStream(ctx context.Context, chatID, userMsg, name st
+ 			return errStreamChunk(fmt.Sprintf(a.t("sohbet bulunamadı: %s", "chat not found: %s"), chatID))
+ 		}
+ 		if sm.GetCLIProvider(chatID) != "" {
+-			return a.sendCLITurn(ctx, chatID, userMsg, &cliUpload{name: name, data: append([]byte(nil), data...), picture: picture})
++			return a.sendCLITurn(ctx, chatID, userMsg, cliFiles(files, picture))
+ 		}
+ 		forceAgent = sm.IsAgentChat(chatID)
+ 	}
+ 
+ 	att := &turnAttachment{name: name}
+ 	if picture {
+-		// The caller may reuse its upload buffer once this returns.
+-		att.picture = append([]byte{}, data...)
+-		att.mime = detectMime(name, data)
++		att = pictureAttachment(files)
+ 	} else {
+ 		text, err := doctext.Extract(data)
+ 		if err != nil {
+@@ -184,13 +212,13 @@ func (a *App) attachmentTurn(ctx context.Context, chatID, userMsg string, att *t
+ 		if !a.streamMu.TryLock() {
+ 			return busyStreamChan(a.busyNotice())
+ 		}
+-		picture := ""
++		var pictures []string
+ 		if att.isPicture() {
+-			picture = att.dataURL()
++			pictures = att.dataURLs()
+ 		} else {
+ 			ctx = withDocument(ctx, att.fitDocument(a.documentTokens(ctx)))
+ 		}
+-		innerCh := a.handleIncognitoStream(ctx, userMsg, picture)
++		innerCh := a.handleIncognitoStream(ctx, userMsg, pictures)
+ 		out := make(chan api.StreamChunk, 128)
+ 		go func() {
+ 			defer close(out)
+@@ -288,6 +316,16 @@ type cliUpload struct {
+ 	name    string
+ 	data    []byte
+ 	picture bool
++	more    []*cliUpload // further pictures of the same message
++}
++
++func cliFiles(files []webserver.Upload, picture bool) *cliUpload {
++	all := make([]*cliUpload, len(files))
++	for i, f := range files {
++		all[i] = &cliUpload{name: attachmentName(f.Name), data: append([]byte(nil), f.Data...), picture: picture}
++	}
++	all[0].more = all[1:]
++	return all[0]
+ }
+ 
+ // place writes the file into the chat's folder and saves the person's message.
+@@ -300,23 +338,32 @@ func (u *cliUpload) place(sm *sessions.Manager, chatID, userMsg string) (prompt
+ 	if err := os.MkdirAll(dir, 0o700); err != nil {
+ 		return "", nil, err
+ 	}
+-	path := filepath.Join(dir, fmt.Sprintf("%d-%s", time.Now().UnixNano(), u.name))
+-	if err := os.WriteFile(path, u.data, 0o600); err != nil {
+-		os.Remove(path)
+-		return "", nil, err
+-	}
+-	done = func() {}
+-	if u.picture {
+-		// Pictures are kept sealed. This open copy is only for the CLI.
+-		sm.AddMessageToSession(chatID, "user", userMsg, persistChatImage(u.name, u.data), "")
+-		done = func() {
++	var paths []string
++	remove := func() {
++		for _, path := range paths {
+ 			os.Remove(path)
+-			os.Remove(dir) // only when it is empty
+ 		}
+-	} else {
+-		sm.AddFileMessageToSession(chatID, userMsg, sessions.AttachedFile{Name: u.name, Path: path})
++		os.Remove(dir) // only when it is empty
++	}
++	for i, file := range append([]*cliUpload{u}, u.more...) {
++		path := filepath.Join(dir, fmt.Sprintf("%d-%d-%s", time.Now().UnixNano(), i, file.name))
++		paths = append(paths, path)
++		if err := os.WriteFile(path, file.data, 0o600); err != nil {
++			remove()
++			return "", nil, err
++		}
++	}
++	if !u.picture {
++		sm.AddFileMessageToSession(chatID, userMsg, sessions.AttachedFile{Name: u.name, Path: paths[0]})
++		return sessions.WithFile(userMsg, "Attached file: "+paths[0]), func() {}, nil
++	}
++	// Pictures are kept sealed. These open copies are only for the CLI.
++	stored := []string{persistChatImage(u.name, u.data)}
++	for _, file := range u.more {
++		stored = append(stored, persistChatImage(file.name, file.data))
+ 	}
+-	return sessions.WithFile(userMsg, "Attached file: "+path), done, nil
++	sm.AddPicturesToSession(chatID, userMsg, stored)
++	return sessions.WithFile(userMsg, "Attached file: "+strings.Join(paths, "\nAttached file: ")), remove, nil
+ }
+ 
+ // removeAttachments deletes the pictures and files of messages that were just
+@@ -331,7 +378,7 @@ func (a *App) removeAttachments(gone []sessions.ChatMessage) {
+ 	var used map[string]bool
+ 	dirs := append(imageStoreDirs(), config.DataPath("attachments"))
+ 	for _, msg := range gone {
+-		for _, path := range []string{msg.ImagePath, msg.FilePath} {
++		for _, path := range append(msg.Pictures(), msg.FilePath) {
+ 			if path == "" {
+ 				continue
+ 			}
+diff --git a/internal/app/chat.go b/internal/app/chat.go
+index 157c8755..15f6b667 100644
+--- a/internal/app/chat.go
++++ b/internal/app/chat.go
+@@ -95,11 +95,11 @@ func (a *App) ToggleIncognito(enabled bool) {
+ 
+ // handleIncognito answers one private message. ctx carries the privacy decision
+ // (withPrivacyDecided).
+-func (a *App) handleIncognito(ctx context.Context, userMsg string, b64 string) string {
++func (a *App) handleIncognito(ctx context.Context, userMsg string, images []string) string {
+ 	if _, loading := a.localModelToStart(); loading || a.GetActiveProvider() == AutoRouteProvider {
+-		return drainToReplyWith(a.handleIncognitoStream(ctx, userMsg, b64), a.FriendlyError)
++		return drainToReplyWith(a.handleIncognitoStream(ctx, userMsg, images), a.FriendlyError)
+ 	}
+-	msgs := a.beginIncognitoTurn(ctx, incognitoUserMessage(userMsg, b64))
++	msgs := a.beginIncognitoTurn(ctx, incognitoUserMessage(userMsg, images))
+ 
+ 	reply := a.callLLM(ctx, msgs, categoryChat)
+ 	if isLLMErrorReply(reply) {
+@@ -110,9 +110,9 @@ func (a *App) handleIncognito(ctx context.Context, userMsg string, b64 string) s
+ 	return reply
+ }
+ 
+-func incognitoUserMessage(userMsg, b64 string) api.Message {
+-	if b64 != "" {
+-		return api.NewMultimodalMessage("user", userMsg, b64)
++func incognitoUserMessage(userMsg string, images []string) api.Message {
++	if len(images) > 0 {
++		return api.NewMultimodalMessage("user", userMsg, images...)
+ 	}
+ 	return api.NewTextMessage("user", userMsg)
+ }
+@@ -193,7 +193,7 @@ func (a *App) SendMessage(userMsg string) string {
+ 	ctx := a.withPrivacyDecided(context.Background())
+ 	if isPrivateTurn(ctx) {
+ 		logx.Printf(">> SendMessage(incognito): %d chars", len(userMsg))
+-		return a.handleIncognito(ctx, userMsg, "")
++		return a.handleIncognito(ctx, userMsg, nil)
+ 	}
+ 
+ 	sm := a.getSessionManager()
+@@ -244,7 +244,7 @@ func (a *App) SendMessageStream(ctx context.Context, userMsg string) <-chan api.
+ 			close(errCh)
+ 			return errCh
+ 		}
+-		innerCh := a.handleIncognitoStream(ctx, userMsg, "")
++		innerCh := a.handleIncognitoStream(ctx, userMsg, nil)
+ 		out := make(chan api.StreamChunk, 128)
+ 		go func() {
+ 			defer close(out)
+@@ -687,14 +687,22 @@ func (a *App) sendTurn(ctx context.Context, chatID, userMsg string, forceAgent b
+ 	var images []string
+ 	if att != nil {
+ 		if att.isPicture() {
+-			images = []string{att.dataURL()}
++			ctx, images = a.withoutSight(ctx, att.dataURLs())
+ 		} else {
+ 			ctx = withDocument(ctx, att.fitDocument(a.documentTokens(ctx)))
+ 		}
+ 	}
+ 	var memUsed []memory.MemoryResult
+ 	var routeErr error
++	unrouted := ctx
+ 	ctx, routeErr = a.prepareAutoRoute(ctx, chatID, userMsg, len(images) > 0, forceAgent)
++	if routeErr != nil && len(images) > 0 && agent.OSMode() {
++		// None of the person's models can see. The question itself can be answered.
++		blind := withDocument(unrouted, unseenPictures(len(images)))
++		if routed, err := a.prepareAutoRoute(blind, chatID, userMsg, false, forceAgent); err == nil {
++			ctx, routeErr, images = routed, nil, nil
++		}
++	}
+ 	if routeErr != nil && att != nil {
+ 		att.save(sm, chatID, userMsg) // the message stays, with what came with it
+ 		return a.subscriptionTextRouteError(ctx, routeErr, userMsg, chatID)
+@@ -746,21 +754,22 @@ func (a *App) sendTurn(ctx context.Context, chatID, userMsg string, forceAgent b
+ }
+ 
+ // handleIncognitoStream is handleIncognito as a stream.
+-func (a *App) handleIncognitoStream(ctx context.Context, userMsg string, b64 string) <-chan api.StreamChunk {
+-	answer := func() <-chan api.StreamChunk { return a.answerIncognito(ctx, userMsg, b64) }
++func (a *App) handleIncognitoStream(ctx context.Context, userMsg string, images []string) <-chan api.StreamChunk {
++	answer := func() <-chan api.StreamChunk { return a.answerIncognito(ctx, userMsg, images) }
+ 	if ch, ok := a.runSlowSetup(ctx, "handleIncognitoStream/setup", answer); ok {
+ 		return ch
+ 	}
+ 	return answer()
+ }
+ 
+-func (a *App) answerIncognito(ctx context.Context, userMsg string, b64 string) (out <-chan api.StreamChunk) {
++func (a *App) answerIncognito(ctx context.Context, userMsg string, images []string) (out <-chan api.StreamChunk) {
+ 	var routeErr error
+-	ctx, routeErr = a.prepareAutoRoute(ctx, "", userMsg, b64 != "", false)
++	ctx, images = a.withoutSight(ctx, images)
++	ctx, routeErr = a.prepareAutoRoute(ctx, "", userMsg, len(images) > 0, false)
+ 	if routeErr != nil {
+ 		return a.subscriptionTextRouteError(ctx, routeErr, userMsg, "")
+ 	}
+-	msgs := a.beginIncognitoTurn(ctx, incognitoUserMessage(withDocumentText(ctx, userMsg), b64))
++	msgs := a.beginIncognitoTurn(ctx, incognitoUserMessage(withDocumentText(ctx, userMsg), images))
+ 
+ 	end := beginTurn()
+ 	defer func() {
+diff --git a/internal/app/chat_repeat.go b/internal/app/chat_repeat.go
+index d1927b12..15717fa9 100644
+--- a/internal/app/chat_repeat.go
++++ b/internal/app/chat_repeat.go
+@@ -66,6 +66,8 @@ func (a *App) attachmentOf(sm *sessions.Manager, chatID string, msg sessions.Cha
+ 		return errors.New(a.t("Bu mesajın eki artık yok. Dosyayı yeni bir mesajla tekrar ekle.", "What this message came with is gone. Attach it again to a new message."))
+ 	}
+ 	switch {
++	case len(msg.MoreImages) > 0:
++		return nil, errors.New(a.t("Bu mesajda birden çok resim var, buradan yeniden sorulamaz. Resimleri yeni bir mesaja ekle.", "This message has several pictures and cannot be asked again from here. Attach them to a new message."))
+ 	case msg.ImagePath != "":
+ 		path, inside := resolveInside(msg.ImagePath, imageStoreDirs())
+ 		if !inside {
+diff --git a/internal/app/pictures.go b/internal/app/pictures.go
+new file mode 100644
+index 00000000..c9278503
+--- /dev/null
++++ b/internal/app/pictures.go
+@@ -0,0 +1,135 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++
++	"memo/internal/agent"
++	"memo/internal/api"
++	"memo/internal/llama"
++	"memo/internal/logx"
++	"memo/internal/provider"
++	"memo/internal/routecatalog"
++	"memo/internal/webserver"
++)
++
++// SendPicturesStream sends a message with one or more pictures to chatID, or to the
++// open chat when chatID is empty.
++func (a *App) SendPicturesStream(ctx context.Context, chatID, userMsg string, pictures []webserver.Upload) <-chan api.StreamChunk {
++	if len(pictures) == 0 {
++		return errStreamChunk(a.t("⚠️ Görsel boş geldi.", "⚠️ The picture arrived empty."))
++	}
++	return a.sendAttachment(ctx, chatID, userMsg, pictures, true)
++}
++
++// modelInput is what a model is known to take, nil when nobody has described it. A variable for tests.
++var modelInput = func(ctx context.Context, endpoint, model string) []string {
++	catalog := routecatalog.Shared()
++	defer catalog.Use(ctx)()
++	m, _ := catalog.Lookup(endpoint, model)
++	return m.Modalities.Input
++}
++
++// cannotSee reports whether the model that answers is known to take no pictures. It
++// says nothing about a model that nobody has described: that one gets them.
++func (a *App) cannotSee(ctx context.Context) bool {
++	active := a.GetActiveProvider()
++	if active == AutoRouteProvider {
++		return false // it chooses one that can
++	}
++	if active == "" {
++		if a.llamaServer == nil || !a.llamaServer.IsRunning() {
++			return false
++		}
++		return !llama.TakesPictures(a.llamaServer.GetStatus().ModelPath)
++	}
++	if a.providerCfgMgr == nil {
++		return false
++	}
++	for _, cfg := range a.providerCfgMgr.GetEnabled() {
++		if cfg.Name != active {
++			continue
++		}
++		endpoint := cfg.BaseURL
++		if endpoint == "" {
++			endpoint = provider.DefaultBaseURL(cfg.Type)
++		}
++		input := modelInput(ctx, endpoint, cfg.Model)
++		return len(input) > 0 && !includes(input, "image")
++	}
++	return false
++}
++
++// unseenPictures is what a model that takes no pictures is told in their place. The
++// system's assistant still can do something with them: the design tools read the
++// colours out of the file.
++func unseenPictures(n int) string {
++	return fmt.Sprintf("[%d picture(s) are attached to this message. You cannot see pictures, so say that in half a sentence and do not guess what is on them. sys_kde_control design_palette can still read the colours of an attached picture for you.]", n)
++}
++
++// withoutSight takes the pictures away from a model that is known not to see them,
++// instead of letting the whole question fail. Only where Memo is the assistant of
++// the system: elsewhere there is nothing it could do with them.
++func (a *App) withoutSight(ctx context.Context, images []string) (context.Context, []string) {
++	if len(images) == 0 || !agent.OSMode() || !a.cannotSee(ctx) {
++		return ctx, images
++	}
++	return withDocument(ctx, unseenPictures(len(images))), nil
++}
++
++// attachedPicture is agent.AttachedPicture: the pictures of a chat are stored sealed,
++// so a program of the person gets a readable copy that lives as long as the call.
++func (a *App) attachedPicture(chatID string, n int) (string, func(), error) {
++	sm := a.getSessionManager()
++	if sm == nil || !sm.SessionExists(chatID) {
++		return "", nil, errors.New("this chat is gone")
++	}
++	var pictures []string
++	for _, msg := range slices.Backward(sm.GetActiveMessagesForSession(chatID)) {
++		if pictures = msg.Pictures(); msg.Role == "user" && len(pictures) > 0 {
++			break
++		}
++		pictures = nil
++	}
++	if len(pictures) == 0 {
++		return "", nil, errors.New("no picture is attached to this chat; ask the person to attach one, or name a file")
++	}
++	if n > len(pictures) {
++		return "", nil, fmt.Errorf("there are only %d pictures", len(pictures))
++	}
++	stored, inside := resolveInside(pictures[n-1], imageStoreDirs())
++	if !inside {
++		return "", nil, errors.New("the attached picture is gone; ask the person to attach it again")
++	}
++	data, err := readImageFile(stored)
++	if err != nil {
++		logx.Printf("the picture for the design: %v", err)
++		return "", nil, errors.New("the attached picture cannot be read; ask the person to attach it again")
++	}
++	// In memory only where the session has such a folder.
++	base := os.Getenv("XDG_RUNTIME_DIR")
++	if base != "" {
++		base = filepath.Join(base, "memo")
++		if os.MkdirAll(base, 0o700) != nil {
++			base = ""
++		}
++	}
++	dir, err := os.MkdirTemp(base, "picture-")
++	if err != nil {
++		return "", nil, err
++	}
++	done := func() { _ = os.RemoveAll(dir) }
++	path := filepath.Join(dir, "picture"+strings.ToLower(filepath.Ext(stored)))
++	if err := os.WriteFile(path, data, 0o600); err != nil {
++		done()
++		return "", nil, err
++	}
++	return path, done, nil
++}
+diff --git a/internal/llama/llama.go b/internal/llama/llama.go
+index 1a236ac9..77f13052 100644
+--- a/internal/llama/llama.go
++++ b/internal/llama/llama.go
+@@ -987,6 +987,9 @@ func extractModelName(path string) string {
+ }
+ 
+ // findMmproj looks for a multimodal projector GGUF file next to the model.
++// TakesPictures reports whether the part of the model that sees is there.
++func TakesPictures(modelPath string) bool { return findMmproj(modelPath) != "" }
++
+ func findMmproj(modelPath string) string {
+ 	return gguf.FindMmproj(modelPath)
+ }
+diff --git a/internal/sessions/files.go b/internal/sessions/files.go
+index 4db2c4e2..f335629c 100644
+--- a/internal/sessions/files.go
++++ b/internal/sessions/files.go
+@@ -139,6 +139,19 @@ func (m *Manager) withFileTexts(sessionID string, msgs []ChatMessage, maxTokens
+ 	return out
+ }
+ 
++// AddPicturesToSession adds a message of the person that came with pictures.
++func (m *Manager) AddPicturesToSession(sessionID, content string, paths []string) {
++	m.mu.Lock()
++	defer m.mu.Unlock()
++	s := m.sessions[sessionID]
++	if s == nil || len(paths) == 0 {
++		return
++	}
++	now := time.Now()
++	m.appendMessage(s, ChatMessage{Role: "user", Content: content, ImagePath: paths[0], MoreImages: paths[1:],
++		SentAt: now.Format(time.RFC3339), Timestamp: now.Format("15:04")})
++}
++
+ // FilesInUse returns the paths of all pictures and files the chats refer to.
+ func (m *Manager) FilesInUse() map[string]bool {
+ 	m.mu.RLock()
+@@ -146,8 +159,8 @@ func (m *Manager) FilesInUse() map[string]bool {
+ 	used := map[string]bool{}
+ 	for _, s := range m.sessions {
+ 		for _, msg := range s.Messages {
+-			if msg.ImagePath != "" {
+-				used[msg.ImagePath] = true
++			for _, path := range msg.Pictures() {
++				used[path] = true
+ 			}
+ 			if msg.FilePath != "" {
+ 				used[msg.FilePath] = true
+diff --git a/internal/sessions/sessions.go b/internal/sessions/sessions.go
+index 635c3137..019258b7 100644
+--- a/internal/sessions/sessions.go
++++ b/internal/sessions/sessions.go
+@@ -20,6 +20,7 @@ type ChatMessage struct {
+ 	Role        string        `json:"role"`
+ 	Content     string        `json:"content"`
+ 	ImagePath   string        `json:"image_path,omitempty"`
++	MoreImages  []string      `json:"more_images,omitempty"` // further pictures of the same message
+ 	FilePath    string        `json:"file_path,omitempty"`
+ 	FileName    string        `json:"file_name,omitempty"`     // attached document, as the person called it
+ 	FileText    string        `json:"file_text,omitempty"`     // where its text is kept, see files.go
+@@ -54,6 +55,14 @@ type ChatMessage struct {
+ 	TokensPerSecond float64      `json:"tokens_per_second,omitempty"`
+ }
+ 
++// Pictures are the paths of all pictures of the message.
++func (m ChatMessage) Pictures() []string {
++	if m.ImagePath == "" {
++		return nil
++	}
++	return append([]string{m.ImagePath}, m.MoreImages...)
++}
++
+ type Session struct {
+ 	ID          string        `json:"id"`
+ 	Title       string        `json:"title"`
+@@ -861,6 +870,7 @@ type SessionInfo struct {
+ 	Title       string `json:"title"`
+ 	CreatedAt   string `json:"created_at"`
+ 	UpdatedAt   string `json:"updated_at"`
++	UpdatedMS   int64  `json:"updated_ms,omitempty"` // when its last message was written
+ 	MsgCount    int    `json:"msg_count"`
+ 	ProjectPath string `json:"project_path,omitempty"`
+ 	Pinned      bool   `json:"pinned,omitempty"`
+@@ -988,6 +998,7 @@ func (m *Manager) ListChats() []SessionInfo {
+ 			Title:       s.Title,
+ 			CreatedAt:   s.CreatedAt,
+ 			UpdatedAt:   s.UpdatedAt,
++			UpdatedMS:   lastSaid(s),
+ 			MsgCount:    len(s.Messages),
+ 			ProjectPath: s.ProjectPath,
+ 			Pinned:      s.Pinned,
+@@ -996,6 +1007,18 @@ func (m *Manager) ListChats() []SessionInfo {
+ 	return out
+ }
+ 
++func lastSaid(s *Session) int64 {
++	if n := len(s.Messages); n > 0 {
++		if t, err := time.Parse(time.RFC3339, s.Messages[n-1].SentAt); err == nil {
++			return t.UnixMilli()
++		}
++	}
++	if t, err := time.ParseInLocation("2006-01-02 15:04", s.UpdatedAt, time.Local); err == nil {
++		return t.UnixMilli()
++	}
++	return 0
++}
++
+ func (m *Manager) sortedList() []*Session {
+ 	list := make([]*Session, 0, len(m.sessions))
+ 	for _, s := range m.sessions {
+@@ -1188,6 +1211,16 @@ func (m *Manager) loadAll() error {
+ 			m.damaged = append(m.damaged, kept)
+ 			continue
+ 		}
++		// A chat in which nothing was ever said. Choosing a folder or an agent for a
++		// chat saves it, and every one that was then left stayed in the list for good. Not
++		// one whose question was just taken back to be asked again (KeepTitle).
++		if s.ID+".json" == e.Name() && len(s.Messages) == 0 && !s.KeepTitle {
++			if err := os.Remove(filepath.Join(m.dir, e.Name())); err != nil {
++				logx.Printf("sessions: remove the empty chat %s: %v", e.Name(), err)
++			}
++			_ = os.RemoveAll(m.filesDir(s.ID))
++			continue
++		}
+ 		m.sessions[s.ID] = &s
+ 	}
+ 	return nil
+diff --git a/internal/webserver/handlers_flutter.go b/internal/webserver/handlers_flutter.go
+index 3a30c234..4bb8edbf 100644
+--- a/internal/webserver/handlers_flutter.go
++++ b/internal/webserver/handlers_flutter.go
+@@ -299,13 +299,67 @@ type attachmentSender interface {
+ 	SendAttachmentStream(ctx context.Context, chatID, userMsg, name string, data []byte, picture bool) <-chan api.StreamChunk
+ }
+ 
++// Upload is a file that came with a message.
++type Upload struct {
++	Name string
++	Data []byte
++}
++
++// picturesSender takes several pictures with one message (App does).
++type picturesSender interface {
++	SendPicturesStream(ctx context.Context, chatID, userMsg string, pictures []Upload) <-chan api.StreamChunk
++}
++
++const (
++	maxPictures      = 4
++	maxPictureBytes  = 20 << 20
++	maxPicturesBytes = maxPictures*maxPictureBytes + 1<<20 // with the rest of the form
++)
++
++// morePictures reads the parts called "file" after the first one. Several files at
++// once have to be pictures.
++func morePictures(r *http.Request, first []byte, name string) ([]Upload, error) {
++	parts := r.MultipartForm.File["file"]
++	if len(parts) < 2 {
++		return nil, nil
++	}
++	if len(parts) > maxPictures {
++		return nil, fmt.Errorf("at most %d pictures", maxPictures)
++	}
++	all := []Upload{{Name: name, Data: first}}
++	for _, part := range parts[1:] {
++		f, err := part.Open()
++		if err != nil {
++			return nil, err
++		}
++		data, err := io.ReadAll(io.LimitReader(f, maxPictureBytes+1))
++		_ = f.Close()
++		if err != nil {
++			return nil, err
++		}
++		all = append(all, Upload{Name: part.Filename, Data: data})
++	}
++	for _, u := range all {
++		if len(u.Data) > maxPictureBytes {
++			return nil, errors.New("a picture is larger than 20 MB")
++		}
++		if !detectIsImageBytes(u.Data, u.Name) {
++			return nil, errors.New("several files at once have to be pictures")
++		}
++	}
++	return all, nil
++}
++
+ func (s *Server) handleSendFileStream(w http.ResponseWriter, r *http.Request) {
+ 	if r.Method != http.MethodPost || s.fullBridge == nil {
+ 		http.Error(w, "not available", http.StatusMethodNotAllowed)
+ 		return
+ 	}
+ 
+-	err := r.ParseMultipartForm(50 << 20)
++	r.Body = http.MaxBytesReader(w, r.Body, maxPicturesBytes)
++	// In memory as a whole: what does not fit would be written to the OS temp
++	// directory in the clear.
++	err := r.ParseMultipartForm(maxPicturesBytes)
+ 	if err != nil {
+ 		http.Error(w, "bad form", http.StatusBadRequest)
+ 		return
+@@ -341,6 +395,17 @@ func (s *Server) handleSendFileStream(w http.ResponseWriter, r *http.Request) {
+ 	// regardless of its actual content.
+ 	isImage := detectIsImageBytes(content, header.Filename)
+ 
++	pictures, err := morePictures(r, content, header.Filename)
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusBadRequest)
++		return
++	}
++	severalSender, takesSeveral := s.fullBridge.(picturesSender)
++	if len(pictures) > 0 && !takesSeveral {
++		http.Error(w, "one file at a time", http.StatusNotImplemented)
++		return
++	}
++
+ 	sender, takesUploads := s.fullBridge.(attachmentSender)
+ 	imageSender, canSendInMemory := s.fullBridge.(imageDataStreamSender)
+ 	inMemory := takesUploads || isImage && canSendInMemory
+@@ -380,7 +445,9 @@ func (s *Server) handleSendFileStream(w http.ResponseWriter, r *http.Request) {
+ 	ctx, _, finish := s.beginChatTurn(r, chatID)
+ 	ctx = agent.WithPermissionWait(ctx, chatPermissionWait)
+ 	var ch <-chan api.StreamChunk
+-	if takesUploads {
++	if len(pictures) > 0 {
++		ch = severalSender.SendPicturesStream(ctx, chatID, msg, pictures)
++	} else if takesUploads {
+ 		ch = sender.SendAttachmentStream(ctx, chatID, msg, header.Filename, content, isImage)
+ 	} else if inMemory {
+ 		ch = imageSender.SendMessageWithImageDataStream(ctx, msg, header.Filename, content)
+diff --git a/internal/webserver/server.go b/internal/webserver/server.go
+index 3ce1fbc1..3ee56998 100644
+--- a/internal/webserver/server.go
++++ b/internal/webserver/server.go
+@@ -21,6 +21,8 @@ import (
+ 	"memo/internal/sessions"
+ )
+ 
++import "slices"
++
+ // AppBridge defines the interface that the main App must implement
+ // for the web server to call its methods.
+ type AppBridge interface {
+@@ -947,7 +949,13 @@ func (s *Server) handleChats(w http.ResponseWriter, r *http.Request) {
+ 		http.Error(w, "GET only", http.StatusMethodNotAllowed)
+ 		return
+ 	}
+-	writeJSON(w, s.bridge.WebListChats())
++	chats := s.bridge.WebListChats()
++	// A chat begins to exist for others when something is said in it. Memo's window
++	// asks for the empty ones too: the open chat may be one, and it knows its kind.
++	if list, ok := chats.([]sessions.SessionInfo); ok && r.URL.Query().Get("empty") != "1" {
++		chats = slices.DeleteFunc(slices.Clone(list), func(c sessions.SessionInfo) bool { return c.MsgCount == 0 })
++	}
++	writeJSON(w, chats)
+ }
+ 
+ func (s *Server) handleNewChat(w http.ResponseWriter, r *http.Request) {

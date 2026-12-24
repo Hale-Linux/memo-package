@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -153,15 +154,32 @@ func TestSetupChoices(t *testing.T) {
 	}
 }
 
-// A commit that got another title leaves its old patch behind: the numbers tell.
+// What scripts/patches.sh wrote last. A commit that got another title leaves its old patch behind:
+// the numbers tell.
 func TestPatches(t *testing.T) {
-	names, err := filepath.Glob("../patches/*.patch")
-	if err != nil || len(names) == 0 {
-		t.Skip("the patches are not here")
-	}
-	for i, name := range names {
-		if name = filepath.Base(name); !strings.HasPrefix(name, fmt.Sprintf("%04d-", i+1)) {
-			t.Errorf("patch %d of %d is %s", i+1, len(names), name)
+	address := regexp.MustCompile(`[\w.+-]+@(?:[\w-]+\.)+[a-z]{2,}`)
+	changed := regexp.MustCompile(`(?m)^diff --git a/.* b/(.*)$`)
+	forTests := regexp.MustCompile(`_test\.go$|/testdata/|^internal/(e2e|testdesk)/|^frontend/test/`)
+	for _, folder := range []string{"../patches", "../patches/tests"} {
+		names, err := filepath.Glob(folder + "/*.patch")
+		if err != nil || len(names) == 0 {
+			t.Skip("the patches are not here")
+		}
+		for i, path := range names {
+			name, text := filepath.Base(path), read(t, path)
+			if !strings.HasPrefix(name, fmt.Sprintf("%04d-", i+1)) {
+				t.Errorf("patch %d of %d is %s", i+1, len(names), name)
+			}
+			for _, found := range address.FindAllString(text, -1) {
+				if !strings.HasSuffix(sender, "<"+found+">") && !strings.Contains(found, "@example.") {
+					t.Errorf("%s: %s belongs to somebody", name, found)
+				}
+			}
+			for _, file := range changed.FindAllStringSubmatch(text, -1) {
+				if strings.HasSuffix(file[1], ".md") || forTests.MatchString(file[1]) != strings.HasSuffix(folder, "tests") {
+					t.Errorf("%s/%s changes %s", folder, name, file[1])
+				}
+			}
 		}
 	}
 }

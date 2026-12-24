@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:15:08 +0300
+Subject: [PATCH] feat(os): name a change of the design in the activity and
+ when asking
+
+---
+ frontend/test/models/agent_timeline_test.dart | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/frontend/test/models/agent_timeline_test.dart b/frontend/test/models/agent_timeline_test.dart
+index 76c9ea75..7017d7dc 100644
+--- a/frontend/test/models/agent_timeline_test.dart
++++ b/frontend/test/models/agent_timeline_test.dart
+@@ -2,6 +2,7 @@ import 'package:flutter_test/flutter_test.dart';
+ import 'package:memo_flutter/models/agent.dart';
+ import 'package:memo_flutter/models/agent_timeline.dart';
+ 
++import 'package:memo_flutter/core/l10n.dart';
+ import 'package:memo_flutter/widgets/stream_progress.dart';
+ 
+ void main() {
+@@ -133,6 +134,21 @@ void main() {
+     }
+   });
+ 
++  test('a change of the design is named as one, in both languages', () {
++    final names = <String>{};
++    for (final locale in MemoLocale.values) {
++      L10n.setLocale(locale);
++      final other = toolLabel('sys_kde_control', '{"action":"theme_apply"}');
++      for (final action in ['show', 'palette', 'apply', 'undo', 'reset']) {
++        final name = toolLabel('sys_kde_control', '{"action":"design_$action"}');
++        expect(name, isNot(anyOf(contains('_'), other)));
++        names.add(name);
++      }
++      expect(toolLabel('sys_kde_control', 'broken'), other);
++    }
++    expect(names, hasLength(10));
++  });
++
+   test('a use_skill call reads as the skill name', () {
+       expect(toolArgSummary('use_skill', {'name': 'pair-programming'}), 'pair-programming');
+     });

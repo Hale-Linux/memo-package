@@ -1,0 +1,440 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:47:57 +0300
+Subject: [PATCH] feat(desktop): the window of a Memo that belongs to the
+ system
+
+A Memo that came with the operating system runs once per person and works
+without its window. Its window now behaves accordingly on Linux:
+
+- Started again, it comes to the front instead of opening twice. `memo gui
+  --chat ID` shows a certain chat, in a new window or in the open one, so
+  a desktop with its own way to talk to Memo can hand a conversation over.
+- It is a native Wayland window with the frame of the desktop. The reasons
+  for XWayland are the mascot's, and the system's Memo has none.
+- Its first size leaves room on a small screen.
+- It finds the person's Memo at the address `memo gui` gives, so two people
+  can use the computer at the same time. A saved home server stays.
+- The setup only appears after Memo has said that it is not set up yet,
+  because the system may have set it up before.
+- When Memo has stopped, the window says so and starts it again. An address
+  to correct and a server to look for would be the wrong help here.
+
+MEMO_WITHOUT_TRAY=1 builds the window without a tray library, for a system
+that has none. Every other Memo behaves as before.
+---
+ cli_system_test.go                            | 56 +++++++++++++++++++
+ frontend/test/core/backend_url_test.dart      | 29 ++++++++++
+ frontend/test/core/desktop_link_test.dart     | 55 ++++++++++++++++++
+ .../providers/settings_provider_test.dart     | 18 ++++++
+ .../widgets/app_shell_lazy_tabs_test.dart     | 37 ++++++++++++
+ .../backend_unreachable_view_test.dart        | 43 ++++++++++++++
+ frontend/test/widgets/engine_strip_test.dart  | 17 ++++++
+ frontend/test/widgets/setup_wizard_test.dart  | 34 +++++++++++
+ 8 files changed, 289 insertions(+)
+ create mode 100644 cli_system_test.go
+ create mode 100644 frontend/test/core/desktop_link_test.dart
+
+diff --git a/cli_system_test.go b/cli_system_test.go
+new file mode 100644
+index 00000000..685ddb1b
+--- /dev/null
++++ b/cli_system_test.go
+@@ -0,0 +1,56 @@
++package main
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"slices"
++	"testing"
++
++	"memo/internal/bysystem"
++)
++
++// The window starts with the address of this person's Memo and the chat the
++// desktop asked for.
++func TestBecomeWindow(t *testing.T) {
++	memo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		_, _ = w.Write([]byte(`{}`))
++	}))
++	defer memo.Close()
++	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
++	address := bysystem.AddressFile()
++	if err := os.MkdirAll(filepath.Dir(address), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(address, []byte(memo.URL+"\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	program, err := os.Executable()
++	if err != nil {
++		t.Fatal(err)
++	}
++	window := filepath.Join(filepath.Dir(program), "memo_flutter")
++	if err := os.WriteFile(window, nil, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	defer os.Remove(window)
++	defer func() { runWindow = execProgram }()
++
++	for chat, want := range map[string][]string{"": nil, "a-1": {"--chat=a-1"}} {
++		started := false
++		runWindow = func(path string, args, env []string) error {
++			started = true
++			if path != window || !slices.Equal(args, want) || !slices.Contains(env, "MEMO_BACKEND_URL="+memo.URL) {
++				t.Errorf("chat %q: started %s %q", chat, path, args)
++			}
++			return nil
++		}
++		if code := becomeWindow(chat); code != 0 || !started {
++			t.Errorf("chat %q: exit %d, started %v", chat, code, started)
++		}
++	}
++	if code := runGUICommand([]string{"--unknown"}); code != 2 {
++		t.Errorf("unknown flag: exit %d", code)
++	}
++}
+diff --git a/frontend/test/core/backend_url_test.dart b/frontend/test/core/backend_url_test.dart
+index ca4051ec..f07adfc8 100644
+--- a/frontend/test/core/backend_url_test.dart
++++ b/frontend/test/core/backend_url_test.dart
+@@ -4,7 +4,36 @@ import 'package:flutter_test/flutter_test.dart';
+ 
+ import 'package:memo_flutter/core/backend_url.dart';
+ 
++import 'package:memo_flutter/core/system_install.dart';
++
+ void main() {
++  // Two people at one computer: the second one's Memo has another port, and the
++  // launcher says which.
++  group('a Memo of the system', () {
++    setUp(() {
++      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
++      debugMemoHere = 'http://127.0.0.1:8093';
++    });
++    tearDown(() {
++      debugDefaultTargetPlatformOverride = null;
++      debugMemoHere = null;
++    });
++
++    test('is found where the launcher says', () {
++      expect(configuredBackendUrl(''), 'http://127.0.0.1:8093');
++      expect(normalizeBackendUrl(''), 'http://127.0.0.1:8093');
++    });
++
++    test('is what an address of this computer means, whatever port was saved', () {
++      expect(configuredBackendUrl('http://127.0.0.1:8090'), 'http://127.0.0.1:8093');
++      expect(configuredBackendUrl('localhost'), 'http://127.0.0.1:8093');
++    });
++
++    test('does not replace a home server', () {
++      expect(configuredBackendUrl('192.168.1.106'), 'http://192.168.1.106:8090');
++    });
++  });
++
+   group('normalizeBackendUrl', () {
+     test('bare host with no scheme or port gets both defaults', () {
+       expect(normalizeBackendUrl('127.0.0.1'), 'http://127.0.0.1:8090');
+diff --git a/frontend/test/core/desktop_link_test.dart b/frontend/test/core/desktop_link_test.dart
+new file mode 100644
+index 00000000..5a6e0d5b
+--- /dev/null
++++ b/frontend/test/core/desktop_link_test.dart
+@@ -0,0 +1,55 @@
++import 'package:flutter/services.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++import 'package:memo_flutter/core/desktop_link.dart';
++import 'package:memo_flutter/core/system_install.dart';
++
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++
++  test('the chat of this start is given once', () {
++    readDesktopArguments(['--other', '--chat=', '--chat=a-1', '--chat=b-2']);
++    expect(takeChatAtStart(), 'a-1');
++    expect(takeChatAtStart(), isEmpty);
++    readDesktopArguments(const []);
++    expect(takeChatAtStart(), isEmpty);
++  });
++
++  group('while the window is open', () {
++    final messenger =
++        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
++    const codec = StandardMethodCodec();
++    Future<void> send(MethodCall call) => messenger.handlePlatformMessage(
++          'memo/desktop',
++          codec.encodeMethodCall(call),
++          (_) {},
++        );
++
++    tearDown(() {
++      onChatFromDesktop(null);
++      debugPartOfSystem = null;
++    });
++
++    test('the desktop opens a chat', () async {
++      debugPartOfSystem = true;
++      final opened = <String>[];
++      onChatFromDesktop((id) async => opened.add(id));
++      await send(const MethodCall('openChat', 'a-1'));
++      await send(const MethodCall('openChat', ''));
++      await send(const MethodCall('openChat', 7));
++      await send(const MethodCall('somethingElse', 'b-2'));
++      expect(opened, ['a-1']);
++      onChatFromDesktop(null);
++      await send(const MethodCall('openChat', 'c-3'));
++      expect(opened, ['a-1']);
++    });
++
++    test('nobody else listens', () async {
++      debugPartOfSystem = false;
++      final opened = <String>[];
++      onChatFromDesktop((id) async => opened.add(id));
++      await send(const MethodCall('openChat', 'a-1'));
++      expect(opened, isEmpty);
++    });
++  });
++}
+diff --git a/frontend/test/providers/settings_provider_test.dart b/frontend/test/providers/settings_provider_test.dart
+index 8279e2e9..57796714 100644
+--- a/frontend/test/providers/settings_provider_test.dart
++++ b/frontend/test/providers/settings_provider_test.dart
+@@ -9,6 +9,8 @@ import 'package:shared_preferences/shared_preferences.dart';
+ import 'package:memo_flutter/core/l10n.dart';
+ import 'package:memo_flutter/providers/settings_provider.dart';
+ 
++import 'package:memo_flutter/core/system_install.dart';
++
+ /// Builds a ProviderContainer wired to a fresh, in-memory SharedPreferences
+ /// instance seeded with [initial] — no platform channel / network needed,
+ /// so these run as plain Dart logic tests.
+@@ -59,6 +61,22 @@ void main() {
+     });
+   });
+ 
++  test('light by default, like the desktop for the Memo of an operating system, '
++      'and a choice always wins', () async {
++    addTearDown(() => debugPartOfSystem = null);
++    Future<String> first(Map<String, Object> saved) async {
++      final container = await _containerWith(saved);
++      addTearDown(container.dispose);
++      return container.read(themeModeProvider);
++    }
++
++    debugPartOfSystem = false;
++    expect(await first({}), 'light');
++    debugPartOfSystem = true;
++    expect(await first({}), 'system');
++    expect(await first({'memo_theme_mode': 'light'}), 'light');
++  });
++
+   group('SetupCompleteNotifier', () {
+     test('defaults to false when nothing stored', () async {
+       final container = await _containerWith({});
+diff --git a/frontend/test/widgets/app_shell_lazy_tabs_test.dart b/frontend/test/widgets/app_shell_lazy_tabs_test.dart
+index a7892cdf..90b45230 100644
+--- a/frontend/test/widgets/app_shell_lazy_tabs_test.dart
++++ b/frontend/test/widgets/app_shell_lazy_tabs_test.dart
+@@ -35,6 +35,8 @@ import 'package:memo_flutter/widgets/notice_card.dart';
+ import 'package:memo_flutter/widgets/orchestra_config_dialog.dart';
+ import 'package:memo_flutter/widgets/spotlight_tour.dart';
+ 
++import 'package:memo_flutter/core/system_install.dart';
++
+ class _ShellFakeAdapter implements HttpClientAdapter {
+   final List<String> requestedPaths = [];
+   List<Map<String, dynamic>> calendarEvents = [];
+@@ -393,6 +395,41 @@ void main() {
+     variant: TargetPlatformVariant.only(TargetPlatform.linux),
+   );
+ 
++  // A desktop hands over the chat it wrote in, also when Memo's window was opened
++  // for the first time and still shows the overview.
++  testWidgets('a chat of the desktop is not hidden by the first-run overview', (tester) async {
++    tester.view.physicalSize = const Size(1280, 800);
++    tester.view.devicePixelRatio = 1.0;
++    addTearDown(tester.view.reset);
++    debugPartOfSystem = true;
++    addTearDown(() => debugPartOfSystem = null);
++    final (adapter, api, container) = await createHarness();
++    await container.read(launchpadSeenProvider.notifier).reset();
++    await tester.pumpWidget(
++      UncontrolledProviderScope(
++        container: container,
++        child: const MaterialApp(home: AppShell()),
++      ),
++    );
++    await tester.pump();
++    await tester.pump(const Duration(milliseconds: 200));
++    expect(find.byType(LaunchpadView), findsOneWidget);
++
++    // Its answer comes after the requests, which need the pumps below.
++    unawaited(tester.binding.defaultBinaryMessenger.handlePlatformMessage(
++      'memo/desktop',
++      const StandardMethodCodec().encodeMethodCall(const MethodCall('openChat', 'a-1')),
++      (_) {},
++    ));
++    await tester.pump();
++    await tester.pump(const Duration(milliseconds: 200));
++    expect(find.byType(LaunchpadView), findsNothing);
++    expect(container.read(launchpadSeenProvider), isTrue);
++    expect(adapter.requestedPaths, contains('/api/chats/switch'));
++
++    await disposeHarness(tester, api, container);
++  });
++
+   // The backend refuses what these pages show, so a button would lead to an error.
+   const pages = {
+     'model_store': 2,
+diff --git a/frontend/test/widgets/backend_unreachable_view_test.dart b/frontend/test/widgets/backend_unreachable_view_test.dart
+index 33788d92..d21347ab 100644
+--- a/frontend/test/widgets/backend_unreachable_view_test.dart
++++ b/frontend/test/widgets/backend_unreachable_view_test.dart
+@@ -14,6 +14,8 @@ import 'package:memo_flutter/providers/chat_provider.dart';
+ import 'package:memo_flutter/providers/settings_provider.dart';
+ import 'package:memo_flutter/widgets/backend_unreachable_view.dart';
+ 
++import 'package:memo_flutter/core/system_install.dart';
++
+ void main() {
+   group('isBackendUnreachableError', () {
+     test('true for connection-level DioException types', () {
+@@ -108,6 +110,47 @@ void main() {
+       },
+     );
+ 
++    testWidgets('a Memo of the system that stopped can be started from here', (
++      tester,
++    ) async {
++      debugPartOfSystem = true;
++      addTearDown(() => debugPartOfSystem = null);
++      var restarts = 0;
++      Future<void> open(String url) async {
++        await tester.pumpWidget(
++          ProviderScope(
++            key: ValueKey(url),
++            overrides: [
++              prefsProvider.overrideWithValue(await SharedPreferences.getInstance()),
++              apiClientProvider.overrideWithValue(MemoApiClient(baseUrl: url)),
++            ],
++            child: MaterialApp(
++              home: Scaffold(
++                body: BackendUnreachableView(onRestart: () => restarts++),
++              ),
++            ),
++          ),
++        );
++        await tester.pump();
++      }
++
++      SharedPreferences.setMockInitialValues({});
++      for (final language in MemoLocale.values) {
++        L10n.setLocale(language);
++        await open('http://127.0.0.1:8091');
++        expect(find.text(L10n.t('memo_stopped_title')), findsOneWidget);
++        expect(find.textContaining('127.0.0.1'), findsNothing);
++        expect(find.text(L10n.t('backend_unreachable_change_server')), findsNothing);
++        await tester.tap(find.text(L10n.t('backend_unreachable_restart')));
++      }
++      expect(restarts, MemoLocale.values.length);
++
++      // A home server that does not answer is still a matter of its address.
++      await open('http://192.168.1.106:8090');
++      expect(find.textContaining('192.168.1.106:8090'), findsOneWidget);
++      expect(find.text(L10n.t('backend_unreachable_change_server')), findsOneWidget);
++    });
++
+     testWidgets(
+       'desktop address changes reconnect in place without closing the app',
+       (tester) async {
+diff --git a/frontend/test/widgets/engine_strip_test.dart b/frontend/test/widgets/engine_strip_test.dart
+index 16a42f1b..e93a8a7b 100644
+--- a/frontend/test/widgets/engine_strip_test.dart
++++ b/frontend/test/widgets/engine_strip_test.dart
+@@ -15,6 +15,9 @@ import 'package:memo_flutter/providers/provider_provider.dart';
+ import 'package:memo_flutter/providers/settings_provider.dart';
+ import 'package:memo_flutter/widgets/engine_strip.dart';
+ 
++import 'package:memo_flutter/core/system_install.dart';
++import 'package:memo_flutter/core/theme.dart';
++
+ // Fake AsyncNotifiers that skip the real network call in build() — each
+ // mirrors the provider it replaces so EngineStrip's ref.watch calls resolve
+ // to a fixed value instead of hitting apiClientProvider (unconfigured in
+@@ -278,6 +281,20 @@ void main() {
+     expect(find.text(L10n.t('engine_memory_stopped')), findsNothing);
+   });
+ 
++  testWidgets('a system that left the memory model out is not warned about', (tester) async {
++    debugPartOfSystem = true;
++    addTearDown(() => debugPartOfSystem = null);
++    await _pumpEngineStrip(
++      tester,
++      overrides: baseline(memoryEnabled: true, localModels: const []),
++    );
++    await tester.pumpAndSettle();
++
++    expect(find.text(L10n.t('engine_memory_missing')), findsNothing);
++    final said = tester.widget<Text>(find.text(L10n.t('engine_memory_stopped')));
++    expect(said.style!.color, isNot(MemoTheme.warningOrange));
++  });
++
+   testWidgets(
+       'says that memory searches by keyword only (not "no model") when an '
+       'embedding model exists but just isn\'t running', (tester) async {
+diff --git a/frontend/test/widgets/setup_wizard_test.dart b/frontend/test/widgets/setup_wizard_test.dart
+index 66793952..d0ff1c73 100644
+--- a/frontend/test/widgets/setup_wizard_test.dart
++++ b/frontend/test/widgets/setup_wizard_test.dart
+@@ -25,6 +25,8 @@ import 'package:memo_flutter/widgets/provider_config_dialog.dart';
+ import 'package:memo_flutter/widgets/setup/setup_progress.dart';
+ import 'package:memo_flutter/widgets/setup_wizard_view.dart';
+ 
++import 'package:memo_flutter/core/system_install.dart';
++
+ class _Api extends MemoApiClient {
+   _Api({this.localModels = const []}) : super(baseUrl: 'http://memo.test');
+   List<LocalModel> localModels;
+@@ -249,6 +251,38 @@ void main() {
+     variant: TargetPlatformVariant({TargetPlatform.android}),
+   );
+ 
++  // A system can have set its Memo up before the window opened for the first time.
++  testWidgets('a Memo of the system shows the wizard only when it is not set up', (
++    tester,
++  ) async {
++    debugPartOfSystem = true;
++    addTearDown(() => debugPartOfSystem = null);
++    final done = _Api()..completed = true;
++    SharedPreferences.setMockInitialValues({});
++    final prefs = await SharedPreferences.getInstance();
++    await tester.pumpWidget(
++      ProviderScope(
++        overrides: [
++          prefsProvider.overrideWithValue(prefs),
++          apiClientProvider.overrideWithValue(done),
++          authGateProvider.overrideWith(
++            (ref) => Stream.value(const AuthGateInfo(AuthGateState.ok)),
++          ),
++        ],
++        child: const MaterialApp(home: Scaffold(body: SetupWizardOverlay())),
++      ),
++    );
++    for (var frame = 0; frame < 5; frame++) {
++      expect(find.byKey(const Key('setup_next')), findsNothing, reason: 'frame $frame');
++      await tester.pump(const Duration(milliseconds: 20));
++    }
++    await tester.pumpWidget(const SizedBox.shrink());
++
++    await pumpMobileWizard(tester, api: _Api());
++    expect(find.byKey(const Key('setup_next')), findsOneWidget);
++    await tester.pumpWidget(const SizedBox.shrink());
++  });
++
+   testWidgets(
+     'phone: the wizard waits for a saved server address and for sign-in',
+     (tester) async {

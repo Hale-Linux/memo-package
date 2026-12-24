@@ -1,0 +1,523 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 13:53:01 +0300
+Subject: [PATCH] fix(subscriptions): the sign-in page reaches the browser
+
+Claude Code closes inherited channels before it starts another program, so the
+pipe that should have brought the address never did, and nothing opened. A small
+file carries it now, and the address that Claude Code prints is the way out when
+none is opened: that page ends with a code, which can be handed over.
+
+A Memo that is a service of the system has no display. The session's service
+manager starts the browser for it, and Memo's window can open the page itself.
+
+The tests found a real Claude Code on a computer that has one in /usr/bin and
+began a real sign-in there. They only see their own programs now.
+---
+ internal/app/subs.go                         |  21 +-
+ internal/app/subs_claude.go                  | 196 ++++++++++++++-----
+ internal/browseropen/browseropen.go          |  33 ++++
+ internal/cliproxy/login.go                   |  11 +-
+ internal/models/subscriptions.go             |   8 +
+ internal/webserver/subscriptions_handlers.go |  25 ++-
+ 6 files changed, 242 insertions(+), 52 deletions(-)
+
+diff --git a/internal/app/subs.go b/internal/app/subs.go
+index 259926dd..cb2f11df 100644
+--- a/internal/app/subs.go
++++ b/internal/app/subs.go
+@@ -276,13 +276,27 @@ func (a *App) subsProblemText(err error) string {
+ // completes, the sidecar is started and the Subscriptions provider registered
+ // in the background; the UI polls SubscriptionsState for that.
+ func (a *App) StartSubscriptionLogin(provider string) (string, error) {
++	return a.startSubscriptionLogin(provider, true)
++}
++
++// StartSubscriptionLoginPage is StartSubscriptionLogin for Memo's own window, which
++// opens the page itself: it has the display and can say when there is no browser.
++func (a *App) StartSubscriptionLoginPage(provider string) (string, error) {
++	return a.startSubscriptionLogin(provider, false)
++}
++
++func (a *App) startSubscriptionLogin(provider string, open bool) (string, error) {
+ 	if provider == cliproxy.ProviderClaude && claudeCodeOnly() {
+-		return a.startClaudeLogin()
++		return a.startClaudeLogin(open)
+ 	}
+ 	m := a.subsManager()
+ 	ctx, cancel := context.WithTimeout(a.lifecycle(), 40*time.Second)
+ 	defer cancel()
+-	url, err := m.StartLogin(ctx, provider)
++	start := m.StartLoginPage
++	if open {
++		start = m.StartLogin
++	}
++	url, err := start(ctx, provider)
+ 	if err != nil {
+ 		return "", err
+ 	}
+@@ -328,6 +342,9 @@ func (a *App) CancelSubscriptionLogin() {
+ // another machine could not deliver — the sign-in's code + state, copied from
+ // the address bar of the localhost page the vendor redirected to.
+ func (a *App) SubmitSubscriptionCallback(callbackURL string) error {
++	if a.claudeCode.loginState().Running {
++		return a.claudeCode.submitCode(callbackURL)
++	}
+ 	return a.subsManager().SubmitCallbackURL(callbackURL)
+ }
+ 
+diff --git a/internal/app/subs_claude.go b/internal/app/subs_claude.go
+index 35423160..a2c21c6a 100644
+--- a/internal/app/subs_claude.go
++++ b/internal/app/subs_claude.go
+@@ -3,7 +3,6 @@
+ package app
+ 
+ import (
+-	"bufio"
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
+@@ -12,6 +11,7 @@ import (
+ 	"os"
+ 	"os/exec"
+ 	"path/filepath"
++	"regexp"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -42,6 +42,7 @@ type claudeCodeAccount struct {
+ 	askedAt  time.Time
+ 	login    models.SubscriptionLogin
+ 	stop     context.CancelFunc
++	stdin    io.Writer // takes a code while a sign-in runs
+ 	attempts int
+ }
+ 
+@@ -56,7 +57,11 @@ const (
+ )
+ 
+ var (
+-	claudePageWait = 25 * time.Second
++	claudePageWait = 45 * time.Second // its first start on a slow computer takes a while
++	// claudePrintedAfter is how long the address it opens may take after the one it
++	// prints.
++	claudePrintedAfter = 4 * time.Second
++
+ 	openClaudePage = browseropen.OpenURL
+ 	claudeCodeOnly = bysystem.Installed // a variable for the tests
+ )
+@@ -105,68 +110,98 @@ func (c *claudeCodeAccount) cancel() {
+ 		c.stop = nil
+ 	}
+ 	c.attempts++
++	c.stdin = nil
+ 	c.login = models.SubscriptionLogin{}
+ }
+ 
+ // signInPageShim stands in for xdg-open while Claude Code signs in: it only tells
+-// Memo the address. Memo opens the page, and has it to show for copying too.
+-const signInPageShim = "#!/bin/sh\nprintf '%s\\n' \"$1\" >&3\n"
++// Memo the address. It writes a file, because Claude Code closes every channel but
++// the usual three before it starts another program; a pipe handed down to here never
++// brought anything, and the page never opened.
++const signInPageShim = "#!/bin/sh\numask 077\nd=${0%/*}\nprintf '%s\\n' \"$1\" > \"$d/page.$$\" && mv -f \"$d/page.$$\" \"$d/page\"\n"
++
++// signInOutput keeps the end of what the program said, and the address in it: Claude
++// Code also prints one, for a browser on another device. That page ends with a code
++// to type here.
++type signInOutput struct {
++	mu   sync.Mutex
++	said []byte
++}
++
++func (o *signInOutput) Write(p []byte) (int, error) {
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	if o.said = append(o.said, p...); len(o.said) > 16<<10 {
++		o.said = append([]byte(nil), o.said[len(o.said)-16<<10:]...)
++	}
++	return len(p), nil
++}
++
++func (o *signInOutput) String() string {
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	return string(o.said)
++}
++
++var printedPageRe = regexp.MustCompile(`https://[^\s"'<>\x1b\x07]+oauth[^\s"'<>\x1b\x07]*[?&][^\s"'<>\x1b\x07]+[\s\x1b\x07]`)
++
++// page is the printed address, once the line it stands in is complete.
++func (o *signInOutput) page() string {
++	return strings.TrimRight(printedPageRe.FindString(o.String()), " \t\r\n\x1b\x07")
++}
+ 
+ // startLogin runs `claude auth login` and returns the address of the sign-in page.
+ // done is called when the program has ended well.
+ func (c *claudeCodeAccount) startLogin(ctx context.Context, claude string, done func()) (string, error) {
+-	dir := config.DataPath("claude-code")
+-	if err := os.MkdirAll(dir, 0o700); err != nil {
++	c.cancel()
++	base := config.DataPath("claude-code")
++	if err := os.MkdirAll(base, 0o700); err != nil {
+ 		return "", err
+ 	}
+-	if err := fileutil.AtomicWrite(filepath.Join(dir, "xdg-open"), []byte(signInPageShim), 0o700); err != nil {
++	// One folder for each attempt: one that was given up may still write its page.
++	dir, err := os.MkdirTemp(base, "sign-in-")
++	if err != nil {
+ 		return "", err
+ 	}
+-	c.cancel()
+-	pageR, pageW, err := os.Pipe()
+-	if err != nil {
++	if err := fileutil.AtomicWrite(filepath.Join(dir, "xdg-open"), []byte(signInPageShim), 0o700); err != nil {
++		_ = os.RemoveAll(dir)
+ 		return "", err
+ 	}
+ 	lctx, stop := context.WithTimeout(ctx, claudeLoginLimit)
+ 	cmd := exec.CommandContext(lctx, claude, "auth", "login", "--claudeai")
+ 	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "BROWSER="+filepath.Join(dir, "xdg-open"))
+-	cmd.ExtraFiles = []*os.File{pageW}
+ 	cmd.WaitDelay = 5 * time.Second
+-	var said strings.Builder
+-	cmd.Stderr = &said
++	said := &signInOutput{}
++	cmd.Stdout, cmd.Stderr = said, said
+ 	// It reads a code there that a person may type; an end of input would be an answer.
+ 	stdin, err := cmd.StdinPipe()
+ 	if err == nil {
+ 		err = cmd.Start()
+ 	}
+-	_ = pageW.Close()
+ 	if err != nil {
+ 		stop()
+-		_ = pageR.Close()
++		_ = os.RemoveAll(dir)
+ 		return "", fmt.Errorf("claude auth login: %w", err)
+ 	}
+ 	c.mu.Lock()
+-	c.stop, c.login = stop, models.SubscriptionLogin{Provider: cliproxy.ProviderClaude, Running: true}
++	c.stop, c.stdin, c.login = stop, stdin, models.SubscriptionLogin{Provider: cliproxy.ProviderClaude, Running: true}
+ 	attempt := c.attempts
+ 	c.mu.Unlock()
+ 
+-	page := make(chan string, 1)
+-	go func() {
+-		line, _ := bufio.NewReader(io.LimitReader(pageR, 16<<10)).ReadString('\n')
+-		_ = pageR.Close()
+-		page <- strings.TrimSpace(line)
+-	}()
+-	ended := make(chan struct{})
++	page := filepath.Join(dir, "page")
++	ended := make(chan string, 1) // brings the page of a program that was quick
+ 	go func() {
+ 		err := cmd.Wait()
++		last, _ := os.ReadFile(page)
+ 		_ = stdin.Close()
+ 		stop()
++		_ = os.RemoveAll(dir)
+ 		c.mu.Lock()
+ 		current := c.attempts == attempt
+ 		if current {
+-			c.login.Running, c.login.Done = false, true
++			c.login.Running, c.login.Done, c.stdin = false, true, nil
+ 			if err != nil {
+-				c.login.Error = firstNonBlank(strings.TrimSpace(said.String()), err.Error())
++				c.login.Error = firstNonBlank(lastLine(said.String()), err.Error())
+ 			}
+ 			c.askedAt = time.Time{}
+ 		}
+@@ -174,29 +209,93 @@ func (c *claudeCodeAccount) startLogin(ctx context.Context, claude string, done
+ 		if current && err == nil {
+ 			done()
+ 		}
+-		close(ended)
++		ended <- string(last)
+ 	}()
+ 
+-	select {
+-	case url := <-page:
+-		if !strings.HasPrefix(url, "https://") {
+-			c.cancel()
+-			return "", errors.New("claude auth login: no sign-in page")
++	url, printed, err := waitForPage(page, said, ended)
++	if err != nil {
++		c.cancel()
++		return "", err
++	}
++	c.mu.Lock()
++	if c.attempts == attempt {
++		c.login.URL = url
++		c.login.NeedsPaste, c.login.PasteCode = printed, printed
++	}
++	c.mu.Unlock()
++	return url, nil
++}
++
++// waitForPage returns the address that the program wanted to open, or the one it
++// printed when it opens none. Both empty: it ended without a page, signed in already.
++func waitForPage(file string, said *signInOutput, ended <-chan string) (url string, printed bool, err error) {
++	limit := time.After(claudePageWait)
++	look := time.NewTicker(100 * time.Millisecond)
++	defer look.Stop()
++	var since time.Time
++	for {
++		if raw, rerr := os.ReadFile(file); rerr == nil {
++			url, err = signInPage(string(raw))
++			return url, false, err
+ 		}
+-		c.mu.Lock()
+-		if c.attempts == attempt {
+-			c.login.URL = url
++		if page := said.page(); page != "" {
++			if since.IsZero() {
++				since = time.Now()
++			} else if time.Since(since) > claudePrintedAfter {
++				return page, true, nil
++			}
++		}
++		select {
++		case last := <-ended:
++			if last == "" {
++				return "", false, nil
++			}
++			url, err = signInPage(last)
++			return url, false, err
++		case <-limit:
++			return "", false, errNoSignInPage
++		case <-look.C:
+ 		}
+-		c.mu.Unlock()
+-		return url, nil
+-	case <-ended:
+-		return "", nil // signed in without a page
+-	case <-time.After(claudePageWait):
+-		c.cancel()
+-		return "", errors.New("claude auth login: no sign-in page")
+ 	}
+ }
+ 
++func signInPage(raw string) (string, error) {
++	url := strings.TrimSpace(raw)
++	if !strings.HasPrefix(url, "https://") || strings.ContainsAny(url, " \r\n") {
++		return "", errNoSignInPage
++	}
++	return url, nil
++}
++
++var errNoSignInPage = errors.New("claude auth login: no sign-in page")
++
++// submitCode hands over the code that the page showed.
++func (c *claudeCodeAccount) submitCode(code string) error {
++	code = strings.TrimSpace(code)
++	if code == "" || len(code) > 4096 || strings.ContainsAny(code, "\r\n") {
++		return errors.New("claude auth login: this is not a code")
++	}
++	c.mu.Lock()
++	in := c.stdin
++	c.mu.Unlock()
++	if in == nil {
++		return errors.New("claude auth login: no sign-in is waiting")
++	}
++	_, err := io.WriteString(in, code+"\n")
++	return err
++}
++
++// lastLine is the last thing the program said, without addresses: they carry the
++// secret of the sign-in.
++func lastLine(said string) string {
++	lines := strings.Split(strings.TrimSpace(said), "\n")
++	last := strings.TrimSpace(lines[len(lines)-1])
++	if strings.Contains(last, "https://") {
++		return ""
++	}
++	return last
++}
++
+ func firstNonBlank(a, b string) string {
+ 	if a != "" {
+ 		return a
+@@ -205,18 +304,23 @@ func firstNonBlank(a, b string) string {
+ }
+ 
+ // startClaudeLogin signs in to Claude Code, and has it fetched first when it is not
+-// there.
+-func (a *App) startClaudeLogin() (string, error) {
++// there. open: Memo opens the page, otherwise whoever asked does.
++func (a *App) startClaudeLogin(open bool) (string, error) {
+ 	claude, ok := agentcli.Find("claude")
+ 	if !ok {
+ 		if err := wantAgent("claude-code"); err != nil {
+ 			return "", err
+ 		}
+-		return "", errors.New(a.t("Claude aboneliği Claude Code ile çalışır ve o şimdi indiriliyor. Birkaç dakika sonra yeniden dene.",
+-			"A Claude subscription works with Claude Code, which is being fetched now. Try again in a few minutes."))
++		return "", &models.SubscriptionPreparing{Text: a.t("Claude aboneliği Claude Code ile çalışır ve o şimdi indiriliyor. Birkaç dakika sonra yeniden dene.",
++			"A Claude subscription works with Claude Code, which is being fetched now. Try again in a few minutes.")}
+ 	}
+ 	url, err := a.claudeCode.startLogin(a.lifecycle(), claude, a.useClaudeCode)
+-	if err != nil || url == "" {
++	if errors.Is(err, errNoSignInPage) {
++		return "", &WordedError{code: "no_sign_in_page", cause: err, text: a.t(
++			"Claude'un giriş sayfası hazırlanamadı. İnternet bağlantını kontrol edip yeniden dene.",
++			"Claude's sign-in page could not be prepared. Check your internet connection and try again.")}
++	}
++	if err != nil || url == "" || !open {
+ 		return url, err
+ 	}
+ 	goRecover("openClaudePage", func() {
+diff --git a/internal/browseropen/browseropen.go b/internal/browseropen/browseropen.go
+index d98bc8e8..28d25690 100644
+--- a/internal/browseropen/browseropen.go
++++ b/internal/browseropen/browseropen.go
+@@ -14,13 +14,46 @@ import (
+ 	"memo/internal/procjob"
+ )
+ 
++import (
++	"context"
++	"fmt"
++	"strings"
++	"time"
++
++	"memo/internal/bysystem"
++)
++
+ // OpenURL opens u in the user's default browser.
+ func OpenURL(u string) error {
++	if bysystem.Installed() {
++		return openInSession(u)
++	}
+ 	cmd := browserCommand(runtime.GOOS, u)
+ 	cmd.SysProcAttr = procjob.DetachedAttr()
+ 	return cmd.Start()
+ }
+ 
++// openInSession opens u for a Memo that is a service of the system. Such a service
++// has no display, may not gain rights (a browser's own sandbox can need that) and
++// takes everything it started along when it ends. So the session's service manager,
++// which knows the display, starts the browser beside it.
++func openInSession(u string) error {
++	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
++	defer cancel()
++	out, err := sessionCommand(ctx, u).CombinedOutput()
++	if err != nil {
++		return fmt.Errorf("systemd-run xdg-open: %w %s", err, strings.TrimSpace(string(out)))
++	}
++	return nil
++}
++
++// sessionCommand waits for xdg-open: its answer is the only word on whether there is
++// a browser. What it started stays when it ends (KillMode).
++func sessionCommand(ctx context.Context, u string) *exec.Cmd {
++	return exec.CommandContext(ctx, "systemd-run", "--user", "--quiet", "--collect", "--wait",
++		"--slice=app.slice", "--property=KillMode=process", "--", "xdg-open", u)
++}
++
+ // browserCommand builds (without starting) the platform-specific command
+ // that opens u — split out from OpenURL so the per-OS branch selection is
+ // testable without actually spawning a browser process for whichever OS
+diff --git a/internal/cliproxy/login.go b/internal/cliproxy/login.go
+index c4afedd9..c66c69ac 100644
+--- a/internal/cliproxy/login.go
++++ b/internal/cliproxy/login.go
+@@ -125,6 +125,16 @@ func (s *loginSession) handleLoginLine(line string, urlCh chan<- string) {
+ // new credential once it has succeeded. A second StartLogin replaces the first
+ // (both would want the same loopback callback port).
+ func (m *Manager) StartLogin(ctx context.Context, provider string) (string, error) {
++	u, err := m.StartLoginPage(ctx, provider)
++	if err == nil {
++		openLoginPage(u)
++	}
++	return u, err
++}
++
++// StartLoginPage is StartLogin without opening the page: a window that shows the
++// address is where the person looks, and it has the display.
++func (m *Manager) StartLoginPage(ctx context.Context, provider string) (string, error) {
+ 	flag, ok := loginFlag[provider]
+ 	if !ok {
+ 		return "", ErrUnknownProvider
+@@ -298,7 +308,6 @@ func (m *Manager) StartLogin(ctx context.Context, provider string) (string, erro
+ 
+ 	select {
+ 	case u := <-urlCh:
+-		openLoginPage(u)
+ 		return u, nil
+ 	case <-time.After(loginURLTimeout):
+ 		cancel()
+diff --git a/internal/models/subscriptions.go b/internal/models/subscriptions.go
+index 953e0b23..1d0db52a 100644
+--- a/internal/models/subscriptions.go
++++ b/internal/models/subscriptions.go
+@@ -62,4 +62,12 @@ type SubscriptionLogin struct {
+ 	// handed to it — the only way to finish a sign-in started on a machine
+ 	// that is not the browser's. See cliproxy.Manager.SubmitCallbackURL.
+ 	NeedsPaste bool `json:"needs_paste,omitempty"`
++	// PasteCode: what the page shows at the end is a code, not an address.
++	PasteCode bool `json:"paste_code,omitempty"`
+ }
++
++// SubscriptionPreparing is the answer to a sign-in that cannot start yet because the
++// program it happens in is still being fetched. Ask again in a few seconds.
++type SubscriptionPreparing struct{ Text string }
++
++func (p *SubscriptionPreparing) Error() string { return p.Text }
+diff --git a/internal/webserver/subscriptions_handlers.go b/internal/webserver/subscriptions_handlers.go
+index dfd12d88..d3903de8 100644
+--- a/internal/webserver/subscriptions_handlers.go
++++ b/internal/webserver/subscriptions_handlers.go
+@@ -11,14 +11,23 @@ import (
+ 	"memo/internal/models"
+ )
+ 
++import "errors"
++
++// loginPageBridge starts a sign-in whose page the caller opens itself.
++type loginPageBridge interface {
++	StartSubscriptionLoginPage(provider string) (string, error)
++}
++
+ // handleSubscriptions serves Settings -> Subscriptions, the bundled
+ // CLIProxyAPI sidecar that fronts Antigravity / Claude / Codex accounts.
+ //
+ //   - GET  -> models.SubscriptionsState (bundled?, running?, accounts, models,
+ //     the sign-in in flight). Side-effect free: it never starts the sidecar.
+ //   - POST {"action":"login","provider":"antigravity"} -> {"auth_url": "..."};
+-//     the sidecar opens the browser itself, the UI shows the link as a
+-//     fallback and polls GET until the account appears.
++//     Memo opens the browser, the UI shows the link as a fallback and polls GET
++//     until the account appears. With "window": true the caller opens the page
++//     itself, and {"auth_url":"","preparing":"…"} means that the program for the
++//     sign-in is still being fetched: ask again in a few seconds.
+ //   - POST {"action":"cancel_login"} / {"action":"logout","provider":"..."}
+ //     -> the new state.
+ //   - POST {"action":"submit_callback","callback_url":"http://localhost:1455/
+@@ -43,6 +52,7 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
+ 			Action      string `json:"action"`
+ 			Provider    string `json:"provider"`
+ 			CallbackURL string `json:"callback_url"`
++			Window      bool   `json:"window"`
+ 		}
+ 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+ 			http.Error(w, "bad json", http.StatusBadRequest)
+@@ -50,7 +60,16 @@ func (s *Server) handleSubscriptions(w http.ResponseWriter, r *http.Request) {
+ 		}
+ 		switch strings.ToLower(strings.TrimSpace(body.Action)) {
+ 		case "login":
+-			url, err := s.fullBridge.StartSubscriptionLogin(strings.ToLower(strings.TrimSpace(body.Provider)))
++			start := s.fullBridge.StartSubscriptionLogin
++			if b, ok := s.fullBridge.(loginPageBridge); ok && body.Window {
++				start = b.StartSubscriptionLoginPage
++			}
++			url, err := start(strings.ToLower(strings.TrimSpace(body.Provider)))
++			var preparing *models.SubscriptionPreparing
++			if body.Window && errors.As(err, &preparing) {
++				writeJSON(w, map[string]any{"auth_url": "", "preparing": preparing.Text})
++				return
++			}
+ 			if err != nil {
+ 				http.Error(w, err.Error(), http.StatusBadRequest)
+ 				return

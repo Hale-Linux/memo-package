@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:54:30 +0300
+Subject: [PATCH] fix(assistants): do not offer OpenCode where programs are
+ confined
+
+It reaches its own server over a port that changes, and none is open inside.
+---
+ internal/app/assistants.go        | 18 ++++++++++++------
+ internal/app/assistants_signin.go |  3 +++
+ 2 files changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/internal/app/assistants.go b/internal/app/assistants.go
+index ca2d193c..6924a698 100644
+--- a/internal/app/assistants.go
++++ b/internal/app/assistants.go
+@@ -40,6 +40,7 @@ type Assistant struct {
+ type otherAssistant struct {
+ 	id, name, command string
+ 	signedIn          func(home string) bool
++	open              bool // it does not work confined
+ }
+ 
+ func (o otherAssistant) provider() provider.ProviderType {
+@@ -47,9 +48,11 @@ func (o otherAssistant) provider() provider.ProviderType {
+ }
+ 
+ var otherAssistants = []otherAssistant{
+-	{"claude-code", "Claude", "claude", claudeSignedIn},
+-	{"codex", "Codex", "codex", codexSignedIn},
+-	{"opencode", "OpenCode", "opencode", openCodeSetUp},
++	{"claude-code", "Claude", "claude", claudeSignedIn, false},
++	{"codex", "Codex", "codex", codexSignedIn, false},
++	// It talks to a server of its own on a port that changes, and no port of this
++	// computer is open to a confined program.
++	{"opencode", "OpenCode", "opencode", openCodeSetUp, true},
+ }
+ 
+ func findAssistant(id string) (otherAssistant, bool) {
+@@ -74,6 +77,9 @@ func (a *App) Assistants() []Assistant {
+ 		return list
+ 	}
+ 	for _, o := range otherAssistants {
++		if o.open && agentcli.Confined() {
++			continue
++		}
+ 		list = append(list, Assistant{o.id, o.name, a.assistantState(o)})
+ 	}
+ 	return list
+@@ -290,10 +296,10 @@ func (a *App) NewChatWith(assistant string, activate bool) (string, error) {
+ 
+ // assistantUsable is nil, or says in words what is missing and what to do.
+ func (a *App) assistantUsable(o otherAssistant) error {
+-	if agentcli.Usable() != nil {
++	if o.open && agentcli.Confined() || agentcli.Usable() != nil {
+ 		return &WordedError{code: codeAssistantNotReady, text: fmt.Sprintf(a.t(
+-			"%s bu bilgisayarda kullanılamıyor: dosyalarından ayrı tutulamıyor.",
+-			"%s cannot be used on this computer: it cannot be kept away from your files."), o.name)}
++			"%s bu bilgisayarda Memo'nun sohbetlerinde kullanılamıyor, çünkü dosyalarından ayrı tutulamıyor.",
++			"%s cannot be used in Memo's chats on this computer, because it cannot be kept apart from your files."), o.name)}
+ 	}
+ 	switch a.assistantState(o) {
+ 	case assistantMissing:
+diff --git a/internal/app/assistants_signin.go b/internal/app/assistants_signin.go
+index 840f634b..0ea4e856 100644
+--- a/internal/app/assistants_signin.go
++++ b/internal/app/assistants_signin.go
+@@ -20,6 +20,9 @@ func (a *App) startAssistantLogin(id string, open bool) (string, error) {
+ 	if !ok {
+ 		return "", &WordedError{code: codeAssistantUnknown, text: a.t("Bu yardımcı Memo'da yok.", "Memo does not know this assistant.")}
+ 	}
++	if o.open && agentcli.Confined() || agentcli.Usable() != nil {
++		return "", a.assistantUsable(o)
++	}
+ 	path, there := agentcli.Find(o.command)
+ 	if !there {
+ 		if err := wantAgent(o.id); err != nil {

@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: BugraAkdemir <bugrakaptan5@gmail.com>
+From: Hale <hale-linux@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 02:22:14 +0300
 Subject: [PATCH] feat(os): the window has words for the tools of the system
 
@@ -8,90 +8,55 @@ names, in the steps, in the history and in the question for permission.
 The steps now also name what is changed (the service, the app) and never
 the name of the action.
 ---
- frontend/lib/core/l10n.dart                   | 28 +++++++++++++++++++
+ frontend/lib/core/l10n_system.dart            | 28 +++++++++++++++++++
  frontend/lib/models/agent_timeline.dart       |  4 +++
  frontend/lib/utils/tool_names.dart            |  6 ++++
  .../lib/widgets/agent/agent_timeline.dart     | 15 ++++++++--
- frontend/lib/widgets/stream_progress.dart     |  7 +++++
- frontend/test/models/agent_timeline_test.dart | 14 +++++++++-
- .../chat_message_list_tool_timeline_test.dart | 20 +++++++++++++
- .../communication_tool_names_test.dart        |  6 ++++
- 8 files changed, 96 insertions(+), 4 deletions(-)
+ frontend/lib/widgets/stream_progress.dart     |  8 ++++++
+ 5 files changed, 58 insertions(+), 3 deletions(-)
 
-diff --git a/frontend/lib/core/l10n.dart b/frontend/lib/core/l10n.dart
-index f6472eb0..5c87fb1e 100644
---- a/frontend/lib/core/l10n.dart
-+++ b/frontend/lib/core/l10n.dart
-@@ -688,6 +688,7 @@ class L10n {
-     'suggest_agent_docs_hint': 'README ve kullanım notları',
-     'suggest_agent_docs_starter': 'Bu proje için anlaşılır bir README yaz: ne işe yarar, nasıl kurulur, nasıl çalıştırılır.',
-     'agent_ran_many': '\${n} komut çalıştırdı',
-+    'agent_system_many': 'Sistemde \${n} adım attı',
-     'agent_group_errors': '\${n} hata',
-     'thinking_show': 'Düşünmeyi göster',
-     'thinking_hide': 'Düşünmeyi gizle',
-@@ -699,6 +700,7 @@ class L10n {
-     'tool_label_message': 'Mesaj',
-     'tool_label_message_search': 'Mesaj arama',
-     'tool_label_generic': 'Araç',
-+    'tool_label_prepare': 'Hazırlık',
-     'progress_thinking': 'Model düşünüyor',
-     'progress_writing': 'Yazıyor',
-     'progress_running_tool': '\${tool} çalışıyor',
-@@ -3874,6 +3876,18 @@ class L10n {
-     'tool_list_directory_desc': 'Klasör içeriğini listeler',
-     'tool_run_command': 'Komut Çalıştır',
-     'tool_run_command_desc': 'Sistemde komut çalıştırır',
-+    'tool_sys_btrfs_snapshot': 'Geri dönüş noktası',
-+    'tool_sys_btrfs_snapshot_desc': 'Dosyaların eski hâlini saklar, listeler ve geri getirir',
-+    'tool_sys_systemd_manage': 'Sistem hizmeti',
-+    'tool_sys_systemd_manage_desc': 'Bir hizmetin durumuna bakar, onu başlatır ya da durdurur',
-+    'tool_sys_package_env': 'Uygulama ve güncelleme',
-+    'tool_sys_package_env_desc': 'Uygulama kurar ya da kaldırır, sistem güncellemesini hazırlar',
-+    'tool_sys_kde_control': 'Masaüstü ayarı',
-+    'tool_sys_kde_control_desc': 'Ekranı, sesi, güç kipini ve görünümü ayarlar',
-+    'tool_sys_gpu_model_orchestrator': 'Ekran kartı',
-+    'tool_sys_gpu_model_orchestrator_desc': 'Ekran kartının durumuna bakar',
-+    'tool_sys_network_security': 'Ağ ve güvenlik',
-+    'tool_sys_network_security_desc': 'Açık portlara bakar, güvenlik duvarını ayarlar, bir komutu kapalı alanda dener',
-     'tool_open_app': 'Uygulama Aç',
-     'tool_open_app_desc': 'Bilgisayarda bir uygulama veya tarayıcı başlatır',
-     'tool_browser_navigate': 'Tarayıcıda Sayfa Aç',
-@@ -4814,6 +4828,7 @@ class L10n {
-     'suggest_agent_docs_hint': 'README and usage notes',
-     'suggest_agent_docs_starter': 'Write a clear README for this project: what it does, how to install it, how to run it.',
-     'agent_ran_many': 'Ran \${n} commands',
-+    'agent_system_many': 'Took \${n} steps on the system',
-     'agent_group_errors': '\${n} failed',
-     'thinking_show': 'Show thinking',
-     'thinking_hide': 'Hide thinking',
-@@ -4825,6 +4840,7 @@ class L10n {
-     'tool_label_message': 'Message',
-     'tool_label_message_search': 'Message search',
-     'tool_label_generic': 'Tool',
-+    'tool_label_prepare': 'Preparation',
-     'progress_thinking': 'The model is thinking',
-     'progress_writing': 'Writing',
-     'progress_running_tool': 'Running \${tool}',
-@@ -7961,6 +7977,18 @@ class L10n {
-     'tool_list_directory_desc': 'Lists folder contents',
-     'tool_run_command': 'Run Command',
-     'tool_run_command_desc': 'Runs a system command',
-+    'tool_sys_btrfs_snapshot': 'Restore point',
-+    'tool_sys_btrfs_snapshot_desc': 'Saves, lists and restores earlier versions of files',
-+    'tool_sys_systemd_manage': 'System service',
-+    'tool_sys_systemd_manage_desc': 'Checks, starts or stops a service',
-+    'tool_sys_package_env': 'Apps and updates',
-+    'tool_sys_package_env_desc': 'Installs or removes apps and prepares system updates',
-+    'tool_sys_kde_control': 'Desktop setting',
-+    'tool_sys_kde_control_desc': 'Adjusts the display, sound, power mode and look',
-+    'tool_sys_gpu_model_orchestrator': 'Graphics card',
-+    'tool_sys_gpu_model_orchestrator_desc': 'Looks at the state of the graphics card',
-+    'tool_sys_network_security': 'Network and security',
-+    'tool_sys_network_security_desc': 'Checks open ports, sets the firewall and tries a command in a sandbox',
-     'tool_open_app': 'Open App',
-     'tool_open_app_desc': 'Launches an application or the browser on the computer',
-     'tool_browser_navigate': 'Open Page in Browser',
+diff --git a/frontend/lib/core/l10n_system.dart b/frontend/lib/core/l10n_system.dart
+index c0f0cb41..aa9af268 100644
+--- a/frontend/lib/core/l10n_system.dart
++++ b/frontend/lib/core/l10n_system.dart
+@@ -4,9 +4,37 @@
+ library;
+ 
+ const systemTr = <String, String>{
++  'agent_system_many': 'Sistemde \${n} adım attı',
++  'tool_label_prepare': 'Hazırlık',
+   'about_update_by_system': 'Memo sistemle birlikte güncellenir.',
++  'tool_sys_btrfs_snapshot': 'Geri dönüş noktası',
++  'tool_sys_btrfs_snapshot_desc': 'Dosyaların eski hâlini saklar, listeler ve geri getirir',
++  'tool_sys_systemd_manage': 'Sistem hizmeti',
++  'tool_sys_systemd_manage_desc': 'Bir hizmetin durumuna bakar, onu başlatır ya da durdurur',
++  'tool_sys_package_env': 'Uygulama ve güncelleme',
++  'tool_sys_package_env_desc': 'Uygulama kurar ya da kaldırır, sistem güncellemesini hazırlar',
++  'tool_sys_kde_control': 'Masaüstü ayarı',
++  'tool_sys_kde_control_desc': 'Ekranı, sesi, güç kipini ve görünümü ayarlar',
++  'tool_sys_gpu_model_orchestrator': 'Ekran kartı',
++  'tool_sys_gpu_model_orchestrator_desc': 'Ekran kartının durumuna bakar',
++  'tool_sys_network_security': 'Ağ ve güvenlik',
++  'tool_sys_network_security_desc': 'Açık portlara bakar, güvenlik duvarını ayarlar, bir komutu kapalı alanda dener',
+ };
+ 
+ const systemEn = <String, String>{
++  'agent_system_many': 'Took \${n} steps on the system',
++  'tool_label_prepare': 'Preparation',
+   'about_update_by_system': 'Memo is updated together with the system.',
++  'tool_sys_btrfs_snapshot': 'Restore point',
++  'tool_sys_btrfs_snapshot_desc': 'Saves, lists and restores earlier versions of files',
++  'tool_sys_systemd_manage': 'System service',
++  'tool_sys_systemd_manage_desc': 'Checks, starts or stops a service',
++  'tool_sys_package_env': 'Apps and updates',
++  'tool_sys_package_env_desc': 'Installs or removes apps and prepares system updates',
++  'tool_sys_kde_control': 'Desktop setting',
++  'tool_sys_kde_control_desc': 'Adjusts the display, sound, power mode and look',
++  'tool_sys_gpu_model_orchestrator': 'Graphics card',
++  'tool_sys_gpu_model_orchestrator_desc': 'Looks at the state of the graphics card',
++  'tool_sys_network_security': 'Network and security',
++  'tool_sys_network_security_desc': 'Checks open ports, sets the firewall and tries a command in a sandbox',
+ };
 diff --git a/frontend/lib/models/agent_timeline.dart b/frontend/lib/models/agent_timeline.dart
 index 056ea87f..ac52c744 100644
 --- a/frontend/lib/models/agent_timeline.dart
@@ -151,18 +116,19 @@ index 06c43109..a25c3128 100644
      return errors > 0
          ? '$base · ${L10n.t('agent_group_errors', {'n': '$errors'})}'
 diff --git a/frontend/lib/widgets/stream_progress.dart b/frontend/lib/widgets/stream_progress.dart
-index 2f5b3261..c02e65e0 100644
+index 2f5b3261..ea940525 100644
 --- a/frontend/lib/widgets/stream_progress.dart
 +++ b/frontend/lib/widgets/stream_progress.dart
-@@ -6,6 +6,7 @@ import '../core/l10n.dart';
- import '../core/theme.dart';
+@@ -7,6 +7,8 @@ import '../core/theme.dart';
  import '../models/agent.dart';
  import '../models/stream_timing.dart';
-+import '../utils/tool_names.dart';
  
++import '../utils/tool_names.dart';
++
  /// How long the backend may stay completely silent (no chunk, not even its
  /// 10-second heartbeat) before the progress line warns that the connection
-@@ -38,7 +39,13 @@ String toolLabel(String? toolName) {
+ /// may have dropped. Three missed heartbeats.
+@@ -38,7 +40,13 @@ String toolLabel(String? toolName) {
        return L10n.t('tool_label_remember');
      case 'forget_memory':
        return L10n.t('tool_label_memory_search');
@@ -176,83 +142,3 @@ index 2f5b3261..c02e65e0 100644
        return toolName ?? L10n.t('tool_label_generic');
    }
  }
-diff --git a/frontend/test/models/agent_timeline_test.dart b/frontend/test/models/agent_timeline_test.dart
-index 0ccf637c..bd63e083 100644
---- a/frontend/test/models/agent_timeline_test.dart
-+++ b/frontend/test/models/agent_timeline_test.dart
-@@ -1,6 +1,7 @@
- import 'package:flutter_test/flutter_test.dart';
- import 'package:memo_flutter/models/agent.dart';
- import 'package:memo_flutter/models/agent_timeline.dart';
-+import 'package:memo_flutter/widgets/stream_progress.dart';
- 
- void main() {
-   group('buildTimeline', () {
-@@ -120,7 +121,18 @@ void main() {
-       expect(live.single.type, 'skill_skipped');
-     });
- 
--    test('a use_skill call reads as the skill name', () {
-+    test('a system tool shows what it works on, never the name of its action', () {
-+    expect(
-+        toolArgSummary('sys_systemd_manage',
-+            {'action': 'restart', 'unit': 'cups.service'}),
-+        'cups.service');
-+    expect(toolArgSummary('sys_kde_control', '{"action":"theme_apply","scheme":"HaleNight"}'), '');
-+    for (final name in ['sys_kde_control', 'load_tools']) {
-+      expect(toolLabel(name), isNot(contains('_')));
-+    }
-+  });
-+
-+  test('a use_skill call reads as the skill name', () {
-       expect(toolArgSummary('use_skill', {'name': 'pair-programming'}), 'pair-programming');
-     });
-   });
-diff --git a/frontend/test/widgets/chat_message_list_tool_timeline_test.dart b/frontend/test/widgets/chat_message_list_tool_timeline_test.dart
-index 1c83b083..5a31054b 100644
---- a/frontend/test/widgets/chat_message_list_tool_timeline_test.dart
-+++ b/frontend/test/widgets/chat_message_list_tool_timeline_test.dart
-@@ -51,6 +51,26 @@ void main() {
-     expect(find.byIcon(Icons.check_circle_outline), findsOneWidget);
-   });
- 
-+  testWidgets('a step of the system says what it was about and is no command', (tester) async {
-+    AgentEvent step(String type, String unit) =>
-+        AgentEvent(type: type, toolName: 'sys_systemd_manage', args: {'action': 'restart', 'unit': unit});
-+    await tester.pumpWidget(harness([
-+      step('tool_executing', 'cups.service'),
-+      step('tool_result', 'cups.service'),
-+    ]));
-+    await tester.pumpAndSettle();
-+    expect(header('${L10n.t('tool_sys_systemd_manage')} · cups.service'), findsOneWidget);
-+
-+    await tester.pumpWidget(harness([
-+      for (final unit in ['cups.service', 'bluetooth.service']) ...[
-+        step('tool_executing', unit),
-+        step('tool_result', unit),
-+      ],
-+    ]));
-+    await tester.pumpAndSettle();
-+    expect(header(L10n.t('agent_system_many', {'n': '2'})), findsOneWidget);
-+  });
-+
-   testWidgets('two paired, both-erroring calls are two rows (not four) and both read as errors',
-       (tester) async {
-     await tester.pumpWidget(harness(const [
-diff --git a/frontend/test/widgets/communication_tool_names_test.dart b/frontend/test/widgets/communication_tool_names_test.dart
-index 80403d39..732124b6 100644
---- a/frontend/test/widgets/communication_tool_names_test.dart
-+++ b/frontend/test/widgets/communication_tool_names_test.dart
-@@ -43,6 +43,12 @@ void main() {
-         'twin_pending_actions',
-         'dev_status',
-         'telegram_send',
-+        'sys_btrfs_snapshot',
-+        'sys_systemd_manage',
-+        'sys_package_env',
-+        'sys_kde_control',
-+        'sys_gpu_model_orchestrator',
-+        'sys_network_security',
-       ]) {
-         expect(ToolNames.displayName(name), isNot(name));
-         expect(ToolNames.displayName(name), isNot('tool_$name'));

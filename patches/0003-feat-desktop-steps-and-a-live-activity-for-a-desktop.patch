@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: BugraAkdemir <bugrakaptan5@gmail.com>
+From: Hale <hale-linux@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 02:00:51 +0300
 Subject: [PATCH] feat(desktop): steps and a live activity for a desktop that
  shows Memo's work
@@ -19,24 +19,19 @@ A desktop that shows what Memo is doing needed three things that were not there:
 
 All of it is additive; the existing fields and events are as they were.
 ---
- internal/agent/executor.go                   |   2 +
- internal/agent/pipeline.go                   |   3 +
- internal/agent/step.go                       | 175 +++++++++++++++++++
- internal/agent/step_test.go                  | 120 +++++++++++++
- internal/app/activity.go                     | 150 +++++++++++-----
- internal/app/activity_relay_test.go          |  30 +++-
- internal/app/activity_test.go                |  69 +++++++-
- internal/app/auto_route.go                   |  10 +-
- internal/app/chat.go                         |  14 +-
- internal/app/llm.go                          |  49 +++---
- internal/app/sessions.go                     |  10 ++
- internal/models/activity.go                  |   7 +-
- internal/webserver/handlers_activity.go      |  42 ++++-
- internal/webserver/handlers_activity_test.go |  55 ++++++
- internal/webserver/server.go                 |   7 +
- 15 files changed, 655 insertions(+), 88 deletions(-)
+ internal/agent/executor.go              |   2 +
+ internal/agent/pipeline.go              |   3 +
+ internal/agent/step.go                  | 175 ++++++++++++++++++++++++
+ internal/app/activity.go                | 150 ++++++++++++++------
+ internal/app/auto_route.go              |  10 +-
+ internal/app/chat.go                    |  14 +-
+ internal/app/llm.go                     |  49 +++----
+ internal/app/sessions.go                |  10 ++
+ internal/models/activity.go             |   7 +-
+ internal/webserver/handlers_activity.go |  41 +++++-
+ internal/webserver/server.go            |   7 +
+ 11 files changed, 389 insertions(+), 79 deletions(-)
  create mode 100644 internal/agent/step.go
- create mode 100644 internal/agent/step_test.go
 
 diff --git a/internal/agent/executor.go b/internal/agent/executor.go
 index 41f45cbb..a5cc6c71 100644
@@ -247,132 +242,6 @@ index 00000000..507457ae
 +	}
 +	return line
 +}
-diff --git a/internal/agent/step_test.go b/internal/agent/step_test.go
-new file mode 100644
-index 00000000..eae777aa
---- /dev/null
-+++ b/internal/agent/step_test.go
-@@ -0,0 +1,120 @@
-+package agent
-+
-+import (
-+	"encoding/json"
-+	"strings"
-+	"testing"
-+)
-+
-+func stepsOf(evs ...AgentEvent) []*Step {
-+	t := &stepTracker{}
-+	var out []*Step
-+	for _, ev := range evs {
-+		out = append(out, t.mark(ev).Step)
-+	}
-+	return out
-+}
-+
-+const (
-+	logsArgs  = `{"action":"logs","unit":"NetworkManager.service"}`
-+	startArgs = `{"action":"start","unit":"cups.service"}`
-+)
-+
-+func call(kind AgentEventType, tool, args, result string) AgentEvent {
-+	return AgentEvent{Type: kind, ToolName: tool, Args: json.RawMessage(args), Result: result}
-+}
-+
-+func TestSteps_FindingsComeWithTheNarration(t *testing.T) {
-+	got := stepsOf(
-+		AgentEvent{Type: EventNarration, Content: "Önce kayıtlara bakıyorum."},
-+		call(EventToolExecuting, LoadToolsName, `{"groups":["os"]}`, ""),
-+		call(EventToolResult, LoadToolsName, `{"groups":["os"]}`, "Loaded os"),
-+		call(EventToolExecuting, "sys_systemd_manage", logsArgs, ""),
-+		call(EventToolResult, "sys_systemd_manage", logsArgs, `{"status":"ok","output":"…"}`),
-+		AgentEvent{Type: EventNarration, Content: "Akşamdan beri **7 kez** kopmuş. Şimdi sinyale bakıyorum."},
-+		call(EventToolExecuting, "run_command", `{"command":"iw dev"}`, ""),
-+		AgentEvent{Type: EventToolError, ToolName: "run_command", Error: "timeout"},
-+		AgentEvent{Type: EventFinalResponse, Content: "Bitti."},
-+	)
-+	for _, i := range []int{0, 1, 2, 8} {
-+		if got[i] != nil {
-+			t.Errorf("event %d has a step: %+v", i, got[i])
-+		}
-+	}
-+	if got[3] == nil || got[3].State != StepWorking || got[4].State != StepDone || got[4].ID != got[3].ID {
-+		t.Fatalf("first call: %+v %+v", got[3], got[4])
-+	}
-+	if f := got[5]; f == nil || f.ID != got[3].ID || f.State != StepDone || f.Found != "Akşamdan beri 7 kez kopmuş." {
-+		t.Errorf("finding = %+v", f)
-+	}
-+	if got[6].ID == got[3].ID || got[7].ID != got[6].ID || got[7].State != StepFailed {
-+		t.Errorf("second call: %+v %+v", got[6], got[7])
-+	}
-+}
-+
-+// A request that waits for approval is sent again with the same arguments. For
-+// the person this is one step, and it keeps waiting while the second call runs.
-+func TestSteps_ApprovalIsOneStep(t *testing.T) {
-+	got := stepsOf(
-+		call(EventToolExecuting, "sys_systemd_manage", startArgs, ""),
-+		call(EventToolResult, "sys_systemd_manage", startArgs, `{"status":"pending_approval"}`),
-+		AgentEvent{Type: EventNarration, Content: "Onaylaman için Ctrl+Alt+Shift+Esc'e bas."},
-+		call(EventToolExecuting, "sys_systemd_manage", `{"unit":"cups.service","action":"start"}`, ""),
-+		call(EventToolResult, "sys_systemd_manage", startArgs, `{"status":"running"}`),
-+		call(EventToolExecuting, "sys_systemd_manage", startArgs, ""),
-+		call(EventToolResult, "sys_systemd_manage", startArgs, `{"status":"ok"}`),
-+		call(EventToolExecuting, "sys_systemd_manage", startArgs, ""),
-+		call(EventToolResult, "sys_systemd_manage", startArgs, `{"status":"denied"}`),
-+	)
-+	want := []StepState{StepWorking, StepWaiting, "", StepWaiting, StepWorking, StepWorking, StepDone, StepWorking, StepRefused}
-+	for i, w := range want {
-+		switch {
-+		case w == "":
-+			if got[i] != nil {
-+				t.Errorf("event %d: a request to approve is not a finding: %+v", i, got[i])
-+			}
-+		case got[i] == nil || got[i].State != w:
-+			t.Errorf("event %d: %+v, want %s", i, got[i], w)
-+		case i < 7 && got[i].ID != got[0].ID, i >= 7 && got[i].ID == got[0].ID:
-+			t.Errorf("event %d belongs to the wrong step", i)
-+		}
-+	}
-+}
-+
-+func TestSteps_AskedInTheChat(t *testing.T) {
-+	got := stepsOf(
-+		AgentEvent{Type: EventToolError, ToolName: "write_file", Error: "not loaded"},
-+		call(EventPermissionRequest, "run_command", `{"command":"ls"}`, ""),
-+		call(EventToolExecuting, "run_command", `{"command":"ls"}`, ""),
-+		call(EventToolResult, "run_command", `{"command":"ls"}`, "a b"),
-+		call(EventPermissionRequest, "run_command", `{"command":"rm x"}`, ""),
-+		call(EventPermissionDenied, "run_command", `{"command":"rm x"}`, ""),
-+	)
-+	if got[0] != nil {
-+		t.Errorf("a call that never began has a step: %+v", got[0])
-+	}
-+	for i, w := range []StepState{StepWaiting, StepWorking, StepDone, StepWaiting, StepRefused} {
-+		if got[i+1] == nil || got[i+1].State != w {
-+			t.Errorf("event %d: %+v, want %s", i+1, got[i+1], w)
-+		}
-+	}
-+	if got[1].ID != got[3].ID || got[4].ID == got[1].ID || got[5].ID != got[4].ID {
-+		t.Error("the events of one call do not share one id")
-+	}
-+}
-+
-+func TestFirstSentence(t *testing.T) {
-+	for in, want := range map[string]string{
-+		"NetworkManager.service 2.1 sürümünde. İkinci cümle.": "NetworkManager.service 2.1 sürümünde.",
-+		"- `cups` kapalı!\nSonra başka satır.":                "cups kapalı!",
-+		"  Kanal boş, 5. kanal da öyle  ":                     "Kanal boş, 5. kanal da öyle",
-+		"":                                                    "",
-+	} {
-+		if got := firstSentence(in); got != want {
-+			t.Errorf("firstSentence(%q) = %q, want %q", in, got, want)
-+		}
-+	}
-+	if got := []rune(firstSentence(strings.Repeat("ş", 500))); len(got) != maxFound {
-+		t.Errorf("a long remark has %d characters", len(got))
-+	}
-+}
 diff --git a/internal/app/activity.go b/internal/app/activity.go
 index d4f02eb8..1bf120ad 100644
 --- a/internal/app/activity.go
@@ -568,170 +437,6 @@ index d4f02eb8..1bf120ad 100644
 -	}
 +	return globalActivity.status, globalActivity.changed
  }
-diff --git a/internal/app/activity_relay_test.go b/internal/app/activity_relay_test.go
-index 0e03d1ce..1ca4ded9 100644
---- a/internal/app/activity_relay_test.go
-+++ b/internal/app/activity_relay_test.go
-@@ -1,6 +1,7 @@
- package app
- 
- import (
-+	"context"
- 	"testing"
- 
- 	"memo/internal/api"
-@@ -10,7 +11,7 @@ import (
- func TestActivityRelay_ContentReportsGenerating(t *testing.T) {
- 	resetActivity(t)
- 	in := make(chan api.StreamChunk, 4)
--	out := activityRelay(in)
-+	out := activityRelay(context.Background(), in, func() {})
- 
- 	in <- api.StreamChunk{Content: "merhaba"}
- 	<-out
-@@ -26,7 +27,7 @@ func TestActivityRelay_ContentReportsGenerating(t *testing.T) {
- func TestActivityRelay_DoneChunkReportsActivityDone(t *testing.T) {
- 	resetActivity(t)
- 	in := make(chan api.StreamChunk, 4)
--	out := activityRelay(in)
-+	out := activityRelay(context.Background(), in, func() {})
- 
- 	in <- api.StreamChunk{Content: "merhaba"}
- 	<-out
-@@ -43,7 +44,7 @@ func TestActivityRelay_DoneChunkReportsActivityDone(t *testing.T) {
- func TestActivityRelay_PassesChunksThroughUnchanged(t *testing.T) {
- 	resetActivity(t)
- 	in := make(chan api.StreamChunk, 4)
--	out := activityRelay(in)
-+	out := activityRelay(context.Background(), in, func() {})
- 
- 	in <- api.StreamChunk{Content: "hello"}
- 	in <- api.StreamChunk{Content: " world"}
-@@ -62,7 +63,7 @@ func TestActivityRelay_PassesChunksThroughUnchanged(t *testing.T) {
- func TestActivityRelay_DoesNotReArmWithinReArmWindow(t *testing.T) {
- 	resetActivity(t)
- 	in := make(chan api.StreamChunk, 4)
--	out := activityRelay(in)
-+	out := activityRelay(context.Background(), in, func() {})
- 
- 	in <- api.StreamChunk{Content: "a"}
- 	<-out
-@@ -78,3 +79,24 @@ func TestActivityRelay_DoesNotReArmWithinReArmWindow(t *testing.T) {
- 	close(in)
- 	<-out
- }
-+
-+func TestActivityRelay_ErrorsAreNotDoneAndEventsAreNotAnswers(t *testing.T) {
-+	resetActivity(t)
-+	end := beginTurn()
-+	in := make(chan api.StreamChunk, 2)
-+	out := activityRelay(context.Background(), in, end)
-+
-+	in <- api.StreamChunk{Content: `{"type":"tool_executing"}`, FinishReason: "agent_event"}
-+	<-out
-+	if got := (&App{}).GetActivityStatus().State; got != models.ActivityThinking {
-+		t.Errorf("an agent event counted as the answer: %q", got)
-+	}
-+	in <- api.StreamChunk{Error: "no connection", Done: true}
-+	<-out
-+	close(in)
-+	for range out {
-+	}
-+	if got := (&App{}).GetActivityStatus().State; got != models.ActivityIdle {
-+		t.Errorf("after an error: %q, want idle", got)
-+	}
-+}
-diff --git a/internal/app/activity_test.go b/internal/app/activity_test.go
-index 388197d8..36a9e2d9 100644
---- a/internal/app/activity_test.go
-+++ b/internal/app/activity_test.go
-@@ -1,6 +1,7 @@
- package app
- 
- import (
-+	"encoding/json"
- 	"sync"
- 	"testing"
- 	"time"
-@@ -17,10 +18,8 @@ import (
- func resetActivity(t *testing.T) *App {
- 	t.Helper()
- 	globalActivity.mu.Lock()
--	globalActivity.state = models.ActivityIdle
--	globalActivity.toolName = ""
--	globalActivity.since = time.Now()
--	globalActivity.gen++
-+	globalActivity.turns = 0
-+	globalActivity.setLocked(models.ActivityStatus{State: models.ActivityIdle})
- 	globalActivity.mu.Unlock()
- 	lastLiveModeSpeaking.Store(0)
- 	wireGlobalActivityHook()
-@@ -199,3 +198,65 @@ func TestSetActivity_NewerEventCancelsStaleAutoIdle(t *testing.T) {
- 		t.Errorf("State = %q, want writing (stale timer must not have reset it)", got)
- 	}
- }
-+
-+// Inside a turn a long silence is a slow model or a slow tool. The state stays
-+// until the turn says that it is over.
-+func TestTurn_KeepsTheStateUntilItEnds(t *testing.T) {
-+	a := resetActivity(t)
-+	original := activityIdleTimeout
-+	activityIdleTimeout = 10 * time.Millisecond
-+	defer func() { activityIdleTimeout = original }()
-+
-+	end := beginTurn()
-+	if got := a.GetActivityStatus().State; got != models.ActivityThinking {
-+		t.Fatalf("at the start: %q, want thinking", got)
-+	}
-+	args := json.RawMessage(`{"action":"logs","unit":"NetworkManager.service"}`)
-+	agent.GlobalActivityHook(agent.AgentEvent{Type: agent.EventToolExecuting, ToolName: "sys_systemd_manage", Args: args})
-+	time.Sleep(40 * time.Millisecond)
-+	if got := a.GetActivityStatus(); got.State != models.ActivityTool || got.Action != "logs" {
-+		t.Errorf("a slow tool: %+v, want tool with its action", got)
-+	}
-+	agent.GlobalActivityHook(agent.AgentEvent{Type: agent.EventToolError, ToolName: "sys_systemd_manage"})
-+	if got := a.GetActivityStatus().State; got != models.ActivityGenerating {
-+		t.Errorf("after a tool error inside a turn: %q, want generating", got)
-+	}
-+	end()
-+	end()
-+	if got := a.GetActivityStatus().State; got != models.ActivityIdle {
-+		t.Errorf("after the turn: %q, want idle", got)
-+	}
-+}
-+
-+func TestActivity_WaitingForThePerson(t *testing.T) {
-+	a := resetActivity(t)
-+	hook := agent.GlobalActivityHook
-+	hook(agent.AgentEvent{Type: agent.EventPermissionRequest, ToolName: "run_command"})
-+	if got := a.GetActivityStatus().State; got != models.ActivityWaiting {
-+		t.Errorf("asked in the chat: %q, want waiting", got)
-+	}
-+	hook(agent.AgentEvent{Type: agent.EventToolExecuting, ToolName: "run_command", Step: &agent.Step{State: agent.StepWorking}})
-+	if got := a.GetActivityStatus().State; got != models.ActivityTool {
-+		t.Errorf("allowed: %q, want tool", got)
-+	}
-+	hook(agent.AgentEvent{Type: agent.EventToolResult, ToolName: "sys_systemd_manage", Step: &agent.Step{State: agent.StepWaiting}})
-+	if got := a.GetActivityStatus().State; got != models.ActivityWaiting {
-+		t.Errorf("asked on the approval screen: %q, want waiting", got)
-+	}
-+}
-+
-+func TestWatchActivity_WakesOnChange(t *testing.T) {
-+	a := resetActivity(t)
-+	_, changed := a.WatchActivity()
-+	select {
-+	case <-changed:
-+		t.Fatal("woken without a change")
-+	default:
-+	}
-+	setActivity(models.ActivityThinking, "")
-+	select {
-+	case <-changed:
-+	case <-time.After(time.Second):
-+		t.Fatal("a change went unnoticed")
-+	}
-+}
 diff --git a/internal/app/auto_route.go b/internal/app/auto_route.go
 index 6dc56223..8e426d01 100644
 --- a/internal/app/auto_route.go
@@ -928,17 +633,16 @@ index 3ea3fd74..92a9fed7 100644
 +	Since  time.Time `json:"since"`
  }
 diff --git a/internal/webserver/handlers_activity.go b/internal/webserver/handlers_activity.go
-index 5c958598..42110216 100644
+index 5c958598..14f4e276 100644
 --- a/internal/webserver/handlers_activity.go
 +++ b/internal/webserver/handlers_activity.go
-@@ -1,11 +1,26 @@
- package webserver
+@@ -2,10 +2,26 @@ package webserver
  
--import "net/http"
+ import "net/http"
+ 
 +import (
 +	"encoding/json"
 +	"fmt"
-+	"net/http"
 +
 +	"memo/internal/models"
 +)
@@ -947,7 +651,7 @@ index 5c958598..42110216 100644
 +type activityWatcher interface {
 +	WatchActivity() (models.ActivityStatus, <-chan struct{})
 +}
- 
++
  // GET /api/mascot/activity — coarse app-wide "what is Memo doing right
  // now" signal, polled by the standalone desktop mascot window, which has
  // no chat context of its own to read a per-chat SSE stream from. See
@@ -959,7 +663,7 @@ index 5c958598..42110216 100644
  func (s *Server) handleMascotActivity(w http.ResponseWriter, r *http.Request) {
  	if s.fullBridge == nil {
  		http.Error(w, "not available", http.StatusMethodNotAllowed)
-@@ -15,5 +30,28 @@ func (s *Server) handleMascotActivity(w http.ResponseWriter, r *http.Request) {
+@@ -15,5 +31,28 @@ func (s *Server) handleMascotActivity(w http.ResponseWriter, r *http.Request) {
  		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
  		return
  	}
@@ -989,83 +693,6 @@ index 5c958598..42110216 100644
 +		}
 +	}
  }
-diff --git a/internal/webserver/handlers_activity_test.go b/internal/webserver/handlers_activity_test.go
-index a4194585..54f462e9 100644
---- a/internal/webserver/handlers_activity_test.go
-+++ b/internal/webserver/handlers_activity_test.go
-@@ -1,10 +1,15 @@
- package webserver
- 
- import (
-+	"bufio"
-+	"context"
- 	"encoding/json"
- 	"net/http"
- 	"net/http/httptest"
-+	"slices"
-+	"strings"
- 	"testing"
-+	"time"
- 
- 	"memo/internal/models"
- )
-@@ -33,6 +38,56 @@ func TestHandleMascotActivity(t *testing.T) {
- 	}
- }
- 
-+// watchingBridge hands out one status after the other; each is replaced as soon
-+// as somebody watches it, the last one stays.
-+type watchingBridge struct {
-+	swarmStubBridge
-+	states []models.ActivityState
-+}
-+
-+func (b *watchingBridge) WatchActivity() (models.ActivityStatus, <-chan struct{}) {
-+	changed := make(chan struct{})
-+	st := models.ActivityStatus{State: b.states[0]}
-+	if len(b.states) > 1 {
-+		b.states = b.states[1:]
-+		close(changed)
-+	}
-+	return st, changed
-+}
-+
-+func TestHandleMascotActivity_Stream(t *testing.T) {
-+	b := &watchingBridge{states: []models.ActivityState{models.ActivityIdle, models.ActivityTool, models.ActivityWaiting}}
-+	srv := httptest.NewServer(http.HandlerFunc((&Server{fullBridge: b}).handleMascotActivity))
-+	defer srv.Close()
-+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-+	defer cancel()
-+	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/?stream=1", nil)
-+	res, err := http.DefaultClient.Do(req)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	defer res.Body.Close()
-+	if ct := res.Header.Get("Content-Type"); ct != "text/event-stream" {
-+		t.Errorf("Content-Type = %q", ct)
-+	}
-+	var got []models.ActivityState
-+	lines := bufio.NewScanner(res.Body)
-+	for len(got) < 3 && lines.Scan() {
-+		data, ok := strings.CutPrefix(lines.Text(), "data: ")
-+		if !ok {
-+			continue
-+		}
-+		var st models.ActivityStatus
-+		if err := json.Unmarshal([]byte(data), &st); err != nil {
-+			t.Fatal(err)
-+		}
-+		got = append(got, st.State)
-+	}
-+	if want := []models.ActivityState{models.ActivityIdle, models.ActivityTool, models.ActivityWaiting}; !slices.Equal(got, want) {
-+		t.Errorf("stream = %v, want %v", got, want)
-+	}
-+}
-+
- func TestHandleMascotActivity_RejectsNonGet(t *testing.T) {
- 	s := &Server{fullBridge: &swarmStubBridge{}}
- 	req := httptest.NewRequest(http.MethodPost, "/api/mascot/activity", nil)
 diff --git a/internal/webserver/server.go b/internal/webserver/server.go
 index 338d201c..4f883b4d 100644
 --- a/internal/webserver/server.go

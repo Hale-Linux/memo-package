@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 12:03:34 +0300
+Subject: [PATCH] fix(agent): name every tool in the permission window, in both
+ languages
+
+Fourteen tools showed their internal id, such as change_directory, and the sentence about the new folder was English only.
+---
+ internal/agent/tools/changedir_test.go | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/internal/agent/tools/changedir_test.go b/internal/agent/tools/changedir_test.go
+index ad38c94e..2ac93d84 100644
+--- a/internal/agent/tools/changedir_test.go
++++ b/internal/agent/tools/changedir_test.go
+@@ -241,7 +241,7 @@ func TestChangeDirectory_CreateIfMissing(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatalf("ChangeDirectoryPreview() error = %v", err)
+ 	}
+-	if !strings.Contains(preview, "Create and switch working directory to:") {
++	if !strings.Contains(preview, "Creates this folder") {
+ 		t.Errorf("unexpected preview %q", preview)
+ 	}
+ 	if _, err := ChangeDirectory(ctx, args, base, nil); err != nil {

@@ -1,0 +1,392 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:00:51 +0300
+Subject: [PATCH] feat(desktop): steps and a live activity for a desktop that
+ shows Memo's work
+
+A desktop that shows what Memo is doing needed three things that were not there:
+
+- Every tool event of a chat stream now carries "step": an id that stays the
+  same from the first event of a call to its last (also while the same approval
+  is asked for again), its state (working, waiting, done, failed, refused) and,
+  once Memo has read the result, one sentence about what it found.
+- /api/mascot/activity knows "waiting" (the person has to answer), names the
+  action of a system tool, never falls back to idle in the middle of a turn, and
+  with ?stream=1 stays open and reports every change at once instead of being
+  polled.
+- POST /api/chats/new takes {"activate": false}: a question asked outside the
+  window gets its own chat without changing what the window shows.
+
+All of it is additive; the existing fields and events are as they were.
+---
+ internal/agent/step_test.go                  | 120 +++++++++++++++++++
+ internal/app/activity_relay_test.go          |  31 ++++-
+ internal/app/activity_test.go                |  70 ++++++++++-
+ internal/webserver/handlers_activity_test.go |  58 +++++++++
+ 4 files changed, 271 insertions(+), 8 deletions(-)
+ create mode 100644 internal/agent/step_test.go
+
+diff --git a/internal/agent/step_test.go b/internal/agent/step_test.go
+new file mode 100644
+index 00000000..eae777aa
+--- /dev/null
++++ b/internal/agent/step_test.go
+@@ -0,0 +1,120 @@
++package agent
++
++import (
++	"encoding/json"
++	"strings"
++	"testing"
++)
++
++func stepsOf(evs ...AgentEvent) []*Step {
++	t := &stepTracker{}
++	var out []*Step
++	for _, ev := range evs {
++		out = append(out, t.mark(ev).Step)
++	}
++	return out
++}
++
++const (
++	logsArgs  = `{"action":"logs","unit":"NetworkManager.service"}`
++	startArgs = `{"action":"start","unit":"cups.service"}`
++)
++
++func call(kind AgentEventType, tool, args, result string) AgentEvent {
++	return AgentEvent{Type: kind, ToolName: tool, Args: json.RawMessage(args), Result: result}
++}
++
++func TestSteps_FindingsComeWithTheNarration(t *testing.T) {
++	got := stepsOf(
++		AgentEvent{Type: EventNarration, Content: "Önce kayıtlara bakıyorum."},
++		call(EventToolExecuting, LoadToolsName, `{"groups":["os"]}`, ""),
++		call(EventToolResult, LoadToolsName, `{"groups":["os"]}`, "Loaded os"),
++		call(EventToolExecuting, "sys_systemd_manage", logsArgs, ""),
++		call(EventToolResult, "sys_systemd_manage", logsArgs, `{"status":"ok","output":"…"}`),
++		AgentEvent{Type: EventNarration, Content: "Akşamdan beri **7 kez** kopmuş. Şimdi sinyale bakıyorum."},
++		call(EventToolExecuting, "run_command", `{"command":"iw dev"}`, ""),
++		AgentEvent{Type: EventToolError, ToolName: "run_command", Error: "timeout"},
++		AgentEvent{Type: EventFinalResponse, Content: "Bitti."},
++	)
++	for _, i := range []int{0, 1, 2, 8} {
++		if got[i] != nil {
++			t.Errorf("event %d has a step: %+v", i, got[i])
++		}
++	}
++	if got[3] == nil || got[3].State != StepWorking || got[4].State != StepDone || got[4].ID != got[3].ID {
++		t.Fatalf("first call: %+v %+v", got[3], got[4])
++	}
++	if f := got[5]; f == nil || f.ID != got[3].ID || f.State != StepDone || f.Found != "Akşamdan beri 7 kez kopmuş." {
++		t.Errorf("finding = %+v", f)
++	}
++	if got[6].ID == got[3].ID || got[7].ID != got[6].ID || got[7].State != StepFailed {
++		t.Errorf("second call: %+v %+v", got[6], got[7])
++	}
++}
++
++// A request that waits for approval is sent again with the same arguments. For
++// the person this is one step, and it keeps waiting while the second call runs.
++func TestSteps_ApprovalIsOneStep(t *testing.T) {
++	got := stepsOf(
++		call(EventToolExecuting, "sys_systemd_manage", startArgs, ""),
++		call(EventToolResult, "sys_systemd_manage", startArgs, `{"status":"pending_approval"}`),
++		AgentEvent{Type: EventNarration, Content: "Onaylaman için Ctrl+Alt+Shift+Esc'e bas."},
++		call(EventToolExecuting, "sys_systemd_manage", `{"unit":"cups.service","action":"start"}`, ""),
++		call(EventToolResult, "sys_systemd_manage", startArgs, `{"status":"running"}`),
++		call(EventToolExecuting, "sys_systemd_manage", startArgs, ""),
++		call(EventToolResult, "sys_systemd_manage", startArgs, `{"status":"ok"}`),
++		call(EventToolExecuting, "sys_systemd_manage", startArgs, ""),
++		call(EventToolResult, "sys_systemd_manage", startArgs, `{"status":"denied"}`),
++	)
++	want := []StepState{StepWorking, StepWaiting, "", StepWaiting, StepWorking, StepWorking, StepDone, StepWorking, StepRefused}
++	for i, w := range want {
++		switch {
++		case w == "":
++			if got[i] != nil {
++				t.Errorf("event %d: a request to approve is not a finding: %+v", i, got[i])
++			}
++		case got[i] == nil || got[i].State != w:
++			t.Errorf("event %d: %+v, want %s", i, got[i], w)
++		case i < 7 && got[i].ID != got[0].ID, i >= 7 && got[i].ID == got[0].ID:
++			t.Errorf("event %d belongs to the wrong step", i)
++		}
++	}
++}
++
++func TestSteps_AskedInTheChat(t *testing.T) {
++	got := stepsOf(
++		AgentEvent{Type: EventToolError, ToolName: "write_file", Error: "not loaded"},
++		call(EventPermissionRequest, "run_command", `{"command":"ls"}`, ""),
++		call(EventToolExecuting, "run_command", `{"command":"ls"}`, ""),
++		call(EventToolResult, "run_command", `{"command":"ls"}`, "a b"),
++		call(EventPermissionRequest, "run_command", `{"command":"rm x"}`, ""),
++		call(EventPermissionDenied, "run_command", `{"command":"rm x"}`, ""),
++	)
++	if got[0] != nil {
++		t.Errorf("a call that never began has a step: %+v", got[0])
++	}
++	for i, w := range []StepState{StepWaiting, StepWorking, StepDone, StepWaiting, StepRefused} {
++		if got[i+1] == nil || got[i+1].State != w {
++			t.Errorf("event %d: %+v, want %s", i+1, got[i+1], w)
++		}
++	}
++	if got[1].ID != got[3].ID || got[4].ID == got[1].ID || got[5].ID != got[4].ID {
++		t.Error("the events of one call do not share one id")
++	}
++}
++
++func TestFirstSentence(t *testing.T) {
++	for in, want := range map[string]string{
++		"NetworkManager.service 2.1 sürümünde. İkinci cümle.": "NetworkManager.service 2.1 sürümünde.",
++		"- `cups` kapalı!\nSonra başka satır.":                "cups kapalı!",
++		"  Kanal boş, 5. kanal da öyle  ":                     "Kanal boş, 5. kanal da öyle",
++		"":                                                    "",
++	} {
++		if got := firstSentence(in); got != want {
++			t.Errorf("firstSentence(%q) = %q, want %q", in, got, want)
++		}
++	}
++	if got := []rune(firstSentence(strings.Repeat("ş", 500))); len(got) != maxFound {
++		t.Errorf("a long remark has %d characters", len(got))
++	}
++}
+diff --git a/internal/app/activity_relay_test.go b/internal/app/activity_relay_test.go
+index 0e03d1ce..a850aae4 100644
+--- a/internal/app/activity_relay_test.go
++++ b/internal/app/activity_relay_test.go
+@@ -7,10 +7,12 @@ import (
+ 	"memo/internal/models"
+ )
+ 
++import "context"
++
+ func TestActivityRelay_ContentReportsGenerating(t *testing.T) {
+ 	resetActivity(t)
+ 	in := make(chan api.StreamChunk, 4)
+-	out := activityRelay(in)
++	out := activityRelay(context.Background(), in, func() {})
+ 
+ 	in <- api.StreamChunk{Content: "merhaba"}
+ 	<-out
+@@ -26,7 +28,7 @@ func TestActivityRelay_ContentReportsGenerating(t *testing.T) {
+ func TestActivityRelay_DoneChunkReportsActivityDone(t *testing.T) {
+ 	resetActivity(t)
+ 	in := make(chan api.StreamChunk, 4)
+-	out := activityRelay(in)
++	out := activityRelay(context.Background(), in, func() {})
+ 
+ 	in <- api.StreamChunk{Content: "merhaba"}
+ 	<-out
+@@ -43,7 +45,7 @@ func TestActivityRelay_DoneChunkReportsActivityDone(t *testing.T) {
+ func TestActivityRelay_PassesChunksThroughUnchanged(t *testing.T) {
+ 	resetActivity(t)
+ 	in := make(chan api.StreamChunk, 4)
+-	out := activityRelay(in)
++	out := activityRelay(context.Background(), in, func() {})
+ 
+ 	in <- api.StreamChunk{Content: "hello"}
+ 	in <- api.StreamChunk{Content: " world"}
+@@ -62,7 +64,7 @@ func TestActivityRelay_PassesChunksThroughUnchanged(t *testing.T) {
+ func TestActivityRelay_DoesNotReArmWithinReArmWindow(t *testing.T) {
+ 	resetActivity(t)
+ 	in := make(chan api.StreamChunk, 4)
+-	out := activityRelay(in)
++	out := activityRelay(context.Background(), in, func() {})
+ 
+ 	in <- api.StreamChunk{Content: "a"}
+ 	<-out
+@@ -78,3 +80,24 @@ func TestActivityRelay_DoesNotReArmWithinReArmWindow(t *testing.T) {
+ 	close(in)
+ 	<-out
+ }
++
++func TestActivityRelay_ErrorsAreNotDoneAndEventsAreNotAnswers(t *testing.T) {
++	resetActivity(t)
++	end := beginTurn()
++	in := make(chan api.StreamChunk, 2)
++	out := activityRelay(context.Background(), in, end)
++
++	in <- api.StreamChunk{Content: `{"type":"tool_executing"}`, FinishReason: "agent_event"}
++	<-out
++	if got := (&App{}).GetActivityStatus().State; got != models.ActivityThinking {
++		t.Errorf("an agent event counted as the answer: %q", got)
++	}
++	in <- api.StreamChunk{Error: "no connection", Done: true}
++	<-out
++	close(in)
++	for range out {
++	}
++	if got := (&App{}).GetActivityStatus().State; got != models.ActivityIdle {
++		t.Errorf("after an error: %q, want idle", got)
++	}
++}
+diff --git a/internal/app/activity_test.go b/internal/app/activity_test.go
+index 388197d8..131c9e67 100644
+--- a/internal/app/activity_test.go
++++ b/internal/app/activity_test.go
+@@ -10,6 +10,8 @@ import (
+ 	"memo/internal/models"
+ )
+ 
++import "encoding/json"
++
+ // resetActivity restores the tracker to its zero state and the real
+ // wireGlobalActivityHook wiring, so each test starts clean regardless of
+ // what a previous test (or NewApp, called by other packages' tests in the
+@@ -17,10 +19,8 @@ import (
+ func resetActivity(t *testing.T) *App {
+ 	t.Helper()
+ 	globalActivity.mu.Lock()
+-	globalActivity.state = models.ActivityIdle
+-	globalActivity.toolName = ""
+-	globalActivity.since = time.Now()
+-	globalActivity.gen++
++	globalActivity.turns = 0
++	globalActivity.setLocked(models.ActivityStatus{State: models.ActivityIdle})
+ 	globalActivity.mu.Unlock()
+ 	lastLiveModeSpeaking.Store(0)
+ 	wireGlobalActivityHook()
+@@ -199,3 +199,65 @@ func TestSetActivity_NewerEventCancelsStaleAutoIdle(t *testing.T) {
+ 		t.Errorf("State = %q, want writing (stale timer must not have reset it)", got)
+ 	}
+ }
++
++// Inside a turn a long silence is a slow model or a slow tool. The state stays
++// until the turn says that it is over.
++func TestTurn_KeepsTheStateUntilItEnds(t *testing.T) {
++	a := resetActivity(t)
++	original := activityIdleTimeout
++	activityIdleTimeout = 10 * time.Millisecond
++	defer func() { activityIdleTimeout = original }()
++
++	end := beginTurn()
++	if got := a.GetActivityStatus().State; got != models.ActivityThinking {
++		t.Fatalf("at the start: %q, want thinking", got)
++	}
++	args := json.RawMessage(`{"action":"logs","unit":"NetworkManager.service"}`)
++	agent.GlobalActivityHook(agent.AgentEvent{Type: agent.EventToolExecuting, ToolName: "sys_systemd_manage", Args: args})
++	time.Sleep(40 * time.Millisecond)
++	if got := a.GetActivityStatus(); got.State != models.ActivityTool || got.Action != "logs" {
++		t.Errorf("a slow tool: %+v, want tool with its action", got)
++	}
++	agent.GlobalActivityHook(agent.AgentEvent{Type: agent.EventToolError, ToolName: "sys_systemd_manage"})
++	if got := a.GetActivityStatus().State; got != models.ActivityGenerating {
++		t.Errorf("after a tool error inside a turn: %q, want generating", got)
++	}
++	end()
++	end()
++	if got := a.GetActivityStatus().State; got != models.ActivityIdle {
++		t.Errorf("after the turn: %q, want idle", got)
++	}
++}
++
++func TestActivity_WaitingForThePerson(t *testing.T) {
++	a := resetActivity(t)
++	hook := agent.GlobalActivityHook
++	hook(agent.AgentEvent{Type: agent.EventPermissionRequest, ToolName: "run_command"})
++	if got := a.GetActivityStatus().State; got != models.ActivityWaiting {
++		t.Errorf("asked in the chat: %q, want waiting", got)
++	}
++	hook(agent.AgentEvent{Type: agent.EventToolExecuting, ToolName: "run_command", Step: &agent.Step{State: agent.StepWorking}})
++	if got := a.GetActivityStatus().State; got != models.ActivityTool {
++		t.Errorf("allowed: %q, want tool", got)
++	}
++	hook(agent.AgentEvent{Type: agent.EventToolResult, ToolName: "sys_systemd_manage", Step: &agent.Step{State: agent.StepWaiting}})
++	if got := a.GetActivityStatus().State; got != models.ActivityWaiting {
++		t.Errorf("asked on the approval screen: %q, want waiting", got)
++	}
++}
++
++func TestWatchActivity_WakesOnChange(t *testing.T) {
++	a := resetActivity(t)
++	_, changed := a.WatchActivity()
++	select {
++	case <-changed:
++		t.Fatal("woken without a change")
++	default:
++	}
++	setActivity(models.ActivityThinking, "")
++	select {
++	case <-changed:
++	case <-time.After(time.Second):
++		t.Fatal("a change went unnoticed")
++	}
++}
+diff --git a/internal/webserver/handlers_activity_test.go b/internal/webserver/handlers_activity_test.go
+index a4194585..01bdf5a1 100644
+--- a/internal/webserver/handlers_activity_test.go
++++ b/internal/webserver/handlers_activity_test.go
+@@ -9,6 +9,14 @@ import (
+ 	"memo/internal/models"
+ )
+ 
++import (
++	"bufio"
++	"context"
++	"slices"
++	"strings"
++	"time"
++)
++
+ func TestHandleMascotActivity(t *testing.T) {
+ 	bridge := &swarmStubBridge{
+ 		getActivityStatus: func() models.ActivityStatus {
+@@ -33,6 +41,56 @@ func TestHandleMascotActivity(t *testing.T) {
+ 	}
+ }
+ 
++// watchingBridge hands out one status after the other; each is replaced as soon
++// as somebody watches it, the last one stays.
++type watchingBridge struct {
++	swarmStubBridge
++	states []models.ActivityState
++}
++
++func (b *watchingBridge) WatchActivity() (models.ActivityStatus, <-chan struct{}) {
++	changed := make(chan struct{})
++	st := models.ActivityStatus{State: b.states[0]}
++	if len(b.states) > 1 {
++		b.states = b.states[1:]
++		close(changed)
++	}
++	return st, changed
++}
++
++func TestHandleMascotActivity_Stream(t *testing.T) {
++	b := &watchingBridge{states: []models.ActivityState{models.ActivityIdle, models.ActivityTool, models.ActivityWaiting}}
++	srv := httptest.NewServer(http.HandlerFunc((&Server{fullBridge: b}).handleMascotActivity))
++	defer srv.Close()
++	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
++	defer cancel()
++	req, _ := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL+"/?stream=1", nil)
++	res, err := http.DefaultClient.Do(req)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer res.Body.Close()
++	if ct := res.Header.Get("Content-Type"); ct != "text/event-stream" {
++		t.Errorf("Content-Type = %q", ct)
++	}
++	var got []models.ActivityState
++	lines := bufio.NewScanner(res.Body)
++	for len(got) < 3 && lines.Scan() {
++		data, ok := strings.CutPrefix(lines.Text(), "data: ")
++		if !ok {
++			continue
++		}
++		var st models.ActivityStatus
++		if err := json.Unmarshal([]byte(data), &st); err != nil {
++			t.Fatal(err)
++		}
++		got = append(got, st.State)
++	}
++	if want := []models.ActivityState{models.ActivityIdle, models.ActivityTool, models.ActivityWaiting}; !slices.Equal(got, want) {
++		t.Errorf("stream = %v, want %v", got, want)
++	}
++}
++
+ func TestHandleMascotActivity_RejectsNonGet(t *testing.T) {
+ 	s := &Server{fullBridge: &swarmStubBridge{}}
+ 	req := httptest.NewRequest(http.MethodPost, "/api/mascot/activity", nil)

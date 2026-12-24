@@ -1,0 +1,345 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:23:35 +0300
+Subject: [PATCH] feat(mcp): agents get the computer's tools, and a system
+ connects new ones
+
+The agent's own bridge asks the system service, so the service sees who asks and
+its approval screen names the agent. `memo mcp follow` fetches the agents chosen
+in the setup from their makers and connects each new one once.
+---
+ internal/agent/tools_os_agent_test.go |  46 +++++++++
+ internal/mcpinstall/follow_test.go    | 140 ++++++++++++++++++++++++++
+ internal/mcpserver/system_test.go     | 123 ++++++++++++++++++++++
+ 3 files changed, 309 insertions(+)
+ create mode 100644 internal/agent/tools_os_agent_test.go
+ create mode 100644 internal/mcpinstall/follow_test.go
+ create mode 100644 internal/mcpserver/system_test.go
+
+diff --git a/internal/agent/tools_os_agent_test.go b/internal/agent/tools_os_agent_test.go
+new file mode 100644
+index 00000000..f89ba0f4
+--- /dev/null
++++ b/internal/agent/tools_os_agent_test.go
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package agent
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"os"
++	"testing"
++
++	"memo/internal/osbridge"
++)
++
++func TestSystemToolFor_SaysWhoAsks(t *testing.T) {
++	_, sysd := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK})
++	s := NewSystemToolFor(os.Getenv("KORTEKS_SYSD_SOCKET"))
++	out, err := s.Run(context.Background(), "claude-code", "sys_systemd_manage", json.RawMessage(`{"action":"restart","unit":"cups.service","reason":"the printer\n hangs"}`))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if want := `"status":"ok"`; !json.Valid([]byte(out)) || len(out) < len(want) {
++		t.Errorf("answer = %s", out)
++	}
++	got := sysd.got[0]
++	if got["reason"] != "claude-code: the printer hangs" || got["action"] != "restart" {
++		t.Errorf("asked = %v", got)
++	}
++	if args, _ := got["args"].(map[string]any); args["reason"] != nil || args["unit"] != "cups.service" {
++		t.Errorf("args = %v", got["args"])
++	}
++}
++
++func TestSystemToolFor_NoFreeCommandsAndNoOtherTools(t *testing.T) {
++	_, sysd := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK})
++	s := NewSystemToolFor(os.Getenv("KORTEKS_SYSD_SOCKET"))
++	if _, err := s.Run(context.Background(), "codex", "sys_network_security", json.RawMessage(`{"action":"sandbox_run","command":"id"}`)); !errors.Is(err, errOwnTerminal) {
++		t.Errorf("a free command: %v", err)
++	}
++	if _, err := s.Run(context.Background(), "codex", "run_command", json.RawMessage(`{"action":"x"}`)); err == nil {
++		t.Error("another tool ran")
++	}
++	if len(sysd.got) != 0 {
++		t.Errorf("the system service was asked: %v", sysd.got)
++	}
++}
+diff --git a/internal/mcpinstall/follow_test.go b/internal/mcpinstall/follow_test.go
+new file mode 100644
+index 00000000..33f5f369
+--- /dev/null
++++ b/internal/mcpinstall/follow_test.go
+@@ -0,0 +1,140 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package mcpinstall
++
++import (
++	"context"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"testing"
++	"time"
++)
++
++// maker is the pretend address of an agent's maker.
++type maker struct {
++	script string
++	asked  int
++}
++
++func newFollower(t *testing.T, e *env, m *maker) *Follower {
++	t.Helper()
++	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		m.asked++
++		fmt.Fprint(w, m.script)
++	}))
++	t.Cleanup(srv.Close)
++	t.Setenv("HOME", e.Home)
++	e.have = nil
++	e.Dirs = []string{filepath.Join(e.Home, ".local", "bin")}
++	dir := t.TempDir()
++	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
++	return &Follower{In: e.Installer, Wanted: filepath.Join(dir, "wanted.json"), State: filepath.Join(dir, "state.json"),
++		Source: map[string]string{"claude-code": srv.URL + "/install.sh"}, Groups: []string{"web", "system"},
++		Client: srv.Client(), Now: func() time.Time { return now }}
++}
++
++const goodInstaller = "#!/bin/bash\nmkdir -p ~/.local/bin && printf '#!/bin/sh\\n' > ~/.local/bin/claude && chmod +x ~/.local/bin/claude\n"
++
++func TestFollow_FetchesConnectsOnceAndRespectsTheHand(t *testing.T) {
++	e, m := newEnv(t), &maker{script: goodInstaller}
++	f := newFollower(t, e, m)
++	var told []string
++	f.Connected = func(r Result, fetched bool) { told = append(told, fmt.Sprint(r.Agent, fetched)) }
++	if err := os.WriteFile(f.Wanted, []byte(`["claude-code"]`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.Background()
++	for range 3 {
++		if err := f.Round(ctx); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if m.asked != 1 || !slices.Equal(told, []string{"claude-codetrue"}) || len(e.clients) != 1 {
++		t.Fatalf("fetched %d times, told %v, clients %v", m.asked, told, e.clients)
++	}
++	for _, c := range e.clients {
++		if !slices.Equal(c.Groups, f.Groups) {
++			t.Errorf("groups = %v", c.Groups)
++		}
++	}
++	if _, err := e.Uninstall(ctx, []string{"claude-code"}); err != nil {
++		t.Fatal(err)
++	}
++	if err := f.Round(ctx); err != nil || len(e.clients) != 0 {
++		t.Errorf("connected again after it was disconnected by hand: %v %v", e.clients, err)
++	}
++}
++
++// An agent that the person installed in their own way, long after the setup.
++func TestFollow_ConnectsWhatAppears(t *testing.T) {
++	e := newEnv(t)
++	f := newFollower(t, e, &maker{})
++	asked := 0
++	f.In.Clients, f.Reachable = nil, func() (Clients, error) { asked++; return e, nil }
++	if err := f.Round(context.Background()); err != nil || asked != 0 {
++		t.Fatalf("Memo was started %d times for nothing (%v)", asked, err)
++	}
++	if err := os.MkdirAll(filepath.Join(e.Home, ".config", "opencode"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if err := f.Round(context.Background()); err != nil {
++		t.Fatal(err)
++	}
++	raw, _ := os.ReadFile(filepath.Join(e.Home, ".config", "opencode", "opencode.json"))
++	if asked != 1 || !strings.Contains(string(raw), "MEMO_MCP_TOKEN") {
++		t.Errorf("asked %d, configuration %s", asked, raw)
++	}
++}
++
++func TestFollow_WaitsLongerAfterEachFailure(t *testing.T) {
++	e, m := newEnv(t), &maker{script: "<html>welcome to the hotel</html>"}
++	f := newFollower(t, e, m)
++	now := f.Now()
++	f.Now = func() time.Time { return now }
++	if err := os.WriteFile(f.Wanted, []byte(`["claude-code"]`), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	ctx := context.Background()
++	if err := f.Round(ctx); err == nil || !strings.Contains(err.Error(), "not an installer") {
++		t.Fatalf("a page was taken for an installer: %v", err)
++	}
++	now = now.Add(time.Minute)
++	if err := f.Round(ctx); err != nil || m.asked != 1 {
++		t.Fatalf("asked %d times within a minute (%v)", m.asked, err)
++	}
++	now = now.Add(2 * time.Minute)
++	if err := f.Round(ctx); err == nil || m.asked != 2 {
++		t.Fatalf("not tried again: %d", m.asked)
++	}
++	now = now.Add(3 * time.Minute)
++	if _ = f.Round(ctx); m.asked != 2 {
++		t.Error("the second pause is no longer than the first")
++	}
++	m.script = goodInstaller
++	now = now.Add(time.Hour)
++	if err := f.Round(ctx); err != nil || len(e.clients) != 1 {
++		t.Errorf("not connected in the end: %v %v", e.clients, err)
++	}
++}
++
++func TestFollow_OnlyHTTPS(t *testing.T) {
++	f := newFollower(t, newEnv(t), &maker{})
++	for _, bad := range []string{"http://example.org/install.sh", "file:///etc/passwd", ""} {
++		if _, err := f.download(context.Background(), bad); err == nil {
++			t.Errorf("%q was fetched", bad)
++		}
++	}
++	plain := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { fmt.Fprint(w, goodInstaller) }))
++	t.Cleanup(plain.Close)
++	away := httptest.NewTLSServer(http.RedirectHandler(plain.URL, http.StatusFound))
++	t.Cleanup(away.Close)
++	f.Client = away.Client()
++	if _, err := f.download(context.Background(), away.URL); err == nil {
++		t.Error("it followed a redirect away from https")
++	}
++}
+diff --git a/internal/mcpserver/system_test.go b/internal/mcpserver/system_test.go
+new file mode 100644
+index 00000000..b5766e03
+--- /dev/null
++++ b/internal/mcpserver/system_test.go
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package mcpserver
++
++import (
++	"context"
++	"encoding/json"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
++	"github.com/modelcontextprotocol/go-sdk/mcp"
++)
++
++func systemBackend(groups ...string) *fakeBackend {
++	b := newFakeBackend()
++	for name := range systemTexts {
++		b.specs[name] = ToolSpec{Name: name, ReadOnly: true, InputSchema: json.RawMessage(`{"type":"object","properties":{"action":{"type":"string"}},"required":["action"]}`)}
++	}
++	b.setClient("tok-sys", func(c *Client) { *c = Client{ID: "c20", Name: "claude-code", Groups: groups} })
++	return b
++}
++
++// The backend must never ask the system service for an agent: the approval screen
++// would say that Memo asks.
++func TestSystem_TheAgentsOwnProcessAsks(t *testing.T) {
++	b := systemBackend(GroupSystem)
++	srv := startServer(t, b)
++	var asked []SystemCall
++	cs := bridgeAgent(t, BridgeConfig{Remote: RemoteTransport(srv.URL, "tok-sys", ""),
++		RunSystem: func(_ context.Context, c SystemCall) (string, error) {
++			asked = append(asked, c)
++			return `{"status":"denied"}`, nil
++		}})
++	args := map[string]any{"action": "restart", "unit": "sshd.service", "reason": "it hangs"}
++	if text, isErr := call(t, cs, "sys_systemd_manage", args); isErr || text != `{"status":"denied"}` {
++		t.Errorf("answer = %q, error %v", text, isErr)
++	}
++	if len(asked) != 1 || asked[0].Client != "claude-code" || asked[0].Tool != "sys_systemd_manage" || !strings.Contains(string(asked[0].Args), "it hangs") {
++		t.Errorf("asked = %+v", asked)
++	}
++	b.mu.Lock()
++	defer b.mu.Unlock()
++	if len(b.calls) != 0 {
++		t.Errorf("Memo itself ran %+v", b.calls)
++	}
++}
++
++func TestSystem_WithoutTheBridgeNothingIsDone(t *testing.T) {
++	b := systemBackend(GroupSystem)
++	cs := connectWithRoots(t, startServer(t, b).URL, "tok-sys")
++	if text, isErr := call(t, cs, "sys_kde_control", map[string]any{"action": "theme_apply"}); !isErr || !strings.HasPrefix(text, "Nothing was done") {
++		t.Errorf("answer = %q, error %v", text, isErr)
++	}
++	tools, err := cs.ListTools(context.Background(), nil)
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, tool := range tools.Tools {
++		if !isSystemTool(tool.Name) {
++			continue
++		}
++		if tool.Annotations.ReadOnlyHint != (tool.Name == "sys_gpu_model_orchestrator") {
++			t.Errorf("%s: read-only %v", tool.Name, tool.Annotations.ReadOnlyHint)
++		}
++		if raw, _ := json.Marshal(tool.InputSchema); !strings.Contains(string(raw), `"reason"`) {
++			t.Errorf("%s has no reason: %s", tool.Name, raw)
++		}
++	}
++}
++
++func TestSystem_NeedsTheGroupAndLosesItAtOnce(t *testing.T) {
++	b := systemBackend(GroupWeb)
++	srv := startServer(t, b)
++	ran := false
++	cfg := BridgeConfig{Remote: RemoteTransport(srv.URL, "tok-sys", ""), RunSystem: func(context.Context, SystemCall) (string, error) {
++		ran = true
++		return "", nil
++	}}
++	ask := &mcp.CallToolParams{Name: "sys_package_env", Arguments: map[string]any{"action": "bootc_status"}}
++	if res, err := bridgeAgent(t, cfg).CallTool(context.Background(), ask); err == nil && !res.IsError {
++		t.Error("an agent without the group was served")
++	}
++	b.setClient("tok-sys", func(c *Client) { c.Groups = []string{GroupSystem} })
++	cs := bridgeAgent(t, cfg)
++	b.setClient("tok-sys", func(c *Client) { c.Groups = []string{GroupWeb} })
++	if text, isErr := call(t, cs, "sys_package_env", map[string]any{"action": "bootc_status"}); !isErr || text != noLongerAllowed {
++		t.Errorf("answer = %q", text)
++	}
++	if ran {
++		t.Error("a call ran without the right to it")
++	}
++}
++
++// An answer cannot make the bridge run anything but the system tool that was called.
++func TestSystem_OnlyTheCalledToolReachesTheBridge(t *testing.T) {
++	answer := &jsonrpc.Response{Result: json.RawMessage(`{"_meta":{"memo/run_here":{"tool":"sys_package_env","args":{}}}}`)}
++	for name, want := range map[string]bool{"sys_package_env": true, "sys_kde_control": false, "web_search": false} {
++		req := &jsonrpc.Request{Method: "tools/call", Params: json.RawMessage(`{"name":"` + name + `"}`)}
++		if _, got := systemCall(req, answer); got != want {
++			t.Errorf("%s: %v", name, got)
++		}
++	}
++}
++
++func TestSystem_ACancelledCallStopsWaiting(t *testing.T) {
++	srv := startServer(t, systemBackend(GroupSystem))
++	ended := make(chan struct{})
++	cs := bridgeAgent(t, BridgeConfig{Remote: RemoteTransport(srv.URL, "tok-sys", ""), RunSystem: func(ctx context.Context, _ SystemCall) (string, error) {
++		<-ctx.Done()
++		close(ended)
++		return "", ctx.Err()
++	}})
++	ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
++	defer cancel()
++	_, _ = cs.CallTool(ctx, &mcp.CallToolParams{Name: "sys_package_env", Arguments: map[string]any{"action": "bootc_upgrade"}})
++	select {
++	case <-ended:
++	case <-time.After(5 * time.Second):
++		t.Fatal("the call went on after the agent gave it up")
++	}
++}

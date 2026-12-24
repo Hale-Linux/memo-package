@@ -1,0 +1,3368 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:33:25 +0300
+Subject: [PATCH] feat(assistants): talk to Claude, Codex and OpenCode with
+ Memo's tools at hand
+
+The person chooses who answers a chat. Whether an assistant can be used is read
+from files, each answer gets a connection to Memo of its own, and its steps and
+questions come in the same events as Memo's.
+---
+ cli_mcp.go                                    |   7 +-
+ cli_mcp_follow.go                             |  25 +-
+ cli_system.go                                 |  11 +-
+ frontend/lib/core/api_client.dart             |  10 +
+ frontend/lib/core/desktop_link.dart           |   6 +
+ frontend/lib/core/l10n_system.dart            |  18 +
+ frontend/lib/models/assistant.dart            |  14 +
+ frontend/lib/screens/app_shell.dart           |   8 +
+ .../widgets/assistants/assistant_dialog.dart  | 152 +++++++
+ internal/agent/ask_for_client.go              |  27 ++
+ internal/agent/step.go                        |  10 +-
+ internal/agent/tools_os_agent.go              |   5 +-
+ internal/agentcli/claude_code.go              | 179 ++++----
+ internal/agentcli/codex.go                    | 213 ++++-----
+ internal/agentcli/opencode.go                 | 180 ++++++++
+ internal/agentcli/run.go                      | 195 +++++++++
+ internal/api/types.go                         |   1 +
+ internal/app/activity.go                      |  83 ++--
+ internal/app/app.go                           |   6 +
+ internal/app/assistant_runs.go                | 406 ++++++++++++++++++
+ internal/app/assistants.go                    | 310 +++++++++++++
+ internal/app/assistants_signin.go             |  60 +++
+ internal/app/attachments.go                   |  34 +-
+ internal/app/auto_route.go                    |   2 +-
+ internal/app/cli_status.go                    |   2 +
+ internal/app/cli_stream.go                    | 128 +++---
+ internal/app/mcp.go                           |   9 +
+ internal/app/providers.go                     |   3 +-
+ internal/app/subs.go                          |  10 +-
+ internal/app/subs_claude.go                   |  45 +-
+ internal/bysystem/service.go                  |  13 +
+ internal/mcpinstall/follow.go                 |  13 +
+ internal/mcpinstall/install.go                |  13 +
+ internal/mcpserver/actions.go                 |  19 +-
+ internal/mcpserver/mcpserver.go               |   7 +-
+ internal/mcpserver/system.go                  |   5 +-
+ internal/models/activity.go                   |   7 +
+ internal/provider/provider.go                 |  61 ++-
+ internal/sessions/sessions.go                 |   5 +
+ internal/webserver/handlers_assistants.go     |  56 +++
+ internal/webserver/server.go                  |  11 +
+ 41 files changed, 2042 insertions(+), 327 deletions(-)
+ create mode 100644 frontend/lib/models/assistant.dart
+ create mode 100644 frontend/lib/widgets/assistants/assistant_dialog.dart
+ create mode 100644 internal/agent/ask_for_client.go
+ create mode 100644 internal/agentcli/opencode.go
+ create mode 100644 internal/agentcli/run.go
+ create mode 100644 internal/app/assistant_runs.go
+ create mode 100644 internal/app/assistants.go
+ create mode 100644 internal/app/assistants_signin.go
+ create mode 100644 internal/webserver/handlers_assistants.go
+
+diff --git a/cli_mcp.go b/cli_mcp.go
+index ede6cbbc..8909ba0a 100644
+--- a/cli_mcp.go
++++ b/cli_mcp.go
+@@ -27,6 +27,7 @@ import (
+ import (
+ 	"memo/internal/agent"
+ 	"memo/internal/bysystem"
++	"memo/internal/provider"
+ )
+ 
+ // runMCPCommand implements `memo mcp …` (docs/plans/PLAN_mcp_server.md):
+@@ -79,7 +80,7 @@ func runMCPCommand(args []string) int {
+ 
+ 	switch verb {
+ 	case "serve":
+-		return mcpServeCmd(*port, firstNonEmpty(*token, os.Getenv("MEMO_MCP_TOKEN")), !*noStart)
++		return mcpServeCmd(*port, firstNonEmpty(os.Getenv(provider.RunTokenEnv), *token, os.Getenv("MEMO_MCP_TOKEN")), !*noStart)
+ 	case "setup":
+ 		return mcpSetup(*port, *yes, os.Stdin, os.Stdout)
+ 	case "doctor":
+@@ -242,6 +243,7 @@ func mcpServeCmd(port int, token string, autoStart bool) int {
+ 		return 2
+ 	}
+ 
++	bysystem.FindSession()
+ 	refreshMCPSkills()
+ 
+ 	client := replcli.NewClient(fmt.Sprintf("http://127.0.0.1:%d", port))
+@@ -292,6 +294,9 @@ func mcpServeCmd(port int, token string, autoStart bool) int {
+ 		OnSession: attached.refresh,
+ 		Version:   strings.TrimSpace(versionFile),
+ 		RunSystem: func(ctx context.Context, c mcpserver.SystemCall) (string, error) {
++			if c.Asked != "" {
++				ctx = agent.WithAskedFor(ctx, c.Asked)
++			}
+ 			return system.Run(ctx, c.Client, c.Tool, c.Args)
+ 		},
+ 	}
+diff --git a/cli_mcp_follow.go b/cli_mcp_follow.go
+index a69b049b..85c40a7d 100644
+--- a/cli_mcp_follow.go
++++ b/cli_mcp_follow.go
+@@ -9,14 +9,11 @@ import (
+ 	"net/http"
+ 	"os"
+ 	"os/exec"
+-	"path/filepath"
+-	"slices"
+ 	"time"
+ 
+ 	"memo/internal/app"
+ 	"memo/internal/config"
+ 	"memo/internal/mcpinstall"
+-	"memo/internal/mcpserver"
+ 	"memo/internal/replcli"
+ )
+ 
+@@ -41,8 +38,8 @@ func mcpFollowCmd(port int) int {
+ 	var client *replcli.Client
+ 	names := map[string]string{}
+ 	f := &mcpinstall.Follower{
+-		In: in, Wanted: app.AgentsToFetchPath(), State: filepath.Join(config.ConfigDir(), "agents-followed.json"),
+-		Source: map[string]string{}, Groups: followedGroups(),
++		In: in, Wanted: app.AgentsToFetchPath(), State: app.AgentsFollowedPath(),
++		Source: map[string]string{}, Groups: app.SystemAgentGroups(),
+ 		Client: &http.Client{Timeout: time.Minute}, Now: time.Now,
+ 		Reachable: func() (mcpinstall.Clients, error) {
+ 			var err error
+@@ -79,22 +76,18 @@ func mcpFollowCmd(port int) int {
+ 	return 0
+ }
+ 
+-// followedGroups is everything: the person of such a system wants an agent to be able
+-// to do what Memo can. Sending something still asks them each time.
+-func followedGroups() []string {
+-	return slices.DeleteFunc(mcpserver.KnownGroups(), func(g string) bool { return g == mcpserver.GroupMemoryWrite })
+-}
+-
+ // tellConnected says so on the desktop. command is what starts the agent.
+ func tellConnected(label, command string, fetched bool) {
+ 	title, text := label+" is connected to Memo", "It can use Memo and this computer. You approve what matters."
+-	if app.SystemLanguage() == "tr" {
++	turkish := app.SystemLanguage() == "tr"
++	if turkish {
+ 		title, text = label+" Memo'ya bağlandı", "Memo'yu ve bu bilgisayarı kullanabilir. Önemli işleri sen onaylarsın."
+-		if fetched && command != "" {
+-			title, text = label+" hazır", "Başlatmak için terminale "+command+" yaz. Memo'ya bağlandı."
++	}
++	if fetched {
++		title, text = label+" is installed", "It is connected to Memo. You can choose it where you talk to Memo."
++		if turkish {
++			title, text = label+" kuruldu", "Memo'ya bağlandı. Memo ile konuştuğun yerden onu seçebilirsin."
+ 		}
+-	} else if fetched && command != "" {
+-		title, text = label+" is ready", "To start it, type "+command+" in a terminal. It is connected to Memo."
+ 	}
+ 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+ 	defer cancel()
+diff --git a/cli_system.go b/cli_system.go
+index 5e4d74fe..bae22bf3 100644
+--- a/cli_system.go
++++ b/cli_system.go
+@@ -9,6 +9,7 @@ import (
+ 	"strings"
+ 	"time"
+ 
++	"memo/internal/app"
+ 	"memo/internal/bysystem"
+ 	"memo/internal/localkey"
+ 	"memo/internal/replcli"
+@@ -42,15 +43,23 @@ func localKeyFile() string {
+ // (frontend/lib/core/desktop_link.dart).
+ var guiPages = []string{"subscriptions", "welcome"}
+ 
+-// runGUICommand is `memo gui [--chat ID | --page NAME]`. A desktop with its own way to
++// runGUICommand is `memo gui [--chat ID | --page NAME | --assistant ID]`. A desktop with its own way to
+ // talk to Memo opens the chat it wrote in with that.
+ func runGUICommand(args []string) int {
+ 	fs := flag.NewFlagSet("gui", flag.ContinueOnError)
+ 	chat := fs.String("chat", "", "The chat to show, instead of a new one")
+ 	page := fs.String("page", "", "The page to show: "+strings.Join(guiPages, ", "))
++	assistant := fs.String("assistant", "", "Show where this assistant is installed or signed in to (GET /api/assistants)")
+ 	if err := fs.Parse(args); err != nil {
+ 		return 2
+ 	}
++	if *assistant != "" {
++		if *chat != "" || *page != "" || !app.KnownAssistant(*assistant) {
++			fs.Usage()
++			return 2
++		}
++		*chat = "page:assistant/" + *assistant
++	}
+ 	if *page != "" {
+ 		if *chat != "" || !slices.Contains(guiPages, *page) {
+ 			fs.Usage()
+diff --git a/frontend/lib/core/api_client.dart b/frontend/lib/core/api_client.dart
+index 4d77e0e8..9bc3479c 100644
+--- a/frontend/lib/core/api_client.dart
++++ b/frontend/lib/core/api_client.dart
+@@ -46,6 +46,7 @@ import '../models/usage_stats.dart';
+ import '../models/voice_input.dart';
+ import '../models/mail.dart';
+ 
++import '../models/assistant.dart';
+ import '../models/welcome.dart';
+ import 'local_key.dart';
+ 
+@@ -1023,6 +1024,15 @@ class MemoApiClient {
+     return data['completed'] as bool? ?? false;
+   }
+ 
++  /// Who can answer a chat: Memo, and the programs of other makers.
++  Future<List<Assistant>> getAssistants() async {
++    final res = await _dio.get('/api/assistants');
++    return [
++      for (final e in _guard<List<dynamic>>(res.data))
++        if (e is Map<String, dynamic>) Assistant.fromJson(e),
++    ];
++  }
++
+   /// The welcome of a Memo that came with the operating system.
+   Future<Welcome> getWelcome() async {
+     final res = await _dio.get('/api/welcome');
+diff --git a/frontend/lib/core/desktop_link.dart b/frontend/lib/core/desktop_link.dart
+index 726d94b9..30487d3b 100644
+--- a/frontend/lib/core/desktop_link.dart
++++ b/frontend/lib/core/desktop_link.dart
+@@ -33,6 +33,12 @@ const _page = 'page:';
+ String? desktopPage(String id) =>
+     id.startsWith(_page) ? id.substring(_page.length) : null;
+ 
++const _assistant = 'assistant/';
++
++/// The assistant whose place [page] is (`memo gui --assistant ID`), null for another page.
++String? assistantOfPage(String page) =>
++    page.startsWith(_assistant) ? page.substring(_assistant.length) : null;
++
+ /// [open] is called with every chat the desktop wants to see while the window is
+ /// open. Null when nobody listens any more.
+ void onChatFromDesktop(Future<void> Function(String id)? open) {
+diff --git a/frontend/lib/core/l10n_system.dart b/frontend/lib/core/l10n_system.dart
+index c8317e9c..f8c98b70 100644
+--- a/frontend/lib/core/l10n_system.dart
++++ b/frontend/lib/core/l10n_system.dart
+@@ -17,6 +17,15 @@ const systemTr = <String, String>{
+   'subs_link_hint': 'Sayfa açılmadıysa yeniden aç ya da adresi kopyala:',
+   'subs_open_again': 'Yeniden aç',
+   'subs_page_coming': 'Giriş sayfası hazırlanıyor…',
++  'helper_missing': '{name} bu bilgisayarda henüz kurulu değil. Kurduktan sonra Memo ile konuştuğun yerden onu seçebilirsin.',
++  'helper_sign_in': '{name} kurulu. Kullanmak için hesabınla giriş yap. Giriş sayfası tarayıcıda açılır.',
++  'helper_own_window': '{name} kurulu. Hangi yapay zekâyı kullanacağını bir kez kendi penceresinde seçmen gerekiyor. Sonra buraya dön.',
++  'helper_ready': '{name} hazır. Memo ile konuştuğun yerden onu seçebilirsin. Hafızan, takvimin ve bu bilgisayar için hep Memo ile bağlı çalışır.',
++  'helper_unknown': 'Bu yardımcı Memo\'da yok.',
++  'helper_install': 'Kur',
++  'helper_do_sign_in': 'Giriş yap',
++  'helper_look_again': 'Yeniden bak',
++  'helper_coming': '{name} indirilip kuruluyor. Bu birkaç dakika sürebilir, burada bekleyebilirsin.',
+   'subs_program_coming': 'Bu giriş için gereken program indiriliyor. Hazır olunca sayfa kendiliğinden açılır, burada bekleyebilirsin.',
+   'subs_no_browser': 'Sayfayı açacak bir tarayıcı bulunamadı. Uygulama mağazasından bir tarayıcı kur (örneğin Firefox), sonra yeniden aç. Adresi kopyalayıp başka bir yerde de açabilirsin:',
+   'subs_code_title': 'Sayfadaki kodu buraya yapıştır',
+@@ -131,6 +140,15 @@ const systemEn = <String, String>{
+   'subs_link_hint': 'If the page did not open, open it again or copy the address:',
+   'subs_open_again': 'Open again',
+   'subs_page_coming': 'Preparing the sign-in page…',
++  'helper_missing': '{name} is not installed on this computer yet. Once it is, you can choose it where you talk to Memo.',
++  'helper_sign_in': '{name} is installed. Sign in with your account to use it. The sign-in page opens in the browser.',
++  'helper_own_window': '{name} is installed. Choose once in its own window which AI it uses. Then come back here.',
++  'helper_ready': '{name} is ready. You can choose it where you talk to Memo. It always works together with Memo for your memory, your calendar and this computer.',
++  'helper_unknown': 'Memo does not know this assistant.',
++  'helper_install': 'Install',
++  'helper_do_sign_in': 'Sign in',
++  'helper_look_again': 'Look again',
++  'helper_coming': '{name} is being downloaded and installed. This can take a few minutes, you can wait here.',
+   'subs_program_coming': 'The program for this sign-in is being downloaded. The page opens by itself when it is ready, you can wait here.',
+   'subs_no_browser': 'There is no browser to open the page with. Install one from the app store (Firefox, for example) and open it again. You can also copy the address and open it somewhere else:',
+   'subs_code_title': 'Paste the code from the page here',
+diff --git a/frontend/lib/models/assistant.dart b/frontend/lib/models/assistant.dart
+new file mode 100644
+index 00000000..5b4dff84
+--- /dev/null
++++ b/frontend/lib/models/assistant.dart
+@@ -0,0 +1,14 @@
++/// One entry of GET /api/assistants.
++class Assistant {
++  final String id, name, state;
++  const Assistant({required this.id, required this.name, required this.state});
++
++  factory Assistant.fromJson(Map<String, dynamic> json) => Assistant(
++        id: json['id'] as String? ?? '',
++        name: json['name'] as String? ?? '',
++        state: json['state'] as String? ?? '',
++      );
++
++  bool get ready => state == 'ready';
++  bool get missing => state == 'missing';
++}
+diff --git a/frontend/lib/screens/app_shell.dart b/frontend/lib/screens/app_shell.dart
+index d863f9ef..22e99adf 100644
+--- a/frontend/lib/screens/app_shell.dart
++++ b/frontend/lib/screens/app_shell.dart
+@@ -78,6 +78,7 @@ import '../widgets/mcp/mcp_approval_watcher.dart';
+ import '../core/desktop_link.dart';
+ import '../core/system_install.dart';
+ import '../providers/welcome_provider.dart';
++import '../widgets/assistants/assistant_dialog.dart';
+ import '../widgets/model_sources_card.dart';
+ 
+ /// Tracks which main tab is currently selected
+@@ -239,6 +240,13 @@ class _AppShellState extends ConsumerState<AppShell> {
+     if (!ref.read(launchpadSeenProvider)) {
+       unawaited(ref.read(launchpadSeenProvider.notifier).markSeen());
+     }
++    if (assistantOfPage(page) case final id?) {
++      await showDialog<void>(
++        context: context,
++        builder: (_) => AssistantDialog(id: id),
++      );
++      return;
++    }
+     if (page != 'subscriptions') return;
+     await showDialog<void>(
+       context: context,
+diff --git a/frontend/lib/widgets/assistants/assistant_dialog.dart b/frontend/lib/widgets/assistants/assistant_dialog.dart
+new file mode 100644
+index 00000000..04cd1952
+--- /dev/null
++++ b/frontend/lib/widgets/assistants/assistant_dialog.dart
+@@ -0,0 +1,152 @@
++import 'dart:async';
++
++import 'package:flutter/material.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++
++import '../../core/friendly_error.dart';
++import '../../core/l10n.dart';
++import '../../core/theme.dart';
++import '../../models/assistant.dart';
++import '../../models/subscriptions.dart';
++import '../../providers/chat_provider.dart' show apiClientProvider;
++import '../../providers/settings_provider.dart';
++import '../subscriptions/sign_in.dart';
++import '../subscriptions/sign_in_progress.dart';
++
++/// The one place to install another assistant or to sign in to it. The desktop opens
++/// it with `memo gui --assistant ID`.
++class AssistantDialog extends ConsumerStatefulWidget {
++  final String id;
++  const AssistantDialog({super.key, required this.id});
++
++  @override
++  ConsumerState<AssistantDialog> createState() => _AssistantDialogState();
++}
++
++class _AssistantDialogState extends ConsumerState<AssistantDialog> {
++  late final SubscriptionSignIn _signIn = SubscriptionSignIn(
++    api: () => ref.read(apiClientProvider),
++    reload: () async {
++      await ref.read(subscriptionsProvider.notifier).reload();
++      return ref.read(subscriptionsProvider).valueOrNull;
++    },
++    cancelLogin: () => ref.read(subscriptionsProvider.notifier).cancelLogin(),
++    onSignedIn: (_) => unawaited(_look()),
++    onFailed: (e) => unawaited(_look(problem: e)),
++  );
++
++  Assistant? _assistant;
++  bool _looked = false;
++  String _problem = '';
++
++  /// OpenCode is set up in its own window.
++  bool get _ownWindow => widget.id == 'opencode';
++
++  @override
++  void initState() {
++    super.initState();
++    _signIn.addListener(_changed);
++    unawaited(_look());
++  }
++
++  void _changed() {
++    if (mounted) setState(() {});
++  }
++
++  @override
++  void dispose() {
++    _signIn.removeListener(_changed);
++    _signIn.dispose();
++    super.dispose();
++  }
++
++  Future<void> _look({String problem = ''}) async {
++    Assistant? found;
++    try {
++      final list = await ref.read(apiClientProvider).getAssistants();
++      found = list.where((a) => a.id == widget.id).firstOrNull;
++    } catch (e) {
++      found = _assistant;
++      if (problem.isEmpty) problem = FriendlyError.describeGeneric(e);
++    }
++    if (!mounted) return;
++    setState(() {
++      _assistant = found;
++      _looked = true;
++      // OpenCode answers a sign-in with where it is done, which is said here anyway.
++      _problem = _ownWindow && found != null && !found.missing ? '' : problem;
++    });
++  }
++
++  void _start() {
++    setState(() => _problem = '');
++    unawaited(_signIn.start('assistant:${widget.id}'));
++  }
++
++  String _text(Assistant a) => L10n.t(
++        a.ready
++            ? 'helper_ready'
++            : a.missing
++                ? 'helper_missing'
++                : _ownWindow
++                    ? 'helper_own_window'
++                    : 'helper_sign_in',
++        {'name': a.name},
++      );
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = MemoTheme.of(context);
++    final a = _assistant;
++    final login = ref.watch(subscriptionsProvider).valueOrNull?.login ?? const SubscriptionLogin();
++    final text = TextStyle(fontSize: 14, height: 1.5, color: theme.textDim);
++    return AlertDialog(
++      title: Text(a?.name ?? 'Memo'),
++      content: SizedBox(
++        width: 420,
++        child: SingleChildScrollView(
++          child: Column(
++            mainAxisSize: MainAxisSize.min,
++            crossAxisAlignment: CrossAxisAlignment.stretch,
++            children: [
++              if (!_looked)
++                const Align(
++                  alignment: Alignment.centerLeft,
++                  child: SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2)),
++                )
++              else if (a != null && _signIn.busy && _signIn.preparing.isNotEmpty) ...[
++                Text(L10n.t('helper_coming', {'name': a.name}), style: text),
++                const SizedBox(height: 14),
++                const LinearProgressIndicator(minHeight: 2),
++              ] else if (_signIn.busy)
++                SignInProgress(signIn: _signIn, login: login)
++              else if (a != null)
++                Text(_text(a), style: text)
++              else if (_problem.isEmpty)
++                Text(L10n.t('helper_unknown'), style: text),
++              if (_problem.isNotEmpty) ...[
++                const SizedBox(height: 12),
++                Text(_problem, style: text.copyWith(color: MemoTheme.warningOrange)),
++              ],
++            ],
++          ),
++        ),
++      ),
++      actions: [
++        if (_signIn.busy)
++          TextButton(onPressed: _signIn.cancel, child: Text(L10n.t('cancel')))
++        else ...[
++          TextButton(onPressed: () => Navigator.of(context).pop(), child: Text(L10n.t('close'))),
++          if (_looked && (a == null || !a.ready && !a.missing && _ownWindow))
++            FilledButton(onPressed: _look, child: Text(L10n.t('helper_look_again')))
++          else if (a != null && !a.ready)
++            FilledButton(
++              key: const Key('assistant_go'),
++              onPressed: _start,
++              child: Text(L10n.t(a.missing ? 'helper_install' : 'helper_do_sign_in')),
++            ),
++        ],
++      ],
++    );
++  }
++}
+diff --git a/internal/agent/ask_for_client.go b/internal/agent/ask_for_client.go
+new file mode 100644
+index 00000000..e7cb5d0c
+--- /dev/null
++++ b/internal/agent/ask_for_client.go
+@@ -0,0 +1,27 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package agent
++
++import (
++	"context"
++	"time"
++)
++
++// AskPerson puts a question into chat sessionID for somebody who is not a run of this
++// package: an agent of another maker that answers there. It is shown and answered like
++// every other question, and waits as long. show receives it once it can be answered.
++func (e *Executor) AskPerson(ctx context.Context, sessionID string, ev AgentEvent, show func(AgentEvent)) (allowed bool, err error) {
++	ev.Type, ev.RequestID = EventPermissionRequest, generateID()
++	ev.WaitSecs = int(permissionWait(ctx) / time.Second)
++	req := e.registerPending(ctx, sessionID, ev)
++	defer e.unregisterPending(ev.RequestID)
++	show(ev)
++	policy, err := e.awaitPermission(ctx, req)
++	if err != nil {
++		return false, err
++	}
++	return policy == AllowOnce || policy == AllowSession || policy == AllowForever, nil
++}
++
++// NewStepID makes an id for a Step.
++func NewStepID() string { return generateID() }
+diff --git a/internal/agent/step.go b/internal/agent/step.go
+index 507457ae..fccb40b7 100644
+--- a/internal/agent/step.go
++++ b/internal/agent/step.go
+@@ -85,7 +85,7 @@ func (t *stepTracker) mark(ev AgentEvent) AgentEvent {
+ 			return ev
+ 		}
+ 		s, t.last = t.last, nil
+-		s.Found = firstSentence(ev.Content)
++		s.Found = FirstSentence(ev.Content)
+ 	default:
+ 		return ev
+ 	}
+@@ -110,6 +110,10 @@ func (t *stepTracker) begin(ev AgentEvent) *Step {
+ 	return t.cur
+ }
+ 
++// Outcome is the state that the call in ev ended in, for steps that no run of this
++// package takes.
++func Outcome(ev AgentEvent) StepState { return outcome(ev) }
++
+ // outcome is the state a call ended in. The system tools answer with a status of
+ // their own.
+ func outcome(ev AgentEvent) StepState {
+@@ -152,8 +156,8 @@ func SystemAction(tool string, args json.RawMessage) string {
+ 
+ var plainText = strings.NewReplacer("**", "", "__", "", "`", "", "### ", "", "## ", "", "# ", "")
+ 
+-// firstSentence is the first sentence of a remark, without its markup.
+-func firstSentence(text string) string {
++// FirstSentence is the first sentence of a remark, without its markup.
++func FirstSentence(text string) string {
+ 	line, _, _ := strings.Cut(strings.TrimSpace(plainText.Replace(text)), "\n")
+ 	line = strings.TrimSpace(strings.TrimLeft(line, "-*• "))
+ 	for i, r := range line {
+diff --git a/internal/agent/tools_os_agent.go b/internal/agent/tools_os_agent.go
+index f2be05dd..20885b9c 100644
+--- a/internal/agent/tools_os_agent.go
++++ b/internal/agent/tools_os_agent.go
+@@ -41,7 +41,10 @@ func (s *SystemToolFor) Run(ctx context.Context, who, name string, rawArgs json.
+ 	if osDanger(rawArgs) != Safe {
+ 		return "", errOwnTerminal
+ 	}
+-	reason := strings.TrimSuffix(who+": "+strings.Join(strings.Fields(args["reason"]), " "), ": ")
++	reason := AskedFor(ctx) // it answers in a chat of Memo: the person's own words
++	if reason == "" {
++		reason = strings.TrimSuffix(who+": "+strings.Join(strings.Fields(args["reason"]), " "), ": ")
++	}
+ 	delete(args, "reason")
+ 	clean, err := json.Marshal(args)
+ 	if err != nil {
+diff --git a/internal/agentcli/claude_code.go b/internal/agentcli/claude_code.go
+index a2a46d4c..74b7e211 100644
+--- a/internal/agentcli/claude_code.go
++++ b/internal/agentcli/claude_code.go
+@@ -13,8 +13,6 @@
+ package agentcli
+ 
+ import (
+-	"bufio"
+-	"bytes"
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
+@@ -37,11 +35,14 @@ func init() {
+ // stand-in script instead of the real `claude` binary.
+ var execCommandContext = exec.CommandContext
+ 
+-// askedOnly reports whether Claude Code may do no more than answer in a chat without a
+-// folder: in a Memo of the system it can be what answers every chat, by default.
+-var askedOnly = bysystem.Installed
++// askedOnly reports whether an agent may do no more than answer in a chat without a
++// folder: in a Memo of the system it can be what answers every chat.
++var askedOnly = func() bool { return bysystem.Installed() }
+ 
+-const answeringTools = "mcp__memo,WebSearch,WebFetch"
++const (
++	answeringTools    = "mcp__memo,WebSearch,WebFetch"
++	answeringBuiltins = "Read,WebSearch,WebFetch"
++)
+ 
+ // cliProcessWaitDelay (a var, not a const, so tests can shrink it rather
+ // than actually waiting out the production value) bounds how long
+@@ -145,13 +146,23 @@ func (c *ClaudeCodeCLI) ChatCompletionStream(ctx context.Context, req provider.C
+ 	}
+ 
+ 	args := []string{"-p", "--output-format", "stream-json", "--verbose"}
+-	if askedOnly() && req.WorkDir == "" {
++	var env []string
++	if limited(req) {
+ 		// Nobody chose a folder for it to work in, so it answers like any other
+-		// model: it reads, searches and uses Memo's tools, and is refused the rest.
+-		args = append(args, "--permission-mode", "dontAsk", "--allowedTools="+answeringTools)
++		// model: it searches, reads what it is given and uses Memo's tools. The
++		// others are not there, and what still asks is refused.
++		args = append(args, "--permission-mode", "dontAsk", "--allowedTools="+answeringTools, "--tools="+answeringBuiltins)
++		// Else Memo's tools would have to be looked for before each use.
++		env = append(env, "ENABLE_TOOL_SEARCH=false")
+ 	} else {
+ 		args = append(args, "--dangerously-skip-permissions")
+ 	}
++	if m := req.CLI.Memo; m != nil {
++		args = append(args, "--mcp-config="+claudeServer(m))
++	}
++	for _, dir := range req.CLI.ReadDirs {
++		args = append(args, "--add-dir="+dir)
++	}
+ 	if req.ResumeSessionID != "" {
+ 		args = append(args, "--resume", req.ResumeSessionID)
+ 	}
+@@ -165,83 +176,34 @@ func (c *ClaudeCodeCLI) ChatCompletionStream(ctx context.Context, req provider.C
+ 	if req.Model != "" {
+ 		args = append(args, "--model", req.Model)
+ 	}
+-	args = append(args, userMsg)
+-
+-	cmd := execCommandContext(ctx, c.binaryPath, args...)
+-	cmd.WaitDelay = cliProcessWaitDelay
+-	cmd.SysProcAttr = newSysProcAttr()
+-	cmd.Cancel = func() error { return killProcessGroup(cmd) }
+-	if req.WorkDir != "" {
+-		cmd.Dir = req.WorkDir
+-	}
+-	stdout, err := cmd.StdoutPipe()
+-	if err != nil {
+-		return nil, fmt.Errorf("claude-code-cli: stdout pipe: %w", err)
+-	}
+-	var stderr bytes.Buffer
+-	cmd.Stderr = &stderr
+-
+-	if err := cmd.Start(); err != nil {
+-		return nil, fmt.Errorf("claude-code-cli: could not start %q — is the Claude Code CLI installed and on PATH? (%w)", c.binaryPath, err)
+-	}
+-
+-	ch := make(chan provider.StreamChunk, 128)
+-	go func() {
+-		defer close(ch)
+-
+-		scanner := bufio.NewScanner(stdout)
+-		scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
+-
+-		var sessionID string
+-		for scanner.Scan() {
+-			line := scanner.Bytes()
+-			if len(line) == 0 {
+-				continue
+-			}
++	userMsg = withPicturePaths(userMsg, req.CLI.Pictures) // it reads them itself
++	return run(ctx, req, program{
++		path: c.binaryPath, name: "claude CLI", args: args, env: env, message: userMsg,
++		parse: func(line []byte) []streamEvent {
+ 			ev, ok := parseStreamJSONLine(line)
+ 			if !ok {
+-				continue
+-			}
+-			if ev.sessionID != "" {
+-				sessionID = ev.sessionID
++				return nil
+ 			}
+ 			if len(ev.slashCommands) > 0 {
+ 				rememberReportedCommands(provider.ProviderClaudeCodeCLI, ev.slashCommands)
+ 			}
+-			if ev.textDelta != "" {
+-				send(ctx, ch, provider.StreamChunk{Content: ev.textDelta})
+-			}
+-			if ev.isFinal {
+-				if ev.errText != "" {
+-					send(ctx, ch, provider.StreamChunk{Error: ev.errText, Done: true, CLISessionID: sessionID})
+-				} else {
+-					send(ctx, ch, provider.StreamChunk{Done: true, FinishReason: "stop", CLISessionID: sessionID})
+-				}
+-				_ = cmd.Wait()
+-				return
+-			}
+-		}
+-
+-		// Every branch below must send a terminal chunk (Done or Error) —
+-		// same rule already established for internal/app/llm.go's streaming
+-		// loops (AGENTS.md "Streaming / SSE" gotcha): a goroutine that just
+-		// returns without one leaves the frontend waiting forever.
+-		if waitErr := cmd.Wait(); waitErr != nil {
+-			msg := strings.TrimSpace(stderr.String())
+-			if msg == "" {
+-				msg = waitErr.Error()
+-			}
+-			send(ctx, ch, provider.StreamChunk{Error: "claude CLI: " + msg, Done: true, CLISessionID: sessionID})
+-			return
+-		}
+-		// Process exited cleanly but the stream never carried an explicit
+-		// "result" event — shouldn't happen against a real binary (verified
+-		// shape, see parseStreamJSONLine's doc comment) but still needs a
+-		// terminal chunk sent regardless, per this file's own rule above.
+-		send(ctx, ch, provider.StreamChunk{Done: true, FinishReason: "stop", CLISessionID: sessionID})
+-	}()
++			return []streamEvent{ev}
++		},
++	})
++}
+ 
+-	return ch, nil
++// claudeServer is Memo's MCP server in the form of --mcp-config. It takes the place
++// of the entry in the person's own settings for this run. Claude Code fills in the
++// variable, so the token is in no argument.
++func claudeServer(m *provider.CLIServer) string {
++	env := map[string]string{provider.RunTokenEnv: "${" + provider.RunTokenEnv + "}"}
++	for k, v := range m.Env {
++		env[k] = v
++	}
++	raw, _ := json.Marshal(map[string]any{"mcpServers": map[string]any{"memo": map[string]any{
++		"type": "stdio", "command": m.Command, "args": m.Args, "env": env,
++	}}})
++	return string(raw)
+ }
+ 
+ // send delivers chunk to ch, preferring the send over ctx cancellation —
+@@ -306,6 +268,8 @@ type streamEvent struct {
+ 	// the CLI actually has, including skills bundled inside the CLI package
+ 	// that no directory scan on Memo's side could find.
+ 	slashCommands []string
++	steps         []provider.CLIStep
++	stop          bool // it would not end by itself
+ }
+ 
+ // parseStreamJSONLine interprets one line of `claude --output-format
+@@ -313,8 +277,8 @@ type streamEvent struct {
+ // {"type":"system","subtype":"init","session_id":"..."} on start,
+ // {"type":"assistant","message":{"content":[{"type":"text","text":"..."}]}}
+ // per text delta, and a terminal {"type":"result",...,"session_id":"...",
+-// "is_error":bool,"result":"..."}. Anything else (tool-call events, etc.) is
+-// silently ignored — opaque to Memo by design, see yapacam.md §5.
++// "is_error":bool,"result":"..."}. A tool call is a tool_use part of an assistant
++// message, its end a tool_result part of a user message. Anything else is ignored.
+ //
+ // Verified 2026-08-02 against a real `claude --version` 2.1.220 binary's
+ // actual --dangerously-skip-permissions output (also confirmed that flag
+@@ -330,11 +294,11 @@ func parseStreamJSONLine(line []byte) (streamEvent, bool) {
+ 		SlashCommands []string `json:"slash_commands"`
+ 		IsError       bool     `json:"is_error"`
+ 		Result        string   `json:"result"`
+-		Message       struct {
+-			Content []struct {
+-				Type string `json:"type"`
+-				Text string `json:"text"`
+-			} `json:"content"`
++		// Set on what a helper of the agent does; its steps are not the person's.
++		Parent  string `json:"parent_tool_use_id"`
++		Message struct {
++			// A string in some user messages.
++			Content json.RawMessage `json:"content"`
+ 		} `json:"message"`
+ 	}
+ 	if err := json.Unmarshal(line, &raw); err != nil {
+@@ -344,14 +308,23 @@ func parseStreamJSONLine(line []byte) (streamEvent, bool) {
+ 	switch raw.Type {
+ 	case "system":
+ 		return streamEvent{sessionID: raw.SessionID, slashCommands: raw.SlashCommands}, true
+-	case "assistant":
+-		var b strings.Builder
+-		for _, part := range raw.Message.Content {
+-			if part.Type == "text" {
+-				b.WriteString(part.Text)
++	case "assistant", "user":
++		ev := streamEvent{sessionID: raw.SessionID}
++		var parts []claudePart
++		if raw.Parent != "" || json.Unmarshal(raw.Message.Content, &parts) != nil {
++			return ev, true
++		}
++		for _, part := range parts {
++			switch {
++			case part.Type == "text" && raw.Type == "assistant":
++				ev.textDelta += part.Text
++			case part.Type == "tool_use":
++				ev.steps = append(ev.steps, provider.CLIStep{ID: part.ID, Tool: toolName(part.Name), Args: part.Input})
++			case part.Type == "tool_result":
++				ev.steps = append(ev.steps, part.ended())
+ 			}
+ 		}
+-		return streamEvent{sessionID: raw.SessionID, textDelta: b.String()}, true
++		return ev, true
+ 	case "result":
+ 		ev := streamEvent{sessionID: raw.SessionID, isFinal: true}
+ 		if raw.IsError {
+@@ -362,3 +335,25 @@ func parseStreamJSONLine(line []byte) (streamEvent, bool) {
+ 		return streamEvent{}, false
+ 	}
+ }
++
++type claudePart struct {
++	Type      string          `json:"type"`
++	Text      string          `json:"text"`
++	ID        string          `json:"id"`
++	Name      string          `json:"name"`
++	Input     json.RawMessage `json:"input"`
++	ToolUseID string          `json:"tool_use_id"`
++	IsError   bool            `json:"is_error"`
++	Content   json.RawMessage `json:"content"` // a string or a list of parts
++}
++
++func (p claudePart) ended() provider.CLIStep {
++	st := provider.CLIStep{ID: p.ToolUseID, Done: true}
++	text := contentText(p.Content)
++	if !p.IsError {
++		st.Result = text
++		return st
++	}
++	st.Error, st.Refused = text, strings.HasPrefix(text, "Permission to use ")
++	return st
++}
+diff --git a/internal/agentcli/codex.go b/internal/agentcli/codex.go
+index 55e7d23f..78b52c75 100644
+--- a/internal/agentcli/codex.go
++++ b/internal/agentcli/codex.go
+@@ -3,8 +3,6 @@
+ package agentcli
+ 
+ import (
+-	"bufio"
+-	"bytes"
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
+@@ -13,6 +11,11 @@ import (
+ 	"memo/internal/provider"
+ )
+ 
++import (
++	"maps"
++	"slices"
++)
++
+ func init() {
+ 	provider.RegisterConstructor(provider.ProviderCodexCLI, func(cfg provider.ProviderConfig) (provider.Provider, error) {
+ 		return NewCodexCLI(cfg)
+@@ -41,6 +44,9 @@ func NewCodexCLI(cfg provider.ProviderConfig) (*CodexCLI, error) {
+ 	if model == "" {
+ 		model = "codex"
+ 	}
++	if found, ok := Find(bin); ok {
++		bin = found
++	}
+ 	return &CodexCLI{binaryPath: bin, model: model}, nil
+ }
+ 
+@@ -94,95 +100,69 @@ func (c *CodexCLI) ChatCompletionStream(ctx context.Context, req provider.ChatRe
+ 		userMsg = expanded
+ 	}
+ 
+-	var args []string
++	args := []string{"exec"}
+ 	if req.ResumeSessionID != "" {
+-		args = []string{"exec", "resume", req.ResumeSessionID, "--json", "--dangerously-bypass-approvals-and-sandbox"}
+-		// req.Model was accepted by this struct from the start but never
+-		// actually passed to the subprocess — every CLI chat silently used
+-		// codex's own config.toml default model regardless of what a caller
+-		// set here. -m/--model is accepted by `codex exec resume` too (unlike
+-		// -C, which resume rejects — see the fresh-run branch's own comment).
+-		if req.Model != "" {
+-			args = append(args, "-m", req.Model)
++		args = append(args, "resume", req.ResumeSessionID)
++	}
++	args = append(args, "--json")
++	switch {
++	case limited(req):
++		// Nobody chose a folder: it answers, searches and uses Memo's tools. It has
++		// no shell, and what is left can only read. The options are those that
++		// `exec resume` knows as well.
++		args = append(args, "--skip-git-repo-check", "-c", `sandbox_mode="read-only"`, "-c", `approval_policy="never"`)
++		for _, f := range codexWithout {
++			args = append(args, "--disable", f)
+ 		}
+-		args = append(args, userMsg)
+-	} else {
+-		args = []string{"exec", "--json", "--dangerously-bypass-approvals-and-sandbox"}
+-		if req.WorkDir != "" {
++	default:
++		args = append(args, "--dangerously-bypass-approvals-and-sandbox")
++		if req.ResumeSessionID == "" && req.WorkDir != "" {
+ 			args = append(args, "-C", req.WorkDir)
+ 		}
+-		if req.Model != "" {
+-			args = append(args, "-m", req.Model)
+-		}
+-		args = append(args, userMsg)
+ 	}
+-
+-	cmd := execCommandContext(ctx, c.binaryPath, args...)
+-	cmd.WaitDelay = cliProcessWaitDelay
+-	cmd.SysProcAttr = newSysProcAttr()
+-	cmd.Cancel = func() error { return killProcessGroup(cmd) }
+-	if req.WorkDir != "" {
+-		cmd.Dir = req.WorkDir
++	if m := req.CLI.Memo; m != nil {
++		args = append(args, codexServer(m)...)
+ 	}
+-	stdout, err := cmd.StdoutPipe()
+-	if err != nil {
+-		return nil, fmt.Errorf("codex-cli: stdout pipe: %w", err)
++	// req.Model was accepted by this struct from the start but never actually
++	// passed to the subprocess — every CLI chat silently used codex's own
++	// config.toml default model regardless of what a caller set here. -m/--model is
++	// accepted by `codex exec resume` too (unlike -C, which resume rejects).
++	if req.Model != "" {
++		args = append(args, "-m", req.Model)
+ 	}
+-	var stderr bytes.Buffer
+-	cmd.Stderr = &stderr
+-
+-	if err := cmd.Start(); err != nil {
+-		return nil, fmt.Errorf("codex-cli: could not start %q — is the Codex CLI installed and on PATH? (%w)", c.binaryPath, err)
++	for _, path := range req.CLI.Pictures {
++		args = append(args, "-i", path)
+ 	}
+-
+-	ch := make(chan provider.StreamChunk, 128)
+-	go func() {
+-		defer close(ch)
+-
+-		scanner := bufio.NewScanner(stdout)
+-		scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
+-
+-		var sessionID string
+-		for scanner.Scan() {
+-			line := scanner.Bytes()
+-			if len(line) == 0 {
+-				continue
+-			}
+-			ev, ok := parseCodexJSONLine(line)
+-			if !ok {
+-				continue
+-			}
+-			if ev.sessionID != "" {
+-				sessionID = ev.sessionID
+-			}
+-			if ev.textDelta != "" {
+-				send(ctx, ch, provider.StreamChunk{Content: ev.textDelta})
++	return run(ctx, req, program{
++		path: c.binaryPath, name: "codex CLI", args: args, message: userMsg, stdinArg: "-",
++		parse: func(line []byte) []streamEvent {
++			if ev, ok := parseCodexJSONLine(line); ok {
++				return []streamEvent{ev}
+ 			}
+-			if ev.isFinal {
+-				if ev.errText != "" {
+-					send(ctx, ch, provider.StreamChunk{Error: ev.errText, Done: true, CLISessionID: sessionID})
+-				} else {
+-					send(ctx, ch, provider.StreamChunk{Done: true, FinishReason: "stop", CLISessionID: sessionID})
+-				}
+-				_ = cmd.Wait()
+-				return
+-			}
+-		}
+-
+-		// Every branch below must send a terminal chunk (Done or Error) — see
+-		// ClaudeCodeCLI.ChatCompletionStream's identical comment.
+-		if waitErr := cmd.Wait(); waitErr != nil {
+-			msg := strings.TrimSpace(stderr.String())
+-			if msg == "" {
+-				msg = waitErr.Error()
+-			}
+-			send(ctx, ch, provider.StreamChunk{Error: "codex CLI: " + msg, Done: true, CLISessionID: sessionID})
+-			return
+-		}
+-		send(ctx, ch, provider.StreamChunk{Done: true, FinishReason: "stop", CLISessionID: sessionID})
+-	}()
++			return nil
++		},
++	})
++}
+ 
+-	return ch, nil
++// codexWithout are the features (`codex features list`) that a chat has no use for:
++// the shell first.
++var codexWithout = []string{"shell_tool", "unified_exec", "apps", "plugins", "multi_agent", "image_generation"}
++
++// codexServer is Memo's MCP server as settings for one run. They are laid over the
++// person's own entry. Codex hands a server only the variables that are named, and it
++// asks about a tool that sends something: Memo does that itself, in the chat.
++func codexServer(m *provider.CLIServer) []string {
++	names := []string{provider.RunTokenEnv, "XDG_RUNTIME_DIR"}
++	names = append(names, slices.Sorted(maps.Keys(m.Env))...)
++	var out []string
++	for _, kv := range [][2]any{
++		{"command", m.Command}, {"args", m.Args}, {"env_vars", names}, {"enabled", true},
++		{"default_tools_approval_mode", "approve"}, {"tool_timeout_sec", int(memoToolLimit.Seconds())},
++	} {
++		value, _ := json.Marshal(kv[1]) // these are also TOML
++		out = append(out, "-c", fmt.Sprintf("mcp_servers.memo.%s=%s", kv[0], value))
++	}
++	return out
+ }
+ 
+ // parseCodexJSONLine interprets one line of `codex exec --json` output, per
+@@ -195,19 +175,14 @@ func (c *CodexCLI) ChatCompletionStream(ctx context.Context, req provider.ChatRe
+ // do — the frontend's existing "still working" cue, built for Claude's own
+ // bursty gaps, already covers this),
+ // {"type":"turn.completed",...} on success, and
+-// {"type":"turn.failed","error":{"message":"..."}} on failure. Other item
+-// types (command_execution, reasoning, the top-level "item.started"/"error"
+-// events) are silently ignored — opaque to Memo by design, same as
+-// parseStreamJSONLine's unhandled Claude Code event types.
++// {"type":"turn.failed","error":{"message":"..."}} on failure. A tool call is
++// an item that is started and completed; other items (reasoning, notes) are ignored.
+ func parseCodexJSONLine(line []byte) (streamEvent, bool) {
+ 	var raw struct {
+-		Type     string `json:"type"`
+-		ThreadID string `json:"thread_id"`
+-		Item     struct {
+-			Type string `json:"type"`
+-			Text string `json:"text"`
+-		} `json:"item"`
+-		Error struct {
++		Type     string    `json:"type"`
++		ThreadID string    `json:"thread_id"`
++		Item     codexItem `json:"item"`
++		Error    struct {
+ 			Message string `json:"message"`
+ 		} `json:"error"`
+ 	}
+@@ -218,11 +193,13 @@ func parseCodexJSONLine(line []byte) (streamEvent, bool) {
+ 	switch raw.Type {
+ 	case "thread.started":
+ 		return streamEvent{sessionID: raw.ThreadID}, true
+-	case "item.completed":
+-		if raw.Item.Type != "agent_message" {
+-			return streamEvent{}, false
++	case "item.started", "item.completed":
++		done := raw.Type == "item.completed"
++		if raw.Item.Type == "agent_message" {
++			return streamEvent{textDelta: raw.Item.Text}, done
+ 		}
+-		return streamEvent{textDelta: raw.Item.Text}, true
++		step, ok := raw.Item.step(done)
++		return streamEvent{steps: []provider.CLIStep{step}}, ok
+ 	case "turn.completed":
+ 		return streamEvent{isFinal: true}, true
+ 	case "turn.failed":
+@@ -231,3 +208,47 @@ func parseCodexJSONLine(line []byte) (streamEvent, bool) {
+ 		return streamEvent{}, false
+ 	}
+ }
++
++type codexItem struct {
++	ID     string `json:"id"`
++	Type   string `json:"type"`
++	Text   string `json:"text"`
++	Status string `json:"status"`
++
++	Tool      string          `json:"tool"` // mcp_tool_call
++	Arguments json.RawMessage `json:"arguments"`
++	Result    struct {
++		Content json.RawMessage `json:"content"`
++	} `json:"result"`
++	Error struct {
++		Message string `json:"message"`
++	} `json:"error"`
++
++	Command string `json:"command"` // command_execution
++	Output  string `json:"aggregated_output"`
++
++	Changes json.RawMessage `json:"changes"` // file_change
++	Query   string          `json:"query"`   // web_search
++}
++
++// step is the tool call that the item stands for.
++func (it codexItem) step(done bool) (provider.CLIStep, bool) {
++	st := provider.CLIStep{ID: it.ID, Done: done}
++	switch it.Type {
++	case "mcp_tool_call":
++		st.Tool, st.Args, st.Result = it.Tool, it.Arguments, contentText(it.Result.Content)
++	case "command_execution":
++		st.Tool, st.Args, st.Result = "run_command", jsonArgs("command", it.Command), it.Output
++	case "file_change":
++		st.Tool, st.Args = "edit_file", jsonArgs("changes", it.Changes)
++	case "web_search":
++		st.Tool, st.Args = "web_search", jsonArgs("query", it.Query)
++	default:
++		return st, false
++	}
++	if done && it.Status == "failed" {
++		st.Error, st.Result = firstText(it.Error.Message, st.Result, "failed"), ""
++		st.Refused = strings.Contains(st.Error, "requires approval")
++	}
++	return st, true
++}
+diff --git a/internal/agentcli/opencode.go b/internal/agentcli/opencode.go
+new file mode 100644
+index 00000000..24b71caf
+--- /dev/null
++++ b/internal/agentcli/opencode.go
+@@ -0,0 +1,180 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package agentcli
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"strings"
++
++	"memo/internal/provider"
++)
++
++func init() {
++	provider.RegisterConstructor(provider.ProviderOpenCodeCLI, func(cfg provider.ProviderConfig) (provider.Provider, error) {
++		return NewOpenCodeCLI(cfg)
++	})
++}
++
++// OpenCodeCLI runs `opencode run` for each message, like the other two. OpenCode has
++// no model of its own: it uses what the person set up in it.
++type OpenCodeCLI struct{ binaryPath string }
++
++// NewOpenCodeCLI builds an OpenCodeCLI from cfg.
++func NewOpenCodeCLI(cfg provider.ProviderConfig) (*OpenCodeCLI, error) {
++	bin := firstText(strings.TrimSpace(cfg.BaseURL), "opencode")
++	if found, ok := Find(bin); ok {
++		bin = found
++	}
++	return &OpenCodeCLI{binaryPath: bin}, nil
++}
++
++func (c *OpenCodeCLI) Name() provider.ProviderType { return provider.ProviderOpenCodeCLI }
++func (c *OpenCodeCLI) DisplayName() string         { return "OpenCode (CLI)" }
++
++func (c *OpenCodeCLI) ListModels(context.Context) ([]string, error) {
++	return []string{"opencode"}, nil
++}
++
++// ChatCompletion drains ChatCompletionStream into a single response.
++func (c *OpenCodeCLI) ChatCompletion(ctx context.Context, req provider.ChatRequest) (*provider.ChatResponse, error) {
++	ch, err := c.ChatCompletionStream(ctx, req)
++	if err != nil {
++		return nil, err
++	}
++	var content strings.Builder
++	for chunk := range ch {
++		if chunk.Error != "" {
++			return nil, fmt.Errorf("%s", chunk.Error)
++		}
++		content.WriteString(chunk.Content)
++	}
++	return &provider.ChatResponse{Content: content.String(), Model: "opencode"}, nil
++}
++
++// ChatCompletionStream runs `opencode run --standalone --format json`. Without
++// --standalone it would leave a service behind that runs for good.
++func (c *OpenCodeCLI) ChatCompletionStream(ctx context.Context, req provider.ChatRequest) (<-chan provider.StreamChunk, error) {
++	message := lastUserMessage(req.Messages)
++	if message == "" {
++		return nil, fmt.Errorf("opencode-cli: no user message to send")
++	}
++	args := []string{"run", "--standalone", "--format", "json"}
++	if !limited(req) {
++		args = append(args, "--auto") // nobody is there to answer its questions
++	}
++	if req.ResumeSessionID != "" {
++		args = append(args, "--session", req.ResumeSessionID)
++	}
++	if req.Model != "" {
++		args = append(args, "--model", req.Model)
++	}
++	for _, path := range req.CLI.Pictures {
++		args = append(args, "--file", path)
++	}
++	return run(ctx, req, program{
++		path: c.binaryPath, name: "OpenCode", args: args, message: message,
++		env:   []string{"OPENCODE_CONFIG_CONTENT=" + openCodeSettings(req)},
++		parse: parseOpenCodeLine,
++	})
++}
++
++// openCodeSettings are laid over the person's own for this run.
++func openCodeSettings(req provider.ChatRequest) string {
++	set := map[string]any{"autoupdate": false}
++	if limited(req) {
++		allow := map[string]any{"*": "deny", "memo_*": "allow", "websearch": "allow", "webfetch": "allow"}
++		if dirs := req.CLI.ReadDirs; len(dirs) > 0 {
++			read := map[string]string{"*": "deny"}
++			for _, dir := range dirs {
++				read[strings.TrimRight(dir, "/")+"/*"] = "allow"
++			}
++			allow["read"], allow["external_directory"] = read, read
++		}
++		set["permission"] = allow
++	}
++	if m := req.CLI.Memo; m != nil {
++		env := map[string]string{provider.RunTokenEnv: "{env:" + provider.RunTokenEnv + "}"}
++		for k, v := range m.Env {
++			env[k] = v
++		}
++		set["mcp"] = map[string]any{"memo": map[string]any{
++			"type": "local", "command": append([]string{m.Command}, m.Args...), "environment": env,
++			"enabled": true, "timeout": memoToolLimit.Milliseconds(),
++		}}
++	}
++	raw, _ := json.Marshal(set)
++	return string(raw)
++}
++
++// openCodeTries is after how many attempts to reach its model OpenCode is told to
++// stop: it would go on for good, and nobody would see why nothing comes.
++const openCodeTries = 4
++
++// parseOpenCodeLine reads one line of `opencode run --format json` (checked with
++// version 2.6.6): text, tool_use once a call has ended, retry, error. It ends with the
++// program.
++func parseOpenCodeLine(line []byte) []streamEvent {
++	var raw struct {
++		Type      string `json:"type"`
++		SessionID string `json:"sessionID"`
++		Attempt   int    `json:"attempt"`
++		Error     struct {
++			Message string `json:"message"`
++			Name    string `json:"name"`
++			Data    struct {
++				Message string `json:"message"`
++			} `json:"data"`
++		} `json:"error"`
++		Part struct {
++			ID    string `json:"id"`
++			Text  string `json:"text"`
++			Tool  string `json:"tool"`
++			State struct {
++				Status string          `json:"status"`
++				Input  json.RawMessage `json:"input"`
++				Output string          `json:"output"`
++				Error  json.RawMessage `json:"error"`
++			} `json:"state"`
++		} `json:"part"`
++	}
++	if json.Unmarshal(line, &raw) != nil {
++		return nil
++	}
++	ev := streamEvent{sessionID: raw.SessionID}
++	why := firstText(raw.Error.Data.Message, raw.Error.Message, raw.Error.Name, "error")
++	switch raw.Type {
++	case "text":
++		ev.textDelta = raw.Part.Text
++	case "tool_use":
++		st := provider.CLIStep{ID: raw.Part.ID, Tool: toolName(raw.Part.Tool), Args: raw.Part.State.Input}
++		end := st
++		end.Done, end.Result = true, raw.Part.State.Output
++		if raw.Part.State.Status == "error" {
++			end.Result, end.Error = "", firstText(errorText(raw.Part.State.Error), "failed")
++			end.Refused = strings.Contains(strings.ToLower(end.Error), "permission")
++		}
++		ev.steps = []provider.CLIStep{st, end}
++	case "error":
++		ev.isFinal, ev.errText = true, "OpenCode: "+why
++	case "retry":
++		if raw.Attempt >= openCodeTries {
++			ev.isFinal, ev.stop, ev.errText = true, true, "OpenCode: "+why
++		}
++	}
++	return []streamEvent{ev}
++}
++
++// errorText is an error that is a text or has one.
++func errorText(raw json.RawMessage) string {
++	var text string
++	if json.Unmarshal(raw, &text) == nil {
++		return text
++	}
++	var with struct {
++		Message string `json:"message"`
++	}
++	_ = json.Unmarshal(raw, &with)
++	return with.Message
++}
+diff --git a/internal/agentcli/run.go b/internal/agentcli/run.go
+new file mode 100644
+index 00000000..6972e007
+--- /dev/null
++++ b/internal/agentcli/run.go
+@@ -0,0 +1,195 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package agentcli
++
++import (
++	"bufio"
++	"bytes"
++	"context"
++	"encoding/json"
++	"fmt"
++	"os"
++	"strings"
++	"time"
++
++	"memo/internal/provider"
++)
++
++// memoToolLimit is how long an agent has to wait for a tool of Memo: some ask the
++// person first.
++const memoToolLimit = 15 * time.Minute
++
++// longestArgument is where a message no longer goes in as an argument: Linux takes no
++// single one above 128 KB, and people paste whole documents.
++const longestArgument = 100_000
++
++// limited reports whether the agent answers only: nobody gave it a folder.
++func limited(req provider.ChatRequest) bool { return askedOnly() && req.WorkDir == "" }
++
++// program is one start of an agent.
++type program struct {
++	path, name string
++	args, env  []string
++	message    string
++	stdinArg   string // what stands for "the message is on the input", if anything
++	parse      func(line []byte) []streamEvent
++}
++
++// run starts the agent and turns what it prints into chunks. Every way out of it sends
++// a last one with Done: the window waits for that.
++func run(ctx context.Context, req provider.ChatRequest, p program) (<-chan provider.StreamChunk, error) {
++	args := p.args
++	long := len(p.message) > longestArgument
++	switch {
++	case !long:
++		args = append(args, "--", p.message) // it may begin with a dash
++	case p.stdinArg != "":
++		args = append(args, p.stdinArg)
++	}
++	ctx, cancel := context.WithCancel(ctx)
++	cmd := execCommandContext(ctx, p.path, args...)
++	if long {
++		cmd.Stdin = strings.NewReader(p.message)
++	}
++	cmd.WaitDelay = cliProcessWaitDelay
++	cmd.SysProcAttr = newSysProcAttr()
++	cmd.Cancel = func() error { return killProcessGroup(cmd) }
++	cmd.Env = append(os.Environ(), p.env...)
++	if m := req.CLI.Memo; m != nil {
++		cmd.Env = append(cmd.Env, provider.RunTokenEnv+"="+m.RunToken)
++		for k, v := range m.Env {
++			cmd.Env = append(cmd.Env, k+"="+v)
++		}
++	}
++	if req.WorkDir != "" {
++		cmd.Dir = req.WorkDir
++	} else if limited(req) {
++		cmd.Dir = req.CLI.EmptyDir
++	}
++	stdout, err := cmd.StdoutPipe()
++	if err != nil {
++		cancel()
++		return nil, fmt.Errorf("%s: stdout pipe: %w", p.name, err)
++	}
++	var stderr bytes.Buffer
++	cmd.Stderr = &stderr
++	if err := cmd.Start(); err != nil {
++		cancel()
++		return nil, fmt.Errorf("%s: could not start %q — is it installed and on PATH? (%w)", p.name, p.path, err)
++	}
++
++	ch := make(chan provider.StreamChunk, 128)
++	go func() {
++		defer close(ch)
++		defer cancel()
++		scanner := bufio.NewScanner(stdout)
++		scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
++		var sessionID string
++		for scanner.Scan() {
++			if len(scanner.Bytes()) == 0 {
++				continue
++			}
++			for _, ev := range p.parse(scanner.Bytes()) {
++				if ev.sessionID != "" {
++					sessionID = ev.sessionID
++				}
++				if ev.textDelta != "" {
++					send(ctx, ch, provider.StreamChunk{Content: ev.textDelta})
++				}
++				for _, step := range ev.steps {
++					send(ctx, ch, provider.StreamChunk{CLIStep: &step})
++				}
++				if !ev.isFinal {
++					continue
++				}
++				last := provider.StreamChunk{Done: true, FinishReason: "stop", CLISessionID: sessionID}
++				if ev.errText != "" {
++					last = provider.StreamChunk{Error: ev.errText, Done: true, CLISessionID: sessionID}
++				}
++				send(ctx, ch, last)
++				if ev.stop {
++					cancel()
++				}
++				_ = cmd.Wait()
++				return
++			}
++		}
++		tooLong := scanner.Err()
++		if tooLong != nil {
++			cancel() // nobody reads any more, and it would wait for that
++		}
++		waitErr := cmd.Wait()
++		if tooLong != nil {
++			waitErr = tooLong
++		}
++		if waitErr != nil {
++			msg := firstText(strings.TrimSpace(stderr.String()), waitErr.Error())
++			send(ctx, ch, provider.StreamChunk{Error: p.name + ": " + msg, Done: true, CLISessionID: sessionID})
++			return
++		}
++		send(ctx, ch, provider.StreamChunk{Done: true, FinishReason: "stop", CLISessionID: sessionID})
++	}()
++	return ch, nil
++}
++
++// memoTools are Memo's names for what the agents have too, so that a person reads the
++// same words whoever does it.
++var memoTools = map[string]string{
++	"bash": "run_command", "read": "read_file", "write": "write_file",
++	"edit": "edit_file", "multiedit": "edit_file", "patch": "edit_file", "apply_patch": "edit_file", "notebookedit": "edit_file",
++	"glob": "search_files", "grep": "search_content", "list": "list_directory", "ls": "list_directory",
++	"websearch": "web_search", "webfetch": "fetch_page",
++}
++
++// toolName is the name Memo has for a tool of an agent.
++func toolName(name string) string {
++	for _, prefix := range []string{"mcp__memo__", "memo_"} {
++		if own, ok := strings.CutPrefix(name, prefix); ok {
++			return own
++		}
++	}
++	if known, ok := memoTools[strings.ToLower(name)]; ok {
++		return known
++	}
++	return name
++}
++
++// contentText is the text of a tool's result: a string, or a list of parts.
++func contentText(raw json.RawMessage) string {
++	var text string
++	if len(raw) == 0 || json.Unmarshal(raw, &text) == nil {
++		return text
++	}
++	var parts []struct {
++		Text string `json:"text"`
++	}
++	_ = json.Unmarshal(raw, &parts)
++	var lines []string
++	for _, p := range parts {
++		if p.Text != "" {
++			lines = append(lines, p.Text)
++		}
++	}
++	return strings.Join(lines, "\n")
++}
++
++func jsonArgs(key string, value any) json.RawMessage {
++	raw, _ := json.Marshal(map[string]any{key: value})
++	return raw
++}
++
++func firstText(texts ...string) string {
++	for _, t := range texts {
++		if t != "" {
++			return t
++		}
++	}
++	return ""
++}
++
++func withPicturePaths(message string, pictures []string) string {
++	for _, path := range pictures {
++		message += "\n\nAttached picture: " + path
++	}
++	return message
++}
+diff --git a/internal/api/types.go b/internal/api/types.go
+index ba328ef0..219a2d1b 100644
+--- a/internal/api/types.go
++++ b/internal/api/types.go
+@@ -175,6 +175,7 @@ type StreamChunk struct {
+ 	Thinking     string        `json:"thinking,omitempty"`
+ 	Done         bool          `json:"done"`
+ 	Error        string        `json:"error,omitempty"`
++	ErrorCode    string        `json:"error_code,omitempty"` // for a client that acts on it
+ 	FinishReason string        `json:"finish_reason,omitempty"`
+ 	Stats        *MessageStats `json:"stats,omitempty"`
+ }
+diff --git a/internal/app/activity.go b/internal/app/activity.go
+index 6fdb31ce..3da6e10f 100644
+--- a/internal/app/activity.go
++++ b/internal/app/activity.go
+@@ -54,6 +54,8 @@ type activityTracker struct {
+ 	gen     uint64        // invalidates a stale auto-idle timer race
+ 	changed chan struct{} // closed and replaced when status or chats changes
+ 	chats   uint64        // see models.ActivityStatus
++	// assistants likewise.
++	assistants uint64
+ }
+ 
+ // globalActivity is intentionally package-level, not a field on *App: the
+@@ -91,6 +93,15 @@ func chatsChanged() {
+ 	t.wakeLocked()
+ }
+ 
++// assistantsChanged tells them that an assistant may be ready now, or no longer.
++func assistantsChanged() {
++	t := globalActivity
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	t.assistants++
++	t.wakeLocked()
++}
++
+ // noteQuestion remembers a step that waits for the person, and forgets it with
+ // the next thing that step says.
+ func (t *activityTracker) noteQuestion(step *agent.Step, st models.ActivityStatus) {
+@@ -193,40 +204,44 @@ func beginTurn() (end func()) {
+ // decorative desktop companion, not a queue or per-session record. Live Mode's
+ // activity signal is wired separately, see wireLiveModeActivityHook.
+ func wireGlobalActivityHook() {
+-	agent.GlobalActivityHook = func(ev agent.AgentEvent) {
+-		st := models.ActivityStatus{ToolName: ev.ToolName, Action: agent.SystemAction(ev.ToolName, ev.Args)}
+-		waiting := ev.Step != nil && ev.Step.State == agent.StepWaiting
+-		globalActivity.noteQuestion(ev.Step, st)
+-		switch ev.Type {
+-		case agent.EventToolExecuting, agent.EventPermissionRequest:
+-			switch {
+-			case waiting || ev.Type == agent.EventPermissionRequest:
+-				st.State = models.ActivityWaiting
+-			case codeModeWriteTools[ev.ToolName]:
+-				st.State = models.ActivityWriting
+-			default:
+-				st.State = models.ActivityTool
+-			}
+-			setActivityStatus(st)
+-		case agent.EventToolResult:
+-			st.State = models.ActivityGenerating
+-			if waiting {
+-				st.State = models.ActivityWaiting
+-			}
+-			setActivityStatus(st)
+-		case agent.EventToolError, agent.EventPermissionDenied:
+-			// The model reads the refusal and goes on; outside a turn it is over.
+-			globalActivity.mu.Lock()
+-			inTurn := globalActivity.turns > 0
+-			globalActivity.mu.Unlock()
+-			if inTurn {
+-				setActivity(models.ActivityGenerating, "")
+-			} else {
+-				setActivity(models.ActivityIdle, "")
+-			}
+-		case agent.EventFinalResponse:
+-			setActivity(models.ActivityDone, "")
++	agent.GlobalActivityHook = func(ev agent.AgentEvent) { noteActivity(ev, "", "") }
++}
++
++// noteActivity shows what ev says. chat and assistant are known for a step of another
++// assistant only.
++func noteActivity(ev agent.AgentEvent, chat, assistant string) {
++	st := models.ActivityStatus{ToolName: ev.ToolName, Action: agent.SystemAction(ev.ToolName, ev.Args), Chat: chat, Assistant: assistant}
++	waiting := ev.Step != nil && ev.Step.State == agent.StepWaiting
++	globalActivity.noteQuestion(ev.Step, st)
++	switch ev.Type {
++	case agent.EventToolExecuting, agent.EventPermissionRequest:
++		switch {
++		case waiting || ev.Type == agent.EventPermissionRequest:
++			st.State = models.ActivityWaiting
++		case codeModeWriteTools[ev.ToolName]:
++			st.State = models.ActivityWriting
++		default:
++			st.State = models.ActivityTool
++		}
++		setActivityStatus(st)
++	case agent.EventToolResult:
++		st.State = models.ActivityGenerating
++		if waiting {
++			st.State = models.ActivityWaiting
++		}
++		setActivityStatus(st)
++	case agent.EventToolError, agent.EventPermissionDenied:
++		// The model reads the refusal and goes on; outside a turn it is over.
++		globalActivity.mu.Lock()
++		inTurn := globalActivity.turns > 0
++		globalActivity.mu.Unlock()
++		if inTurn {
++			setActivity(models.ActivityGenerating, "")
++		} else {
++			setActivity(models.ActivityIdle, "")
+ 		}
++	case agent.EventFinalResponse:
++		setActivity(models.ActivityDone, "")
+ 	}
+ }
+ 
+@@ -278,6 +293,6 @@ func (a *App) WatchActivity() (models.ActivityStatus, <-chan struct{}) {
+ 	globalActivity.mu.Lock()
+ 	defer globalActivity.mu.Unlock()
+ 	st := globalActivity.status
+-	st.Chats = globalActivity.chats
++	st.Chats, st.Assistants = globalActivity.chats, globalActivity.assistants
+ 	return st, globalActivity.changed
+ }
+diff --git a/internal/app/app.go b/internal/app/app.go
+index 2ec02ff3..cbdaf9d2 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -417,6 +417,12 @@ type App struct {
+ 
+ 	// claudeCode is Claude Code itself, for a Claude subscription (subs_claude.go).
+ 	claudeCode claudeCodeAccount
++	// codexLogin signs in to Codex itself (assistants_signin.go).
++	codexLogin claudeCodeAccount
++	// assistantRuns are the answers that other assistants are giving now.
++	assistantRuns assistantRuns
++	// assistantOut remembers whose sign-in was refused.
++	assistantOut signedOutAssistants
+ 	// subs is the CLIProxyAPI sidecar manager (see subs.go), created lazily.
+ 	subs                *cliproxy.Manager
+ 	subsMu              sync.Mutex
+diff --git a/internal/app/assistant_runs.go b/internal/app/assistant_runs.go
+new file mode 100644
+index 00000000..f0f90702
+--- /dev/null
++++ b/internal/app/assistant_runs.go
+@@ -0,0 +1,406 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"slices"
++	"strings"
++	"sync"
++	"time"
++
++	"memo/internal/agent"
++	"memo/internal/api"
++	"memo/internal/bysystem"
++	"memo/internal/config"
++	"memo/internal/logx"
++	"memo/internal/mcpinstall"
++	"memo/internal/mcpserver"
++	"memo/internal/provider"
++	"memo/internal/remoteauth"
++)
++
++// While another assistant answers a chat, it is connected to Memo for just that long,
++// with a token of its own. So its tools are there however it was installed, and what
++// they have to ask is asked in the chat.
++
++const runTokenPrefix = "memo-run-"
++
++// assistantRun is one answer that is being given.
++type assistantRun struct {
++	token  string
++	client mcpserver.Client
++	turn   *assistantTurn
++}
++
++type assistantRuns struct {
++	mu      sync.Mutex
++	byToken map[string]*assistantRun
++}
++
++func (r *assistantRuns) begin(c mcpserver.Client, turn *assistantTurn) *assistantRun {
++	run := &assistantRun{token: runTokenPrefix + remoteauth.GenerateDeviceToken(), turn: turn}
++	c.Run, c.Asked = run.token, turn.asked
++	run.client = c
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	if r.byToken == nil {
++		r.byToken = map[string]*assistantRun{}
++	}
++	r.byToken[run.token] = run
++	return run
++}
++
++func (r *assistantRuns) end(run *assistantRun) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	delete(r.byToken, run.token)
++}
++
++func (r *assistantRuns) client(token string) (mcpserver.Client, bool) {
++	if !strings.HasPrefix(token, runTokenPrefix) {
++		return mcpserver.Client{}, false
++	}
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	run, ok := r.byToken[token]
++	if !ok {
++		return mcpserver.Client{}, false
++	}
++	return run.client, true
++}
++
++// ownClient names an assistant that nobody has connected yet.
++func ownClient(o otherAssistant) string { return "assistant:" + o.id }
++
++// withoutRecord finds the client of a run that is in no list.
++func (r *assistantRuns) withoutRecord(id string) (mcpserver.Client, bool) {
++	if !strings.HasPrefix(id, "assistant:") {
++		return mcpserver.Client{}, false
++	}
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	for _, run := range r.byToken {
++		if run.client.ID == id {
++			return run.client, true
++		}
++	}
++	return mcpserver.Client{}, false
++}
++
++func (r *assistantRuns) ask(ctx context.Context, token string, q mcpserver.ApprovalRequest) (mcpserver.ApprovalAnswer, error) {
++	r.mu.Lock()
++	run, ok := r.byToken[token]
++	r.mu.Unlock()
++	if !ok {
++		return mcpserver.ApprovalRefused, nil // the answer is over
++	}
++	return run.turn.ask(ctx, q)
++}
++
++// runClient gives a run the rights that its assistant has now.
++func (a *App) runClient(c mcpserver.Client) (mcpserver.Client, bool) {
++	now, ok := mcpBackend{a}.ClientByID(c.ID)
++	now.Run, now.Asked = c.Run, c.Asked
++	return now, ok
++}
++
++// SystemAgentGroups is what an agent may use on a system that Memo is part of:
++// everything. The person of such a system wants it to be able to do what Memo can.
++// Sending something still asks them each time.
++func SystemAgentGroups() []string {
++	return slices.DeleteFunc(mcpserver.KnownGroups(), func(g string) bool { return g == mcpserver.GroupMemoryWrite })
++}
++
++// AgentsFollowedPath is where `memo mcp follow` keeps what it has done.
++func AgentsFollowedPath() string { return filepath.Join(config.ConfigDir(), "agents-followed.json") }
++
++func assistantsBySystem() bool { return bysystem.Installed() }
++
++// connectionFor finds how o reaches Memo's tools. It has none only when the person
++// wanted that: they disconnected it, deleted it from the list, or turned the
++// connections off.
++func (a *App) connectionFor(o otherAssistant) (provider.CLIServer, mcpserver.Client, bool) {
++	no := func() (provider.CLIServer, mcpserver.Client, bool) {
++		return provider.CLIServer{}, mcpserver.Client{}, false
++	}
++	if a.cfg == nil {
++		return no()
++	}
++	in, err := newMCPInstaller(a, a.WebServerPort())
++	if err != nil {
++		logx.Printf("assistants: %v", err)
++		return no()
++	}
++	command, args, env := in.Start()
++	server := provider.CLIServer{Command: command, Args: args, Env: env}
++	recs, err := in.Load()
++	if err != nil {
++		logx.Printf("assistants: %v", err)
++		return no()
++	}
++	enabled, clients, _ := a.GetMCPStatus()
++	if i := slices.IndexFunc(recs, func(r mcpinstall.Record) bool { return r.Agent == o.id }); i >= 0 {
++		c, ok := mcpBackend{a}.ClientByID(recs[i].ClientID)
++		return server, c, ok && enabled
++	}
++	if !assistantsBySystem() || mcpinstall.WasOffered(AgentsFollowedPath(), o.id) {
++		return no()
++	}
++	if !enabled {
++		if len(clients) > 0 {
++			return no()
++		}
++		// Nobody has decided anything yet. The first one that is connected turns it on.
++		if err := a.SetMCPEnabled(true); err != nil {
++			logx.Printf("assistants: %v", err)
++			return no()
++		}
++	}
++	return server, mcpserver.Client{ID: ownClient(o), Name: o.name, Groups: SystemAgentGroups(), MemoryScope: mcpserver.MemoryScopeGeneral}, true
++}
++
++// assistantFolder is where an assistant works in a chat without a folder. It is always
++// the same: Claude Code finds its conversations by it.
++func assistantFolder() (string, error) {
++	dir, err := filepath.Abs(config.DataPath("assistants", "work"))
++	if err != nil {
++		return "", err
++	}
++	return dir, os.MkdirAll(dir, 0o700)
++}
++
++// maxStepResult is how much of what a tool brought is kept with the chat.
++const maxStepResult = 16 << 10
++
++// assistantTurn turns what an assistant does into the events of Memo's own turns.
++type assistantTurn struct {
++	a         *App
++	chatID    string
++	assistant string
++	asked     string          // what the person wrote
++	ctx       context.Context // ends with the turn
++	out       func(api.StreamChunk)
++	events    agentEventLog
++
++	mu     sync.Mutex
++	over   bool
++	text   string // said, but not yet known whether it is the answer
++	calls  []*assistantCall
++	parked map[string]*agent.Step // waits at the system service; the same call comes again
++	after  *agent.Step            // ended, until something is said about it
++}
++
++type assistantCall struct {
++	id, tool string
++	args     json.RawMessage
++	step     *agent.Step
++	refused  bool
++	since    time.Time
++}
++
++func callKey(tool string, args json.RawMessage) string {
++	var v any
++	if json.Unmarshal(args, &v) == nil {
++		if same, err := json.Marshal(v); err == nil {
++			args = same
++		}
++	}
++	return tool + " " + string(args)
++}
++
++// emitLocked records an event and sends it. The caller holds mu.
++func (t *assistantTurn) emitLocked(ev agent.AgentEvent, step *agent.Step) {
++	if t.over {
++		return
++	}
++	if step != nil {
++		now := *step
++		ev.Step = &now
++	}
++	if ev.Type == agent.EventNarrationDelta {
++		t.events.noteDelta(ev.Content)
++	} else {
++		if ev.Type == agent.EventNarration {
++			t.events.resetLive()
++		}
++		t.events.add(ev)
++		noteActivity(ev, t.chatID, t.assistant)
++	}
++	raw, _ := json.Marshal(ev)
++	t.out(api.StreamChunk{Content: string(raw), FinishReason: "agent_event"})
++}
++
++// say takes a piece of text. It is shown at once; whether it belongs to the answer or
++// was said on the way is known when the next thing happens.
++func (t *assistantTurn) say(text string) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	t.text += text
++	t.emitLocked(agent.AgentEvent{Type: agent.EventNarrationDelta, Content: text}, nil)
++}
++
++func (t *assistantTurn) onTheWayLocked() {
++	if strings.TrimSpace(t.text) == "" {
++		return
++	}
++	ev := agent.AgentEvent{Type: agent.EventNarration, Content: t.text}
++	t.text = ""
++	step := t.after
++	if step != nil {
++		step.Found = agent.FirstSentence(ev.Content)
++	}
++	t.after = nil
++	t.emitLocked(ev, step)
++}
++
++// step takes the beginning or the end of a call.
++func (t *assistantTurn) step(s provider.CLIStep) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	i := slices.IndexFunc(t.calls, func(c *assistantCall) bool { return c.id == s.ID && c.id != "" })
++	if !s.Done {
++		if i >= 0 {
++			return
++		}
++		t.onTheWayLocked()
++		c := t.beginLocked(s.Tool, s.Args)
++		c.id = s.ID
++		if c.step.State != agent.StepWaiting {
++			t.emitLocked(agent.AgentEvent{Type: agent.EventToolExecuting, ToolName: c.tool, Args: c.args}, c.step)
++		}
++		return
++	}
++	var c *assistantCall
++	if i >= 0 {
++		c = t.calls[i]
++	} else if s.Tool != "" {
++		t.onTheWayLocked()
++		c = t.beginLocked(s.Tool, s.Args) // it was only told when it had ended
++	} else {
++		return
++	}
++	t.calls = slices.DeleteFunc(t.calls, func(o *assistantCall) bool { return o == c })
++	if c.args == nil || len(s.Args) > 0 && string(s.Args) != "null" {
++		c.args = s.Args
++	}
++	ev := agent.AgentEvent{Type: agent.EventToolResult, ToolName: c.tool, Args: c.args, Result: s.Result, Error: s.Error, DurationMs: time.Since(c.since).Milliseconds()}
++	switch {
++	case s.Refused || c.refused:
++		ev.Type = agent.EventPermissionDenied
++	case s.Error != "":
++		ev.Type = agent.EventToolError
++	}
++	c.step.State = agent.Outcome(ev)
++	ev.Result, ev.Error = cutBytes(ev.Result, maxStepResult), cutBytes(ev.Error, maxStepResult)
++	if c.step.State == agent.StepWaiting || c.step.State == agent.StepWorking {
++		if t.parked == nil {
++			t.parked = map[string]*agent.Step{}
++		}
++		t.parked[callKey(c.tool, c.args)] = c.step
++	} else {
++		t.after = c.step
++	}
++	t.emitLocked(ev, c.step)
++}
++
++// beginLocked returns the call of tool that is not known by an id yet, or a new one.
++func (t *assistantTurn) beginLocked(tool string, args json.RawMessage) *assistantCall {
++	t.after = nil
++	for _, c := range t.calls {
++		if c.id == "" && c.tool == tool {
++			c.args = args
++			return c // Memo asked about it before the assistant said that it began
++		}
++	}
++	c := &assistantCall{tool: tool, args: args, since: time.Now()}
++	key := callKey(tool, args)
++	if c.step = t.parked[key]; c.step != nil {
++		delete(t.parked, key)
++	} else {
++		c.step = &agent.Step{ID: agent.NewStepID(), State: agent.StepWorking}
++	}
++	t.calls = append(t.calls, c)
++	return c
++}
++
++// ask puts a question of Memo's own tools into the chat: something is to be sent.
++func (t *assistantTurn) ask(ctx context.Context, q mcpserver.ApprovalRequest) (mcpserver.ApprovalAnswer, error) {
++	if t.a.agentExecutor == nil {
++		return mcpserver.ApprovalRefused, errors.New("Memo's agent is not ready yet")
++	}
++	ctx, cancel := context.WithCancel(agent.WithPermissionWait(ctx, assistantAskWait))
++	defer cancel()
++	defer context.AfterFunc(t.ctx, cancel)()
++
++	t.mu.Lock()
++	var c *assistantCall
++	for _, open := range t.calls {
++		if open.tool == q.Tool && open.step.State == agent.StepWorking {
++			c = open
++			break
++		}
++	}
++	if c == nil {
++		c = t.beginLocked(q.Tool, nil)
++	}
++	c.step.State = agent.StepWaiting
++	if c.args == nil {
++		c.args = questionArgs(q)
++	}
++	args := c.args
++	t.mu.Unlock()
++
++	yes, err := t.a.agentExecutor.AskPerson(ctx, t.chatID,
++		agent.AgentEvent{ToolName: q.Tool, Args: args, DangerLevel: agent.Dangerous, Preview: q.Message},
++		func(ev agent.AgentEvent) {
++			t.mu.Lock()
++			defer t.mu.Unlock()
++			t.emitLocked(ev, c.step)
++		})
++
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	c.step.State = agent.StepWorking
++	switch {
++	case errors.Is(err, agent.ErrPermissionTimeout), errors.Is(err, context.DeadlineExceeded):
++		return mcpserver.ApprovalExpired, nil
++	case err != nil || !yes:
++		c.refused = true
++		return mcpserver.ApprovalRefused, nil
++	}
++	t.emitLocked(agent.AgentEvent{Type: agent.EventToolExecuting, ToolName: c.tool, Args: c.args}, c.step)
++	return mcpserver.ApprovalGranted, nil
++}
++
++// assistantAskWait is how long such a question waits before anybody has seen it.
++const assistantAskWait = 10 * time.Minute
++
++func questionArgs(q mcpserver.ApprovalRequest) json.RawMessage {
++	args := map[string]string{}
++	for _, f := range q.Fields {
++		args[f.Name] = f.Value
++	}
++	raw, _ := json.Marshal(args)
++	return raw
++}
++
++// end closes the turn and returns the answer and what was done for it. Nothing is sent
++// after it.
++func (t *assistantTurn) end() (answer string, events []any) {
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	t.over = true
++	return t.text, t.events.snapshot()
++}
++
++func cutBytes(s string, limit int) string {
++	if len(s) <= limit {
++		return s
++	}
++	return strings.ToValidUTF8(s[:limit], "") + "…"
++}
+diff --git a/internal/app/assistants.go b/internal/app/assistants.go
+new file mode 100644
+index 00000000..f8c23248
+--- /dev/null
++++ b/internal/app/assistants.go
+@@ -0,0 +1,310 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"encoding/json"
++	"fmt"
++	"os"
++	"path/filepath"
++	"regexp"
++	"runtime"
++	"slices"
++	"strings"
++	"sync"
++	"time"
++
++	"memo/internal/agentcli"
++	"memo/internal/api"
++	"memo/internal/provider"
++)
++
++// The assistants that a person can talk to: Memo, and the programs of other makers
++// that Memo runs for them. Whether one can be used is read from files. Starting the
++// programs to ask them would take seconds, and the list is shown all the time.
++
++const (
++	assistantReady   = "ready"
++	assistantSignIn  = "sign-in"
++	assistantMissing = "missing"
++)
++
++// Assistant is one entry of GET /api/assistants.
++type Assistant struct {
++	ID    string `json:"id"`
++	Name  string `json:"name"`
++	State string `json:"state"`
++}
++
++type otherAssistant struct {
++	id, name, command string
++	signedIn          func(home string) bool
++}
++
++func (o otherAssistant) provider() provider.ProviderType {
++	return provider.ProviderType(o.id + "-cli")
++}
++
++var otherAssistants = []otherAssistant{
++	{"claude-code", "Claude", "claude", claudeSignedIn},
++	{"codex", "Codex", "codex", codexSignedIn},
++	{"opencode", "OpenCode", "opencode", openCodeSetUp},
++}
++
++func findAssistant(id string) (otherAssistant, bool) {
++	i := slices.IndexFunc(otherAssistants, func(o otherAssistant) bool { return o.id == id })
++	if i < 0 {
++		return otherAssistant{}, false
++	}
++	return otherAssistants[i], true
++}
++
++// KnownAssistant reports whether id is one of the programs of other makers.
++func KnownAssistant(id string) bool {
++	_, ok := findAssistant(id)
++	return ok
++}
++
++// Assistants lists them all, Memo first.
++func (a *App) Assistants() []Assistant {
++	list := []Assistant{{provider.AssistantMemo, "Memo", assistantReady}}
++	for _, o := range otherAssistants {
++		list = append(list, Assistant{o.id, o.name, a.assistantState(o)})
++	}
++	return list
++}
++
++// AssistantsJSON is Assistants for the web server, which cannot import this package.
++func (a *App) AssistantsJSON() any { return a.Assistants() }
++
++func (a *App) assistantState(o otherAssistant) string {
++	if cfg, ok := a.cliConfig(o.provider()); ok && strings.TrimSpace(cfg.BaseURL) != "" {
++		if _, there := agentcli.Find(cfg.BaseURL); there {
++			return assistantReady // a program that the person pointed to: they know it
++		}
++	}
++	if _, there := agentcli.Find(o.command); !there {
++		return assistantMissing
++	}
++	home, err := os.UserHomeDir()
++	if err != nil || !o.signedIn(home) || a.assistantOut.is(o.id, home) {
++		return assistantSignIn
++	}
++	return assistantReady
++}
++
++// cliConfig is what the person set up for an agent in Memo's settings, if anything.
++func (a *App) cliConfig(t provider.ProviderType) (provider.ProviderConfig, bool) {
++	a.providerMu.RLock()
++	cfgMgr := a.providerCfgMgr
++	a.providerMu.RUnlock()
++	if cfgMgr != nil {
++		for _, p := range cfgMgr.GetEnabled() {
++			if p.Type == t {
++				return p, true
++			}
++		}
++	}
++	return provider.ProviderConfig{}, false
++}
++
++// ── signed in or not, by the files of each program ───────────────────────
++
++func claudeFolder(home string) string {
++	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
++		return dir
++	}
++	return filepath.Join(home, ".claude")
++}
++
++func codexFolder(home string) string {
++	if dir := os.Getenv("CODEX_HOME"); dir != "" {
++		return dir
++	}
++	return filepath.Join(home, ".codex")
++}
++
++func anyEnv(names ...string) bool {
++	return slices.ContainsFunc(names, func(n string) bool { return os.Getenv(n) != "" })
++}
++
++// keychain: Claude Code keeps its sign-in there and leaves only the name in a file.
++const keychain = runtime.GOOS == "darwin"
++
++// claudeOwnWay finds an access to Claude that is set up in its settings: a key, a
++// program that brings one, or another company's cloud.
++var claudeOwnWay = regexp.MustCompile(`"(apiKeyHelper|ANTHROPIC_[A-Z_]*(KEY|TOKEN|URL)|CLAUDE_CODE_USE_[A-Z]+)"`)
++
++func claudeSignedIn(home string) bool {
++	if anyEnv("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_USE_BEDROCK", "CLAUDE_CODE_USE_VERTEX") {
++		return true
++	}
++	var stored struct {
++		OAuth struct {
++			Access  string `json:"accessToken"`
++			Refresh string `json:"refreshToken"`
++		} `json:"claudeAiOauth"`
++	}
++	if readJSONFile(claudeCredentials(home), &stored); stored.OAuth.Access != "" || stored.OAuth.Refresh != "" {
++		return true
++	}
++	var general struct {
++		Key     string          `json:"primaryApiKey"`
++		Account json.RawMessage `json:"oauthAccount"`
++	}
++	readJSONFile(filepath.Join(home, ".claude.json"), &general)
++	if general.Key != "" || keychain && len(general.Account) > 2 {
++		return true
++	}
++	settings, _ := os.ReadFile(filepath.Join(claudeFolder(home), "settings.json"))
++	return claudeOwnWay.Match(settings)
++}
++
++func claudeCredentials(home string) string {
++	return filepath.Join(claudeFolder(home), ".credentials.json")
++}
++
++// codexOwnWay finds in Codex's settings a model that needs no account of OpenAI, or a
++// sign-in that is kept where files do not show it.
++var codexOwnWay = regexp.MustCompile(`(?m)^\s*(model_provider\s*=\s*"[^"]+"|oss_provider\s*=|cli_auth_credentials_store\s*=\s*"keyring")`)
++
++func codexSignedIn(home string) bool {
++	if anyEnv("CODEX_API_KEY", "CODEX_ACCESS_TOKEN") {
++		return true
++	}
++	var stored struct {
++		Key    string `json:"OPENAI_API_KEY"`
++		Tokens struct {
++			Access string `json:"access_token"`
++		} `json:"tokens"`
++	}
++	if readJSONFile(codexCredentials(home), &stored); stored.Key != "" || stored.Tokens.Access != "" {
++		return true
++	}
++	settings, _ := os.ReadFile(filepath.Join(codexFolder(home), "config.toml"))
++	return codexOwnWay.Match(settings)
++}
++
++func codexCredentials(home string) string { return filepath.Join(codexFolder(home), "auth.json") }
++
++// openCodeSetUp: OpenCode works with the models of many makers and is set up in its own
++// window. That it was used there once is all that can be seen from outside.
++func openCodeSetUp(home string) bool {
++	data := os.Getenv("XDG_DATA_HOME")
++	if data == "" {
++		data = filepath.Join(home, ".local", "share")
++	}
++	for _, name := range []string{"auth.json", "opencode.db"} {
++		if st, err := os.Stat(filepath.Join(data, "opencode", name)); err == nil && st.Size() > 2 {
++			return true
++		}
++	}
++	return false
++}
++
++func readJSONFile(path string, into any) {
++	if raw, err := os.ReadFile(path); err == nil {
++		_ = json.Unmarshal(raw, into)
++	}
++}
++
++// signedOutAssistants remembers whose sign-in the maker has refused, until the file it
++// is kept in changes: it is there and good for nothing.
++type signedOutAssistants struct {
++	mu   sync.Mutex
++	when map[string]time.Time // the change time of the file at that moment
++}
++
++func credentialsTime(id, home string) (t time.Time) {
++	path := ""
++	switch id {
++	case "claude-code":
++		path = claudeCredentials(home)
++	case "codex":
++		path = codexCredentials(home)
++	}
++	if st, err := os.Stat(path); err == nil {
++		t = st.ModTime()
++	}
++	return t
++}
++
++func (s *signedOutAssistants) is(id, home string) bool {
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	then, ok := s.when[id]
++	return ok && then.Equal(credentialsTime(id, home))
++}
++
++func (s *signedOutAssistants) note(id string) {
++	home, err := os.UserHomeDir()
++	if err != nil || credentialsTime(id, home).IsZero() {
++		return // nothing that a new sign-in would replace
++	}
++	s.mu.Lock()
++	defer s.mu.Unlock()
++	if s.when == nil {
++		s.when = map[string]time.Time{}
++	}
++	s.when[id] = credentialsTime(id, home)
++}
++
++// signInRefused finds in the words of Claude Code and Codex that they need a sign-in.
++var signInRefused = regexp.MustCompile(`(?i)not logged in|please run /login|invalid api key|authentication_error|oauth token has (expired|been revoked)|401 unauthorized|refresh token (was|has)|token_expired|please (log|sign) (in|out and)`)
++
++// ── chats ────────────────────────────────────────────────────────────────
++
++const (
++	codeAssistantUnknown  = "assistant_unknown"
++	codeAssistantNotReady = "assistant_not_ready"
++)
++
++// NewChatWith begins a chat that assistant answers; it stays with it. Memo itself is
++// "memo" or "". No chat is made when the assistant cannot be used.
++func (a *App) NewChatWith(assistant string, activate bool) (string, error) {
++	start := a.NewChat
++	if !activate {
++		start = a.NewChatNoActivate
++	}
++	if assistant == "" || assistant == provider.AssistantMemo {
++		return start(), nil
++	}
++	o, ok := findAssistant(assistant)
++	if !ok {
++		return "", &WordedError{code: codeAssistantUnknown, text: a.t("Bu yardımcı Memo'da yok.", "Memo does not know this assistant.")}
++	}
++	if err := a.assistantUsable(o); err != nil {
++		return "", err
++	}
++	id := start()
++	if id == "" {
++		return "", fmt.Errorf("sessions not initialized")
++	}
++	return id, a.SetChatCLIProvider(id, string(o.provider()))
++}
++
++// assistantUsable is nil, or says in words what is missing and what to do.
++func (a *App) assistantUsable(o otherAssistant) error {
++	switch a.assistantState(o) {
++	case assistantMissing:
++		return &WordedError{code: codeAssistantNotReady, text: fmt.Sprintf(a.t(
++			"%s bu bilgisayarda kurulu değil. Memo'nun penceresinden kurabilirsin.",
++			"%s is not installed on this computer. You can install it in Memo's window."), o.name)}
++	case assistantSignIn:
++		return a.signInNeeded(o)
++	}
++	return nil
++}
++
++func (a *App) signInNeeded(o otherAssistant) error {
++	return &WordedError{code: codeAssistantNotReady, text: fmt.Sprintf(a.t(
++		"%s için giriş yapman gerekiyor. Memo'nun penceresinden giriş yapabilirsin.",
++		"You need to sign in to %s. You can do that in Memo's window."), o.name)}
++}
++
++func notReadyStream(err error) <-chan api.StreamChunk {
++	ch := make(chan api.StreamChunk, 1)
++	ch <- api.StreamChunk{Error: err.Error(), ErrorCode: codeAssistantNotReady, Done: true}
++	close(ch)
++	return ch
++}
+diff --git a/internal/app/assistants_signin.go b/internal/app/assistants_signin.go
+new file mode 100644
+index 00000000..d294e76e
+--- /dev/null
++++ b/internal/app/assistants_signin.go
+@@ -0,0 +1,60 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"fmt"
++
++	"memo/internal/agentcli"
++	"memo/internal/mcpinstall"
++	"memo/internal/models"
++)
++
++// Installing another assistant and signing in to it, from Memo's window. It goes the
++// way of the subscriptions (POST /api/subscriptions, action "login"): the provider is
++// assistantLogin and the id of the assistant.
++const assistantLogin = "assistant:"
++
++func (a *App) startAssistantLogin(id string, open bool) (string, error) {
++	o, ok := findAssistant(id)
++	if !ok {
++		return "", &WordedError{code: codeAssistantUnknown, text: a.t("Bu yardımcı Memo'da yok.", "Memo does not know this assistant.")}
++	}
++	path, there := agentcli.Find(o.command)
++	if !there {
++		if err := wantAgent(o.id); err != nil {
++			return "", err
++		}
++		text := fmt.Sprintf(a.t("%s indirilip kuruluyor. Bu birkaç dakika sürebilir.", "%s is being downloaded and installed. This can take a few minutes."), o.name)
++		if mcpinstall.FetchFailed(AgentsFollowedPath(), o.id) {
++			text = fmt.Sprintf(a.t("%s henüz kurulamadı, Memo yeniden deniyor. İnternet bağlantını kontrol et.",
++				"%s could not be installed yet, Memo keeps trying. Check your internet connection."), o.name)
++		}
++		return "", &models.SubscriptionPreparing{Text: text}
++	}
++	assistantsChanged() // it may have just been installed
++	who := assistantLogin + o.id
++	switch o.id {
++	case "claude-code":
++		return a.startClaudeLogin(who, open)
++	case "codex":
++		url, err := a.codexLogin.startLogin(a.lifecycle(), programLogin{who: who, path: path, args: []string{"login"}}, assistantsChanged)
++		return a.showLoginPage(o.name, url, err, open)
++	}
++	return "", &WordedError{code: "own_sign_in", text: fmt.Sprintf(a.t(
++		"%s kuruldu. Hangi yapay zekâyı kullanacağını bir kez kendi penceresinde seçmen gerekiyor, sonra burada kullanabilirsin.",
++		"%s is installed. Choose once in its own window which AI it uses, then you can use it here."), o.name)}
++}
++
++// withAssistantLogin puts such a sign-in into the state that the window asks for.
++func (a *App) withAssistantLogin(st models.SubscriptionsState) models.SubscriptionsState {
++	if st.Login.Running {
++		return st
++	}
++	for _, c := range []*claudeCodeAccount{&a.codexLogin, &a.claudeCode} {
++		if login := c.loginState(); login.Provider != "" && (login.Running || st.Login.Provider == "") {
++			st.Login = login
++		}
++	}
++	return st
++}
+diff --git a/internal/app/attachments.go b/internal/app/attachments.go
+index 1831bd9b..3390a931 100644
+--- a/internal/app/attachments.go
++++ b/internal/app/attachments.go
+@@ -328,15 +328,23 @@ func cliFiles(files []webserver.Upload, picture bool) *cliUpload {
+ 	return all[0]
+ }
+ 
+-// place writes the file into the chat's folder and saves the person's message.
+-// It returns what the CLI is told, and done, which is called when the job ends.
+-func (u *cliUpload) place(sm *sessions.Manager, chatID, userMsg string) (prompt string, done func(), err error) {
++// placedUpload is where the files of a message are for the CLI.
++type placedUpload struct {
++	prompt   string
++	pictures []string
++	dir      string
++	done     func() // called when the job ends
++}
++
++// place writes the file into the chat's folder and saves the person's message. asText:
++// the CLI only answers and may be unable to open a file, so it gets a document's text.
++func (u *cliUpload) place(sm *sessions.Manager, chatID, userMsg string, asText bool) (placedUpload, error) {
+ 	dir, err := filepath.Abs(config.DataPath("attachments", chatID))
+ 	if err != nil {
+-		return "", nil, err
++		return placedUpload{}, err
+ 	}
+ 	if err := os.MkdirAll(dir, 0o700); err != nil {
+-		return "", nil, err
++		return placedUpload{}, err
+ 	}
+ 	var paths []string
+ 	remove := func() {
+@@ -350,12 +358,19 @@ func (u *cliUpload) place(sm *sessions.Manager, chatID, userMsg string) (prompt
+ 		paths = append(paths, path)
+ 		if err := os.WriteFile(path, file.data, 0o600); err != nil {
+ 			remove()
+-			return "", nil, err
++			return placedUpload{}, err
+ 		}
+ 	}
+ 	if !u.picture {
+ 		sm.AddFileMessageToSession(chatID, userMsg, sessions.AttachedFile{Name: u.name, Path: paths[0]})
+-		return sessions.WithFile(userMsg, "Attached file: "+paths[0]), func() {}, nil
++		block := "Attached file: " + paths[0]
++		if asText {
++			if text, err := doctext.Extract(u.data); err == nil {
++				cut, percent := doctext.Cut(text, maxCLIDocument)
++				block = sessions.FileBlock(u.name, cut, percent)
++			}
++		}
++		return placedUpload{prompt: sessions.WithFile(userMsg, block), dir: dir, done: func() {}}, nil
+ 	}
+ 	// Pictures are kept sealed. These open copies are only for the CLI.
+ 	stored := []string{persistChatImage(u.name, u.data)}
+@@ -363,9 +378,12 @@ func (u *cliUpload) place(sm *sessions.Manager, chatID, userMsg string) (prompt
+ 		stored = append(stored, persistChatImage(file.name, file.data))
+ 	}
+ 	sm.AddPicturesToSession(chatID, userMsg, stored)
+-	return sessions.WithFile(userMsg, "Attached file: "+strings.Join(paths, "\nAttached file: ")), remove, nil
++	return placedUpload{prompt: userMsg, pictures: paths, dir: dir, done: remove}, nil
+ }
+ 
++// maxCLIDocument is how much of a document goes along with a message.
++const maxCLIDocument = 400_000
++
+ // removeAttachments deletes the pictures and files of messages that were just
+ // deleted. A deleted chat used to leave every photo in it on the disk for good.
+ // Only files Memo stored itself are touched, and none that another message still
+diff --git a/internal/app/auto_route.go b/internal/app/auto_route.go
+index 68e96fff..10c50a4d 100644
+--- a/internal/app/auto_route.go
++++ b/internal/app/auto_route.go
+@@ -88,7 +88,7 @@ func (a *App) autoRouteCandidates(ctx context.Context) []routeCandidate {
+ 	var out []routeCandidate
+ 	if a.providerCfgMgr != nil {
+ 		for _, cfg := range a.providerCfgMgr.GetEnabled() {
+-			if cfg.Type == provider.ProviderClaudeCodeCLI || cfg.Type == provider.ProviderCodexCLI || provider.IsOptInOnly(cfg.Type) {
++			if provider.IsCLI(cfg.Type) || provider.IsOptInOnly(cfg.Type) {
+ 				continue
+ 			}
+ 			ids := []string{cfg.Model}
+diff --git a/internal/app/cli_status.go b/internal/app/cli_status.go
+index 9f89c4d6..caf7c620 100644
+--- a/internal/app/cli_status.go
++++ b/internal/app/cli_status.go
+@@ -34,6 +34,8 @@ func cliBinaryName(cliType string) string {
+ 		return "claude"
+ 	case provider.ProviderCodexCLI:
+ 		return "codex"
++	case provider.ProviderOpenCodeCLI:
++		return "opencode"
+ 	default:
+ 		return ""
+ 	}
+diff --git a/internal/app/cli_stream.go b/internal/app/cli_stream.go
+index ad8513b6..5058204d 100644
+--- a/internal/app/cli_stream.go
++++ b/internal/app/cli_stream.go
+@@ -15,6 +15,8 @@ import (
+ 	"memo/internal/sessions"
+ )
+ 
++import "memo/internal/agent"
++
+ // SetChatCLIProvider/GetChatCLIProvider/SetChatCLIWorkdir/GetChatCLIWorkdir
+ // are thin App-level wrappers over sessions.Manager's per-chat CLI fields,
+ // for the webserver bridge (which doesn't call sessions.Manager directly).
+@@ -209,9 +211,9 @@ func (a *App) CancelCLIJob(chatID string) bool {
+ // every other chat in the app for that whole duration. Exclusivity here is
+ // per-chat only, via startCLIJob/finishCLIJob.
+ //
+-// Also deliberately bypasses routeStream/internal/agent entirely: Memo's own
+-// tool-execution pipeline must never run alongside a CLI provider, which
+-// does its own file/shell work internally and opaquely (yapacam.md §5).
++// Also deliberately bypasses routeStream entirely: Memo's own tool-execution
++// pipeline must never run alongside a CLI provider, which does its own work. What it
++// says about that becomes the same events (assistantTurn).
+ //
+ // The passed-in ctx (normally the HTTP request's) is intentionally NOT what
+ // controls the job's lifetime: it only says whether somebody is still reading.
+@@ -239,8 +241,15 @@ func (a *App) sendCLITurn(ctx context.Context, chatID, userMsg string, file *cli
+ 	}
+ 	// Claude Code and Codex run commands and change files, whatever is asked.
+ 	if !tools.AgentAllowed(ctx) {
+-		return errStreamChunk(a.t("⚠️ Hesabın yalnız sohbet edebiliyor; bu sohbette ise Claude Code ya da Codex çalışıyor. Başka bir sohbette sor.",
+-			"⚠️ Your account can only chat, and this chat runs Claude Code or Codex. Ask in another chat."))
++		return errStreamChunk(a.t("⚠️ Hesabın yalnız sohbet edebiliyor; bu sohbette ise başka bir yardımcı çalışıyor. Başka bir sohbette sor.",
++			"⚠️ Your account can only chat, and another assistant answers this chat. Ask in another chat."))
++	}
++	other, known := findAssistant(provider.AssistantOf(cliType))
++	if known && assistantsBySystem() {
++		// Never another one instead: what the person wrote would reach another company.
++		if err := a.assistantUsable(other); err != nil {
++			return notReadyStream(err)
++		}
+ 	}
+ 
+ 	jobBase := a.lifecycleCtx
+@@ -263,17 +272,25 @@ func (a *App) sendCLITurn(ctx context.Context, chatID, userMsg string, file *cli
+ 	// cancel/dismiss could race ahead of it, and a chat re-fetched from disk
+ 	// (leaving and returning to it) must always show the message the user
+ 	// actually sent, not just the reply.
++	req := provider.ChatRequest{
++		ResumeSessionID: sm.GetCLISessionID(chatID, cliType),
++		WorkDir:         sm.GetCLIWorkdir(chatID),
++		Model:           sm.GetCLIModel(chatID),
++	}
+ 	prompt, fileDone := userMsg, func() {}
+ 	if file == nil {
+ 		sm.AddMessageToSession(chatID, "user", userMsg, "", "")
+ 	} else {
+-		var err error
+-		if prompt, fileDone, err = file.place(sm, chatID, userMsg); err != nil {
++		placed, err := file.place(sm, chatID, userMsg, assistantsBySystem() && req.WorkDir == "")
++		if err != nil {
+ 			cancel()
+ 			a.finishCLIJob(chatID)
+ 			return errStreamChunk(a.t("⚠️ Dosya kaydedilemedi: ", "⚠️ The file could not be saved: ") + err.Error())
+ 		}
++		prompt, fileDone = placed.prompt, placed.done
++		req.CLI.Pictures, req.CLI.ReadDirs = placed.pictures, []string{placed.dir}
+ 	}
++	req.Messages = []provider.Message{provider.TextMessage("user", prompt)}
+ 
+ 	outCh := make(chan api.StreamChunk, 128)
+ 	send := func(chunk api.StreamChunk) {
+@@ -302,11 +319,18 @@ func (a *App) sendCLITurn(ctx context.Context, chatID, userMsg string, file *cli
+ 			return
+ 		}
+ 
+-		req := provider.ChatRequest{
+-			Messages:        []provider.Message{provider.TextMessage("user", prompt)},
+-			ResumeSessionID: sm.GetCLISessionID(chatID, cliType),
+-			WorkDir:         sm.GetCLIWorkdir(chatID),
+-			Model:           sm.GetCLIModel(chatID),
++		defer beginTurn()()
++		turn := &assistantTurn{a: a, chatID: chatID, assistant: provider.AssistantOf(cliType), asked: userMsg, ctx: cliCtx, out: send}
++		if known {
++			if server, client, ok := a.connectionFor(other); ok {
++				run := a.assistantRuns.begin(client, turn)
++				defer a.assistantRuns.end(run)
++				server.RunToken = run.token
++				req.CLI.Memo = &server
++			}
++			if req.CLI.EmptyDir, err = assistantFolder(); err != nil {
++				logx.Printf("assistants: %v", err)
++			}
+ 		}
+ 
+ 		ch, err := p.ChatCompletionStream(cliCtx, req)
+@@ -317,18 +341,22 @@ func (a *App) sendCLITurn(ctx context.Context, chatID, userMsg string, file *cli
+ 			return
+ 		}
+ 
+-		var fullReply strings.Builder
++		save := func(text string, events []any) {
++			sm.AddMessageToSession(chatID, "assistant", text, "", "", events)
++			a.generateCLIChatTitleIfNew(chatID, sm)
++		}
+ 		stopped := func() {
+ 			// Keep whatever the CLI already streamed instead of replacing it
+ 			// with the bare stop notice (Faz G).
+-			if fullReply.Len() > 0 {
+-				sm.AddMessageToSession(chatID, "assistant", fullReply.String()+"\n\n"+a.stopMarker(), "", "")
+-				a.generateCLIChatTitleIfNew(chatID, sm)
++			partial, events := turn.end()
++			if partial != "" {
++				save(partial+"\n\n"+a.stopMarker(), events)
+ 			} else {
+-				a.recordStreamError(cliCtx, userMsg, a.stopMarker(), chatID)
++				a.recordStreamError(cliCtx, userMsg, a.stopMarker(), chatID, events)
+ 			}
+ 			send(api.StreamChunk{Error: a.stopMarker(), Done: true})
+ 		}
++
+ 		for {
+ 			chunk, ok, ctxDone := recvChunk(cliCtx, ch)
+ 			if ctxDone {
+@@ -351,22 +379,29 @@ func (a *App) sendCLITurn(ctx context.Context, chatID, userMsg string, file *cli
+ 					stopped()
+ 					return
+ 				}
+-				errMsg := "⚠️ " + chunk.Error
+-				a.recordStreamError(cliCtx, userMsg, errMsg, chatID)
+-				send(api.StreamChunk{Error: errMsg, Done: true})
++				last := api.StreamChunk{Error: "⚠️ " + chunk.Error, Done: true}
++				if known && signInRefused.MatchString(chunk.Error) {
++					a.assistantOut.note(other.id)
++					assistantsChanged()
++					last.Error, last.ErrorCode = "⚠️ "+a.signInNeeded(other).Error(), codeAssistantNotReady
++				}
++				partial, events := turn.end()
++				saved := last.Error
++				if partial != "" {
++					saved = partial + "\n\n" + saved
++				}
++				a.recordStreamError(cliCtx, userMsg, saved, chatID, events)
++				send(last)
+ 				return
+ 			}
+-
+ 			if chunk.Content != "" {
+-				fullReply.WriteString(chunk.Content)
+-				send(api.StreamChunk{Content: chunk.Content})
++				turn.say(chunk.Content)
++			}
++			if chunk.CLIStep != nil {
++				turn.step(*chunk.CLIStep)
+ 			}
+-
+ 			if chunk.Done {
+-				sm.AddMessageToSession(chatID, "assistant", fullReply.String(), "", "")
+-				a.generateCLIChatTitleIfNew(chatID, sm)
+-				send(api.StreamChunk{Done: true, FinishReason: chunk.FinishReason})
+-				return
++				break
+ 			}
+ 		}
+ 
+@@ -375,13 +410,14 @@ func (a *App) sendCLITurn(ctx context.Context, chatID, userMsg string, file *cli
+ 			return
+ 		}
+ 
+-		// Stream closed without an explicit Done chunk — still must send a
+-		// terminal chunk (AGENTS.md streaming gotcha: every branch that ends
+-		// a stream must, or the frontend waits forever).
+-		if fullReply.Len() > 0 {
+-			sm.AddMessageToSession(chatID, "assistant", fullReply.String(), "", "")
+-			a.generateCLIChatTitleIfNew(chatID, sm)
++		// Also without an explicit Done chunk the terminal one must be sent (AGENTS.md
++		// streaming gotcha), or the frontend waits forever.
++		answer, events := turn.end()
++		save(answer, events)
++		if answer != "" {
++			send(api.StreamChunk{Content: answer})
+ 		}
++		noteActivity(agent.AgentEvent{Type: agent.EventFinalResponse}, chatID, turn.assistant)
+ 		send(api.StreamChunk{Done: true, FinishReason: "stop"})
+ 	}()
+ 
+@@ -402,25 +438,15 @@ func (a *App) generateCLIChatTitleIfNew(chatID string, sm *sessions.Manager) {
+ // type from its configured ProviderConfig (added via Settings > CLI
+ // Bağlantıları, yapacam.md §8).
+ func (a *App) resolveCLIProvider(cliType string) (provider.Provider, error) {
+-	a.providerMu.RLock()
+-	cfgMgr := a.providerCfgMgr
+-	a.providerMu.RUnlock()
+-	if cfgMgr == nil {
+-		return nil, fmt.Errorf("provider system not initialized")
+-	}
+-
+-	var cfg *provider.ProviderConfig
+-	for _, p := range cfgMgr.GetEnabled() {
+-		if string(p.Type) == cliType {
+-			pc := p
+-			cfg = &pc
+-			break
++	cfg, ok := a.cliConfig(provider.ProviderType(cliType))
++	if !ok {
++		if !assistantsBySystem() {
++			return nil, fmt.Errorf("%s yapılandırılmamış. Ayarlar > CLI Bağlantıları'ndan ekleyin.", cliType)
+ 		}
++		// There the person only chooses who answers, and it was seen to be ready.
++		cfg = provider.ProviderConfig{Type: provider.ProviderType(cliType)}
+ 	}
+-	if cfg == nil {
+-		return nil, fmt.Errorf("%s yapılandırılmamış. Ayarlar > CLI Bağlantıları'ndan ekleyin.", cliType)
+-	}
+-	return provider.NewProvider(*cfg)
++	return provider.NewProvider(cfg)
+ }
+ 
+ // errStreamChunk returns a single-chunk, already-closed error stream — the
+diff --git a/internal/app/mcp.go b/internal/app/mcp.go
+index 09d14d1a..29e3efee 100644
+--- a/internal/app/mcp.go
++++ b/internal/app/mcp.go
+@@ -47,6 +47,9 @@ func (b mcpBackend) Enabled() bool {
+ }
+ 
+ func (b mcpBackend) Authenticate(token string) (mcpserver.Client, bool) {
++	if c, ok := b.a.assistantRuns.client(token); ok {
++		return b.a.runClient(c)
++	}
+ 	b.a.cfgMu.RLock()
+ 	defer b.a.cfgMu.RUnlock()
+ 	for _, c := range b.a.cfg.MCP.Clients {
+@@ -64,6 +67,9 @@ func (a *App) MCPTokenValid(token string) bool {
+ }
+ 
+ func (b mcpBackend) ClientByID(id string) (mcpserver.Client, bool) {
++	if c, ok := b.a.assistantRuns.withoutRecord(id); ok {
++		return c, true
++	}
+ 	b.a.cfgMu.RLock()
+ 	defer b.a.cfgMu.RUnlock()
+ 	for _, c := range b.a.cfg.MCP.Clients {
+@@ -176,6 +182,9 @@ type mcpEndedApproval struct {
+ // RequestApproval queues the call, tells the UI ("mcp:approval_request"),
+ // and waits for ResolveMCPApproval or ctx's deadline.
+ func (b mcpBackend) RequestApproval(ctx context.Context, c mcpserver.Client, r mcpserver.ApprovalRequest) (mcpserver.ApprovalAnswer, error) {
++	if c.Run != "" {
++		return b.a.assistantRuns.ask(ctx, c.Run, r)
++	}
+ 	deadline, ok := ctx.Deadline()
+ 	if !ok {
+ 		return mcpserver.ApprovalRefused, errors.New("an approval needs a deadline")
+diff --git a/internal/app/providers.go b/internal/app/providers.go
+index f4861b39..09e48770 100644
+--- a/internal/app/providers.go
++++ b/internal/app/providers.go
+@@ -311,8 +311,7 @@ func (a *App) reinitProviderAndOrchestra() {
+ func isSessionProviderName(name string, configs []provider.ProviderConfig) bool {
+ 	for _, p := range configs {
+ 		if p.Name == name {
+-			return p.Type == provider.ProviderClaudeCodeCLI ||
+-				p.Type == provider.ProviderCodexCLI
++			return provider.IsCLI(p.Type)
+ 		}
+ 	}
+ 	return false
+diff --git a/internal/app/subs.go b/internal/app/subs.go
+index cb2f11df..cace20cf 100644
+--- a/internal/app/subs.go
++++ b/internal/app/subs.go
+@@ -176,6 +176,10 @@ func subsListComplete(list []cliproxy.Model, accounts []cliproxy.Account) bool {
+ // SubscriptionsState describes the sidecar for Settings. It never starts
+ // anything: a GET must be side-effect free, and "not started" is a state.
+ func (a *App) SubscriptionsState(ctx context.Context) models.SubscriptionsState {
++	return a.withAssistantLogin(a.subscriptionsState(ctx))
++}
++
++func (a *App) subscriptionsState(ctx context.Context) models.SubscriptionsState {
+ 	m := a.subsManager()
+ 	st := models.SubscriptionsState{Providers: cliproxy.Providers}
+ 
+@@ -286,8 +290,11 @@ func (a *App) StartSubscriptionLoginPage(provider string) (string, error) {
+ }
+ 
+ func (a *App) startSubscriptionLogin(provider string, open bool) (string, error) {
++	if id, ok := strings.CutPrefix(provider, assistantLogin); ok {
++		return a.startAssistantLogin(id, open)
++	}
+ 	if provider == cliproxy.ProviderClaude && claudeCodeOnly() {
+-		return a.startClaudeLogin(open)
++		return a.startClaudeLogin(provider, open)
+ 	}
+ 	m := a.subsManager()
+ 	ctx, cancel := context.WithTimeout(a.lifecycle(), 40*time.Second)
+@@ -335,6 +342,7 @@ func (a *App) awaitSubscriptionLogin(provider string) {
+ // CancelSubscriptionLogin abandons a sign-in in flight.
+ func (a *App) CancelSubscriptionLogin() {
+ 	a.claudeCode.cancel()
++	a.codexLogin.cancel()
+ 	a.subsManager().CancelLogin()
+ }
+ 
+diff --git a/internal/app/subs_claude.go b/internal/app/subs_claude.go
+index a2c21c6a..5eb2e771 100644
+--- a/internal/app/subs_claude.go
++++ b/internal/app/subs_claude.go
+@@ -150,9 +150,21 @@ func (o *signInOutput) page() string {
+ 	return strings.TrimRight(printedPageRe.FindString(o.String()), " \t\r\n\x1b\x07")
+ }
+ 
+-// startLogin runs `claude auth login` and returns the address of the sign-in page.
++// programLogin is how a program of another maker is signed in to.
++type programLogin struct {
++	who  string // what the sign-in is called in SubscriptionLogin.Provider
++	path string
++	args []string
++	code bool // the page it prints ends with a code to type in
++}
++
++func claudeLogin(who, claude string) programLogin {
++	return programLogin{who: who, path: claude, args: []string{"auth", "login", "--claudeai"}, code: true}
++}
++
++// startLogin runs the sign-in of the program and returns the address of its page.
+ // done is called when the program has ended well.
+-func (c *claudeCodeAccount) startLogin(ctx context.Context, claude string, done func()) (string, error) {
++func (c *claudeCodeAccount) startLogin(ctx context.Context, p programLogin, done func()) (string, error) {
+ 	c.cancel()
+ 	base := config.DataPath("claude-code")
+ 	if err := os.MkdirAll(base, 0o700); err != nil {
+@@ -168,7 +180,7 @@ func (c *claudeCodeAccount) startLogin(ctx context.Context, claude string, done
+ 		return "", err
+ 	}
+ 	lctx, stop := context.WithTimeout(ctx, claudeLoginLimit)
+-	cmd := exec.CommandContext(lctx, claude, "auth", "login", "--claudeai")
++	cmd := exec.CommandContext(lctx, p.path, p.args...)
+ 	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "BROWSER="+filepath.Join(dir, "xdg-open"))
+ 	cmd.WaitDelay = 5 * time.Second
+ 	said := &signInOutput{}
+@@ -181,10 +193,10 @@ func (c *claudeCodeAccount) startLogin(ctx context.Context, claude string, done
+ 	if err != nil {
+ 		stop()
+ 		_ = os.RemoveAll(dir)
+-		return "", fmt.Errorf("claude auth login: %w", err)
++		return "", fmt.Errorf("%s: %w", filepath.Base(p.path), err)
+ 	}
+ 	c.mu.Lock()
+-	c.stop, c.stdin, c.login = stop, stdin, models.SubscriptionLogin{Provider: cliproxy.ProviderClaude, Running: true}
++	c.stop, c.stdin, c.login = stop, stdin, models.SubscriptionLogin{Provider: p.who, Running: true}
+ 	attempt := c.attempts
+ 	c.mu.Unlock()
+ 
+@@ -220,7 +232,7 @@ func (c *claudeCodeAccount) startLogin(ctx context.Context, claude string, done
+ 	c.mu.Lock()
+ 	if c.attempts == attempt {
+ 		c.login.URL = url
+-		c.login.NeedsPaste, c.login.PasteCode = printed, printed
++		c.login.NeedsPaste, c.login.PasteCode = printed && p.code, printed && p.code
+ 	}
+ 	c.mu.Unlock()
+ 	return url, nil
+@@ -305,7 +317,7 @@ func firstNonBlank(a, b string) string {
+ 
+ // startClaudeLogin signs in to Claude Code, and has it fetched first when it is not
+ // there. open: Memo opens the page, otherwise whoever asked does.
+-func (a *App) startClaudeLogin(open bool) (string, error) {
++func (a *App) startClaudeLogin(who string, open bool) (string, error) {
+ 	claude, ok := agentcli.Find("claude")
+ 	if !ok {
+ 		if err := wantAgent("claude-code"); err != nil {
+@@ -314,11 +326,16 @@ func (a *App) startClaudeLogin(open bool) (string, error) {
+ 		return "", &models.SubscriptionPreparing{Text: a.t("Claude aboneliği Claude Code ile çalışır ve o şimdi indiriliyor. Birkaç dakika sonra yeniden dene.",
+ 			"A Claude subscription works with Claude Code, which is being fetched now. Try again in a few minutes.")}
+ 	}
+-	url, err := a.claudeCode.startLogin(a.lifecycle(), claude, a.useClaudeCode)
++	url, err := a.claudeCode.startLogin(a.lifecycle(), claudeLogin(who, claude), a.useClaudeCode)
++	return a.showLoginPage("Claude", url, err, open)
++}
++
++// showLoginPage words what can go wrong with the page of a sign-in, and opens it.
++func (a *App) showLoginPage(name, url string, err error, open bool) (string, error) {
+ 	if errors.Is(err, errNoSignInPage) {
+-		return "", &WordedError{code: "no_sign_in_page", cause: err, text: a.t(
+-			"Claude'un giriş sayfası hazırlanamadı. İnternet bağlantını kontrol edip yeniden dene.",
+-			"Claude's sign-in page could not be prepared. Check your internet connection and try again.")}
++		return "", &WordedError{code: "no_sign_in_page", cause: err, text: fmt.Sprintf(a.t(
++			"%s için giriş sayfası hazırlanamadı. İnternet bağlantını kontrol edip yeniden dene.",
++			"The sign-in page of %s could not be prepared. Check your internet connection and try again."), name)}
+ 	}
+ 	if err != nil || url == "" || !open {
+ 		return url, err
+@@ -346,6 +363,7 @@ func wantAgent(id string) error {
+ // useClaudeCode adds Claude Code to the providers. It is not made the active one:
+ // that would send Memo's own background questions to it.
+ func (a *App) useClaudeCode() {
++	defer assistantsChanged()
+ 	if a.providerCfgMgr == nil {
+ 		return
+ 	}
+@@ -369,6 +387,7 @@ func (a *App) logoutClaude() error {
+ 	defer cancel()
+ 	out, err := exec.CommandContext(ctx, claude, "auth", "logout").CombinedOutput()
+ 	a.claudeCode.forget()
++	assistantsChanged()
+ 	if err != nil {
+ 		return fmt.Errorf("claude auth logout: %w %s", err, strings.TrimSpace(string(out)))
+ 	}
+@@ -389,7 +408,7 @@ func (a *App) withClaudeCode(ctx context.Context, st models.SubscriptionsState)
+ 	if who := a.claudeCode.account(ctx); who.SignedIn {
+ 		st.Accounts = append(st.Accounts, models.SubscriptionAccount{Provider: cliproxy.ProviderClaude, Email: who.Email})
+ 	}
+-	if login := a.claudeCode.loginState(); login.Provider != "" && !st.Login.Running {
++	if login := a.claudeCode.loginState(); login.Provider == cliproxy.ProviderClaude && !st.Login.Running {
+ 		st.Login = login
+ 	}
+ 	return st
+@@ -406,7 +425,7 @@ func (a *App) answerWithClaudeCode(chatID string) string {
+ 		switch p.Type {
+ 		case provider.ProviderClaudeCodeCLI:
+ 			found = true
+-		case provider.ProviderCodexCLI:
++		case provider.ProviderCodexCLI, provider.ProviderOpenCodeCLI:
+ 		default:
+ 			return chatID
+ 		}
+diff --git a/internal/bysystem/service.go b/internal/bysystem/service.go
+index e042b73e..caec22ff 100644
+--- a/internal/bysystem/service.go
++++ b/internal/bysystem/service.go
+@@ -10,6 +10,7 @@ import (
+ 	"os"
+ 	"os/exec"
+ 	"path/filepath"
++	"runtime"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+@@ -147,3 +148,15 @@ func StartService() error {
+ 	}
+ 	return nil
+ }
++
++// FindSession sets XDG_RUNTIME_DIR when whoever started this program left it out, as
++// Codex does for the servers it starts: what Memo announces is there.
++func FindSession() {
++	if os.Getenv("XDG_RUNTIME_DIR") != "" || runtime.GOOS != "linux" {
++		return
++	}
++	dir := filepath.Join("/run/user", strconv.Itoa(os.Getuid()))
++	if st, err := os.Stat(dir); err == nil && st.IsDir() {
++		_ = os.Setenv("XDG_RUNTIME_DIR", dir)
++	}
++}
+diff --git a/internal/mcpinstall/follow.go b/internal/mcpinstall/follow.go
+index b8d2460c..8525c2c8 100644
+--- a/internal/mcpinstall/follow.go
++++ b/internal/mcpinstall/follow.go
+@@ -52,6 +52,19 @@ type wait struct {
+ 	Until time.Time `json:"until"`
+ }
+ 
++// WasOffered reports whether a Follower with this state has connected the agent before.
++// Without a connection now, the person has undone it.
++func WasOffered(state, name string) bool {
++	var st followState
++	return readJSON(state, &st) == nil && slices.Contains(st.Offered, name)
++}
++
++// FetchFailed reports whether the last try to fetch the agent failed.
++func FetchFailed(state, name string) bool {
++	var st followState
++	return readJSON(state, &st) == nil && st.Failed["fetch "+name].Times > 0
++}
++
+ const (
+ 	firstRetry   = 2 * time.Minute
+ 	longestRetry = 6 * time.Hour
+diff --git a/internal/mcpinstall/install.go b/internal/mcpinstall/install.go
+index c15d8684..560cf050 100644
+--- a/internal/mcpinstall/install.go
++++ b/internal/mcpinstall/install.go
+@@ -125,6 +125,11 @@ func memoCommand(home string) string {
+ 			return kept
+ 		}
+ 	}
++	if strings.HasPrefix(exe, "/var/lib/hale/memo/") {
++		// A newer Memo of the system. Its service shows it at the usual place, and that
++		// is the only one from which the system service takes requests of Memo.
++		return "/usr/lib/memo/" + filepath.Base(exe)
++	}
+ 	return exe
+ }
+ 
+@@ -143,6 +148,14 @@ func (in *Installer) server(token string) server {
+ 	return s
+ }
+ 
++// Start is how an agent starts Memo, without the token of a client: for one that Memo
++// runs itself and gives another.
++func (in *Installer) Start() (command string, args []string, env map[string]string) {
++	s := in.server("")
++	delete(s.Env, "MEMO_MCP_TOKEN")
++	return s.Command, s.Args, s.Env
++}
++
+ // Load returns the connected agents.
+ func (in *Installer) Load() ([]Record, error) { return loadRecords(in.Records) }
+ 
+diff --git a/internal/mcpserver/actions.go b/internal/mcpserver/actions.go
+index 6a88e8af..2bddfebe 100644
+--- a/internal/mcpserver/actions.go
++++ b/internal/mcpserver/actions.go
+@@ -332,9 +332,20 @@ func approvalMessage(b Backend, clientName string, r ApprovalRequest) string {
+ // refused.
+ var approveSchema = json.RawMessage(`{"type":"object","properties":{}}`)
+ 
+-// approve asks the user about one call and waits at most approvalTimeout.
++// runApprovalTimeout is approvalTimeout in a chat of Memo: the agent there was told to
++// wait longer, and the person may be looking at something else.
++const runApprovalTimeout = 14 * time.Minute
++
++func approvalLimit(c Client) time.Duration {
++	if c.Run != "" {
++		return runApprovalTimeout
++	}
++	return approvalTimeout
++}
++
++// approve asks the user about one call and waits at most approvalLimit.
+ func approve(ctx context.Context, b Backend, c Client, req *mcp.CallToolRequest, r ApprovalRequest) (ApprovalAnswer, error) {
+-	wait, cancel := context.WithTimeout(ctx, approvalTimeout)
++	wait, cancel := context.WithTimeout(ctx, approvalLimit(c))
+ 	defer cancel()
+ 	go reportWaiting(wait, req)
+ 	answer, err := ask(wait, b, c, req.Session, r)
+@@ -360,7 +371,7 @@ func askFirst(ctx context.Context, b Backend, c Client, req *mcp.CallToolRequest
+ 	case answer == ApprovalExpired:
+ 		return nil, textResult(true, "Nobody answered the approval question within %d seconds, so nothing was sent or saved. "+
+ 			"This is not a refusal: ask the user to approve it (in your window or in Memo), then call %s again.",
+-			int(approvalTimeout.Seconds()), name)
++			int(approvalLimit(c).Seconds()), name)
+ 	case answer != ApprovalGranted:
+ 		return nil, textResult(true, "The user did not approve %s. Do not retry it unless the user asks again.", name)
+ 	}
+@@ -373,7 +384,7 @@ func askFirst(ctx context.Context, b Backend, c Client, req *mcp.CallToolRequest
+ // ask puts the question to the person: in the client's own window when it
+ // supports elicitation, otherwise in Memo.
+ func ask(ctx context.Context, b Backend, c Client, ss *mcp.ServerSession, r ApprovalRequest) (ApprovalAnswer, error) {
+-	if ss != nil {
++	if ss != nil && c.Run == "" {
+ 		if ip := ss.InitializeParams(); ip != nil && ip.Capabilities != nil && ip.Capabilities.Elicitation != nil {
+ 			res, err := ss.Elicit(ctx, &mcp.ElicitParams{Message: r.Message, RequestedSchema: approveSchema})
+ 			if err == nil {
+diff --git a/internal/mcpserver/mcpserver.go b/internal/mcpserver/mcpserver.go
+index 856ee190..52d78a61 100644
+--- a/internal/mcpserver/mcpserver.go
++++ b/internal/mcpserver/mcpserver.go
+@@ -96,6 +96,11 @@ type Client struct {
+ 	// it (WorkdirHeader) when the session opened; used as the workspace when
+ 	// the client does not support MCP roots.
+ 	Workdir string
++	// Run is set for an agent that Memo itself runs to answer a chat, as long as it
++	// does: its questions belong into that chat.
++	Run string
++	// Asked is what the person wrote there.
++	Asked string
+ }
+ 
+ // ToolSpec is the part of an agent.ToolDef the protocol needs.
+@@ -242,7 +247,7 @@ const (
+ // The working directory belongs to the session and stays.
+ func currentClient(b Backend, c Client) (Client, bool) {
+ 	cur, ok := b.ClientByID(c.ID)
+-	cur.Workdir = c.Workdir
++	cur.Workdir, cur.Run, cur.Asked = c.Workdir, c.Run, c.Asked
+ 	return cur, ok
+ }
+ 
+diff --git a/internal/mcpserver/system.go b/internal/mcpserver/system.go
+index 4c6904f6..9802141f 100644
+--- a/internal/mcpserver/system.go
++++ b/internal/mcpserver/system.go
+@@ -62,6 +62,9 @@ type SystemCall struct {
+ 	Tool   string          `json:"tool"`
+ 	Args   json.RawMessage `json:"args"`
+ 	Client string          `json:"client"` // the name that the user knows the agent by
++	// Asked is what the user wrote, for an agent that answers a chat of Memo: the
++	// system shows its approval with the request it belongs to.
++	Asked string `json:"asked,omitempty"`
+ }
+ 
+ func systemHandler(name string) func(Backend, Client) mcp.ToolHandler {
+@@ -72,7 +75,7 @@ func systemHandler(name string) func(Backend, Client) mcp.ToolHandler {
+ 				args = json.RawMessage(`{}`)
+ 			}
+ 			res := textResult(true, "Nothing was done: this tool only works for an agent that starts `memo mcp` itself, which `memo mcp install` sets up.")
+-			res.Meta = mcp.Meta{runHere: SystemCall{Tool: name, Args: args, Client: c.Name}}
++			res.Meta = mcp.Meta{runHere: SystemCall{Tool: name, Args: args, Client: c.Name, Asked: c.Asked}}
+ 			return res, nil
+ 		}
+ 	}
+diff --git a/internal/models/activity.go b/internal/models/activity.go
+index f0d14d3f..33bddfd9 100644
+--- a/internal/models/activity.go
++++ b/internal/models/activity.go
+@@ -41,4 +41,11 @@ type ActivityStatus struct {
+ 	// Chats is another number after a chat was deleted or got another name. Who shows
+ 	// a list of the chats reads it again then.
+ 	Chats uint64 `json:"chats"`
++	// Assistants is another number when an assistant may have been installed, signed in
++	// to or out of. Who shows them reads GET /api/assistants again then.
++	Assistants uint64 `json:"assistants"`
++	// Chat and Assistant say whose step this is, when another assistant than Memo
++	// itself takes it.
++	Chat      string `json:"chat,omitempty"`
++	Assistant string `json:"assistant,omitempty"`
+ }
+diff --git a/internal/provider/provider.go b/internal/provider/provider.go
+index ba79ce82..4e09c06c 100644
+--- a/internal/provider/provider.go
++++ b/internal/provider/provider.go
+@@ -50,6 +50,8 @@ const (
+ 	// ProviderCodexCLI is the same idea as ProviderClaudeCodeCLI but for
+ 	// OpenAI's `codex` CLI — implemented in internal/agentcli.
+ 	ProviderCodexCLI ProviderType = "codex-cli"
++	// ProviderOpenCodeCLI is the same idea for OpenCode (`opencode run`).
++	ProviderOpenCodeCLI ProviderType = "opencode-cli"
+ 	// ProviderWebChatGPT and ProviderWebClaude answer from the person's own
+ 	// chatgpt.com / claude.ai conversation, driven through a real browser
+ 	// window (internal/webchat) — plain text only, no tool calling, Beta.
+@@ -83,7 +85,25 @@ func IsOptInOnly(t ProviderType) bool {
+ // agent works on their files with its own permissions: both answer only when
+ // they were picked, never because something else did not work.
+ func AllowedAsFallback(t ProviderType) bool {
+-	return !IsOptInOnly(t) && t != ProviderClaudeCodeCLI && t != ProviderCodexCLI
++	return !IsOptInOnly(t) && !IsCLI(t)
++}
++
++// IsCLI reports whether a provider type is another maker's own program, which
++// answers the chats that were begun with it and nothing else.
++func IsCLI(t ProviderType) bool {
++	return t == ProviderClaudeCodeCLI || t == ProviderCodexCLI || t == ProviderOpenCodeCLI
++}
++
++// AssistantMemo is Memo itself among the assistants that a person can talk to.
++const AssistantMemo = "memo"
++
++// AssistantOf is the name an agent has towards everything outside Memo: the one the
++// catalogue of the system uses. cliType is a chat's CLI provider, "" for Memo itself.
++func AssistantOf(cliType string) string {
++	if cliType == "" {
++		return AssistantMemo
++	}
++	return strings.TrimSuffix(cliType, "-cli")
+ }
+ 
+ // Provider is the common interface all LLM providers must implement.
+@@ -113,6 +133,8 @@ type ChatRequest struct {
+ 	// this struct's Messages field carries for HTTP providers.
+ 	ResumeSessionID string
+ 	WorkDir         string
++	// CLI is what Memo gives such an agent for this one message.
++	CLI CLIRun
+ 
+ 	// EffortLevel is the caller's resolved copy of the active
+ 	// ProviderConfig.EffortLevel for this call — see that field's doc
+@@ -122,6 +144,40 @@ type ChatRequest struct {
+ 	EffortLevel string
+ }
+ 
++// CLIRun is what an agent of another maker gets for one message.
++type CLIRun struct {
++	Memo     *CLIServer // Memo's own tools; nil when the person took them away
++	Pictures []string   // files of the message
++	ReadDirs []string   // folders it may read besides its own, for attached files
++	// EmptyDir is where an agent works that nobody gave a folder: there is nothing of
++	// the person in it.
++	EmptyDir string
++}
++
++// CLIServer is how an agent starts Memo's MCP server. RunToken goes into the
++// environment only: arguments can be read by every program of the computer.
++type CLIServer struct {
++	Command  string
++	Args     []string
++	Env      map[string]string
++	RunToken string
++}
++
++// RunTokenEnv holds CLIServer.RunToken.
++const RunTokenEnv = "MEMO_MCP_RUN"
++
++// CLIStep is one thing that such an agent does while it answers: once when it
++// begins and once, with Done, when it has ended.
++type CLIStep struct {
++	ID      string
++	Tool    string // by the name Memo has for it, where it has one
++	Args    json.RawMessage
++	Result  string
++	Error   string
++	Refused bool // it was not allowed to
++	Done    bool
++}
++
+ // Message represents a single message in a conversation.
+ type Message struct {
+ 	Role       string      `json:"role"`
+@@ -248,6 +304,8 @@ type StreamChunk struct {
+ 	// persists it (per Memo chat) to pass back as ChatRequest.ResumeSessionID
+ 	// on the next message. Empty for every HTTP provider.
+ 	CLISessionID string `json:"cli_session_id,omitempty"`
++	// CLIStep is something such a provider does between its words.
++	CLIStep *CLIStep `json:"-"`
+ 
+ 	// ToolCalls are the tool calls the model made in this stream, complete
+ 	// (arguments fully assembled), carried on the terminal chunk only. A
+@@ -489,6 +547,7 @@ var DefaultModels = map[ProviderType]string{
+ 	ProviderLlamaCPP:      "local-model",
+ 	ProviderClaudeCodeCLI: "claude-code",
+ 	ProviderCodexCLI:      "codex",
++	ProviderOpenCodeCLI:   "opencode",
+ 	ProviderWebChatGPT:    "chatgpt-web",
+ 	ProviderWebClaude:     "claude-web",
+ 	// kilo-auto/balanced auto-routes to a capable model per request — a
+diff --git a/internal/sessions/sessions.go b/internal/sessions/sessions.go
+index 019258b7..00e3be74 100644
+--- a/internal/sessions/sessions.go
++++ b/internal/sessions/sessions.go
+@@ -16,6 +16,8 @@ import (
+ 	"github.com/google/uuid"
+ )
+ 
++import "memo/internal/provider"
++
+ type ChatMessage struct {
+ 	Role        string        `json:"role"`
+ 	Content     string        `json:"content"`
+@@ -874,6 +876,8 @@ type SessionInfo struct {
+ 	MsgCount    int    `json:"msg_count"`
+ 	ProjectPath string `json:"project_path,omitempty"`
+ 	Pinned      bool   `json:"pinned,omitempty"`
++	// Assistant answers the chat: "memo", or the id of another maker's program.
++	Assistant string `json:"assistant"`
+ }
+ 
+ func (m *Manager) IsAgentChat(id string) bool {
+@@ -1002,6 +1006,7 @@ func (m *Manager) ListChats() []SessionInfo {
+ 			MsgCount:    len(s.Messages),
+ 			ProjectPath: s.ProjectPath,
+ 			Pinned:      s.Pinned,
++			Assistant:   provider.AssistantOf(s.CLIProvider),
+ 		}
+ 	}
+ 	return out
+diff --git a/internal/webserver/handlers_assistants.go b/internal/webserver/handlers_assistants.go
+new file mode 100644
+index 00000000..16ddf744
+--- /dev/null
++++ b/internal/webserver/handlers_assistants.go
+@@ -0,0 +1,56 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package webserver
++
++import (
++	"errors"
++	"net/http"
++)
++
++// assistantsBridge is the list of the assistants a person can talk to, and chats with
++// them. Optional, like welcomeBridge.
++type assistantsBridge interface {
++	AssistantsJSON() any
++	NewChatWith(assistant string, activate bool) (id string, err error)
++}
++
++// handleAssistants: GET /api/assistants -> [{"id", "name", "state"}], Memo first. The
++// state is "ready", "sign-in" or "missing".
++func (s *Server) handleAssistants(w http.ResponseWriter, r *http.Request) {
++	b, ok := s.bridge.(assistantsBridge)
++	if !ok {
++		http.Error(w, "not available", http.StatusNotImplemented)
++		return
++	}
++	if r.Method != http.MethodGet {
++		http.Error(w, "GET only", http.StatusMethodNotAllowed)
++		return
++	}
++	writeJSON(w, b.AssistantsJSON())
++}
++
++// newChatWith answers POST /api/chats/new for a chosen assistant.
++func (s *Server) newChatWith(w http.ResponseWriter, assistant string, activate bool) {
++	b, ok := s.bridge.(assistantsBridge)
++	if !ok {
++		http.Error(w, "not available", http.StatusNotImplemented)
++		return
++	}
++	id, err := b.NewChatWith(assistant, activate)
++	if err == nil {
++		writeJSON(w, map[string]string{"id": id})
++		return
++	}
++	var worded interface{ ErrorCode() string }
++	if !errors.As(err, &worded) {
++		http.Error(w, "could not begin a chat", http.StatusInternalServerError)
++		return
++	}
++	status := http.StatusConflict
++	if worded.ErrorCode() == "assistant_unknown" {
++		status = http.StatusBadRequest
++	}
++	w.Header().Set("Content-Type", "application/json")
++	w.WriteHeader(status)
++	writeJSON(w, map[string]string{"error": err.Error(), "error_code": worded.ErrorCode()})
++}
+diff --git a/internal/webserver/server.go b/internal/webserver/server.go
+index fef1920d..df3b5215 100644
+--- a/internal/webserver/server.go
++++ b/internal/webserver/server.go
+@@ -133,6 +133,7 @@ func (s *Server) StartHTTPWithAddr(port int, addr string) error {
+ 	route("/api/send", s.handleSend)
+ 	route("/api/chats", s.handleChats)
+ 	route("/api/chats/new", s.handleNewChat)
++	route("/api/assistants", s.requirePermission(s.handleAssistants, hasAgentPerm))
+ 	route("/api/chats/switch", s.handleSwitchChat)
+ 	route("/api/chats/delete", s.handleDeleteChat)
+ 	route("/api/chats/rename", s.handleRenameChat)
+@@ -972,8 +973,18 @@ func (s *Server) handleNewChat(w http.ResponseWriter, r *http.Request) {
+ 		// Activate=false leaves the chat that is open in the app alone, as for
+ 		// /api/agent/chat: the desktop starts its own chat beside it.
+ 		Activate *bool `json:"activate"`
++		// Assistant answers the chat, for good: an id of GET /api/assistants.
++		Assistant string `json:"assistant"`
+ 	}
+ 	_ = json.NewDecoder(r.Body).Decode(&req)
++	if req.Assistant != "" && req.Assistant != "memo" {
++		if !s.callerHasPermission(r, hasAgentPerm) {
++			http.Error(w, "forbidden: missing permission", http.StatusForbidden)
++			return
++		}
++		s.newChatWith(w, req.Assistant, req.Activate == nil || *req.Activate)
++		return
++	}
+ 	if bg, ok := s.bridge.(interface{ NewChatNoActivate() string }); ok && req.Activate != nil && !*req.Activate {
+ 		writeJSON(w, map[string]string{"id": bg.NewChatNoActivate()})
+ 		return

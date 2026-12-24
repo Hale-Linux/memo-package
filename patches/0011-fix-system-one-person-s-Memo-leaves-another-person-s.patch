@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: BugraAkdemir <bugrakaptan5@gmail.com>
+From: Hale <hale-linux@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 03:05:35 +0300
 Subject: [PATCH] fix(system): one person's Memo leaves another person's model
  servers alone
@@ -14,33 +14,32 @@ A Memo that came with the system now asks the kernel whose program listens at
 the address before it sends anything there. A service of the system (user id
 below 1000) stays allowed. Nothing changes for a Memo installed by hand.
 ---
- internal/api/client.go                    | 11 +++-
- internal/app/memory.go                    |  3 +-
- internal/bysystem/neighbour.go            | 47 ++++++++++++++++
- internal/bysystem/neighbour_linux.go      | 46 ++++++++++++++++
- internal/bysystem/neighbour_linux_test.go | 66 +++++++++++++++++++++++
- internal/bysystem/neighbour_other.go      | 10 ++++
- internal/llama/llama.go                   |  7 ++-
- internal/whisper/whisper.go               | 10 +++-
- 8 files changed, 195 insertions(+), 5 deletions(-)
+ internal/api/client.go               | 12 +++++--
+ internal/app/memory.go               |  4 ++-
+ internal/bysystem/neighbour.go       | 47 ++++++++++++++++++++++++++++
+ internal/bysystem/neighbour_linux.go | 46 +++++++++++++++++++++++++++
+ internal/bysystem/neighbour_other.go | 10 ++++++
+ internal/llama/llama.go              |  8 ++++-
+ internal/whisper/whisper.go          | 11 ++++++-
+ 7 files changed, 133 insertions(+), 5 deletions(-)
  create mode 100644 internal/bysystem/neighbour.go
  create mode 100644 internal/bysystem/neighbour_linux.go
- create mode 100644 internal/bysystem/neighbour_linux_test.go
  create mode 100644 internal/bysystem/neighbour_other.go
 
 diff --git a/internal/api/client.go b/internal/api/client.go
-index b8f1716b..9dd32ab4 100644
+index b8f1716b..2aef0bc0 100644
 --- a/internal/api/client.go
 +++ b/internal/api/client.go
-@@ -6,6 +6,7 @@ import (
- 	"encoding/json"
- 	"fmt"
- 	"io"
-+	"memo/internal/bysystem"
- 	"memo/internal/localonly"
- 	"memo/internal/logx"
- 	"mime/multipart"
-@@ -70,8 +71,14 @@ func (c *Client) SetModel(model string) {
+@@ -14,6 +14,8 @@ import (
+ 	"time"
+ )
+ 
++import "memo/internal/bysystem"
++
+ type Client struct {
+ 	baseURL      string
+ 	apiKey       string
+@@ -70,8 +72,14 @@ func (c *Client) SetModel(model string) {
  func (c *Client) BaseURL() string { return c.baseURL }
  
  // allowed returns an error while "Only on this computer" is on and this client
@@ -58,18 +57,19 @@ index b8f1716b..9dd32ab4 100644
  func (c *Client) setAuth(req *http.Request) {
  	if c.apiKey != "" {
 diff --git a/internal/app/memory.go b/internal/app/memory.go
-index c6c5fb25..d433f25f 100644
+index c6c5fb25..86ba47cf 100644
 --- a/internal/app/memory.go
 +++ b/internal/app/memory.go
-@@ -14,6 +14,7 @@ import (
+@@ -22,6 +22,8 @@ import (
+ 	"memo/internal/truncate"
+ )
  
- 	"memo/internal/agent/tools"
- 	"memo/internal/api"
-+	"memo/internal/bysystem"
- 	"memo/internal/config"
- 	"memo/internal/memory"
- 	"memo/internal/memory/mdmirror"
-@@ -33,7 +34,7 @@ func isEmbeddingBackendDown(err error) bool {
++import "memo/internal/bysystem"
++
+ // isEmbeddingBackendDown reports whether err means the embedding endpoint is
+ // simply unreachable (no local embedding server running). This is expected when
+ // the user runs an API/Orchestra-only setup, so we log it but don't surface a
+@@ -33,7 +35,7 @@ func isEmbeddingBackendDown(err error) bool {
  	if err == nil {
  		return false
  	}
@@ -183,78 +183,6 @@ index 00000000..73166c45
 +	}
 +	return 0, false
 +}
-diff --git a/internal/bysystem/neighbour_linux_test.go b/internal/bysystem/neighbour_linux_test.go
-new file mode 100644
-index 00000000..d2c6a00b
---- /dev/null
-+++ b/internal/bysystem/neighbour_linux_test.go
-@@ -0,0 +1,66 @@
-+// SPDX-License-Identifier: AGPL-3.0-or-later
-+
-+package bysystem
-+
-+import (
-+	"errors"
-+	"net"
-+	"os"
-+	"strings"
-+	"testing"
-+)
-+
-+func TestListener(t *testing.T) {
-+	l, err := net.Listen("tcp", "127.0.0.1:0")
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	port := l.Addr().(*net.TCPAddr).Port
-+	if uid, ok := listener(port); !ok || uid != os.Getuid() {
-+		t.Errorf("own listener: uid %d, %v", uid, ok)
-+	}
-+	c, err := net.Dial("tcp", l.Addr().String())
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	defer c.Close()
-+	l.Close()
-+	if uid, ok := listener(port); ok {
-+		t.Errorf("a connection alone counts as a listener of %d", uid)
-+	}
-+
-+	table := `  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
-+   0: 0100007F:1F92 0100007F:C350 01 00000000:00000000 00:00000000 00000000  1002        0 11 1
-+   1: 0100007F:1F91 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1001        0 12 1
-+`
-+	for port, want := range map[int]int{8081: 1001, 8082: 0} {
-+		if uid, _ := listenerIn(strings.NewReader(table), port); uid != want {
-+			t.Errorf("port %d: uid %d, want %d", port, uid, want)
-+		}
-+	}
-+}
-+
-+func TestCheckServer(t *testing.T) {
-+	for _, c := range []struct {
-+		url    string
-+		uid    int
-+		listen bool
-+		want   error
-+	}{
-+		{"http://127.0.0.1:8081/v1", 4242, true, ErrAnotherPerson},
-+		{"http://localhost:8081/v1", 4242, true, ErrAnotherPerson},
-+		{"http://[::1]:8081", 4242, true, ErrAnotherPerson},
-+		{"http://127.0.0.1:8081/v1", 0, false, nil},          // nobody listens: refused by the kernel
-+		{"http://127.0.0.1:8081/v1", os.Getuid(), true, nil}, // our own
-+		{"http://127.0.0.1:11434", 980, true, nil},           // a service of the system
-+		{"http://192.168.1.4:8081/v1", 4242, true, nil},
-+		{"https://api.example.com/v1", 4242, true, nil},
-+	} {
-+		if err := checkServer(c.url, func(int) (int, bool) { return c.uid, c.listen }); !errors.Is(err, c.want) {
-+			t.Errorf("%s of %d: %v, want %v", c.url, c.uid, err, c.want)
-+		}
-+	}
-+	if err := CheckServer("http://127.0.0.1:8081/v1"); err != nil {
-+		t.Errorf("a Memo that was installed by hand asks nobody: %v", err)
-+	}
-+}
 diff --git a/internal/bysystem/neighbour_other.go b/internal/bysystem/neighbour_other.go
 new file mode 100644
 index 00000000..5bd1c5bb
@@ -272,18 +200,19 @@ index 00000000..5bd1c5bb
 +
 +func listener(int) (uid int, ok bool) { return 0, false }
 diff --git a/internal/llama/llama.go b/internal/llama/llama.go
-index 1fa574a1..5ead177e 100644
+index 1fa574a1..1fee1b07 100644
 --- a/internal/llama/llama.go
 +++ b/internal/llama/llama.go
-@@ -4,6 +4,7 @@ import (
- 	"context"
- 	"fmt"
- 	"io"
-+	"memo/internal/bysystem"
- 	"memo/internal/components"
- 	"memo/internal/config"
- 	"memo/internal/gguf"
-@@ -609,8 +610,12 @@ func (s *Server) GetStatus() ServerStatus {
+@@ -20,6 +20,8 @@ import (
+ 	"time"
+ )
+ 
++import "memo/internal/bysystem"
++
+ // ServerStatus represents the current state of the llama-server.
+ type ServerStatus struct {
+ 	Running   bool    `json:"running"`
+@@ -609,8 +611,12 @@ func (s *Server) GetStatus() ServerStatus {
  
  // pingPort does a quick HTTP check on /v1/models to see if a server is live.
  func (s *Server) pingPort() bool {
@@ -298,18 +227,19 @@ index 1fa574a1..5ead177e 100644
  		return false
  	}
 diff --git a/internal/whisper/whisper.go b/internal/whisper/whisper.go
-index f9c96b0a..1bb4d0bc 100644
+index f9c96b0a..8e138ad3 100644
 --- a/internal/whisper/whisper.go
 +++ b/internal/whisper/whisper.go
-@@ -6,6 +6,7 @@ import (
- 	"encoding/json"
- 	"fmt"
- 	"io"
-+	"memo/internal/bysystem"
- 	"memo/internal/components"
- 	"memo/internal/config"
- 	"memo/internal/llama"
-@@ -383,8 +384,12 @@ func (s *Server) GetStatus() ServerStatus {
+@@ -22,6 +22,8 @@ import (
+ 	"time"
+ )
+ 
++import "memo/internal/bysystem"
++
+ type ServerStatus struct {
+ 	Running   bool   `json:"running"`
+ 	ModelPath string `json:"model_path"`
+@@ -383,8 +385,12 @@ func (s *Server) GetStatus() ServerStatus {
  }
  
  func (s *Server) pingPort() bool {
@@ -323,7 +253,7 @@ index f9c96b0a..1bb4d0bc 100644
  	if err != nil {
  		return false
  	}
-@@ -410,6 +415,9 @@ func (s *Server) Transcribe(ctx context.Context, audioData []byte) (string, erro
+@@ -410,6 +416,9 @@ func (s *Server) Transcribe(ctx context.Context, audioData []byte) (string, erro
  	writer.Close()
  
  	url := fmt.Sprintf("http://127.0.0.1:%d/inference", port)

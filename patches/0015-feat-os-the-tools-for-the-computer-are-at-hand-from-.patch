@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: BugraAkdemir <bugrakaptan5@gmail.com>
+From: Hale <hale-linux@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 04:20:25 +0300
 Subject: [PATCH] feat(os): the tools for the computer are at hand from the
  first word
@@ -14,24 +14,24 @@ The tools of the system are now offered at once, about 1,400 tokens in the
 part of the prompt that a provider keeps. A small context window has no room
 for them beside a conversation and loads them as before.
 ---
- internal/app/compact_mode.go      |  9 ++++++++-
- internal/app/compact_mode_test.go | 33 +++++++++++++++++++++++++++++++
- internal/app/os_prompt.go         |  2 +-
- 3 files changed, 42 insertions(+), 2 deletions(-)
+ internal/app/compact_mode.go | 10 +++++++++-
+ internal/app/os_prompt.go    |  2 +-
+ 2 files changed, 10 insertions(+), 2 deletions(-)
 
 diff --git a/internal/app/compact_mode.go b/internal/app/compact_mode.go
-index 170f0291..cc53fcca 100644
+index 170f0291..4708408a 100644
 --- a/internal/app/compact_mode.go
 +++ b/internal/app/compact_mode.go
-@@ -2,6 +2,7 @@ package app
+@@ -10,6 +10,8 @@ import (
+ 	"memo/internal/truncate"
+ )
  
- import (
- 	"context"
-+	"slices"
- 	"sort"
- 	"sync"
- 
-@@ -129,8 +130,14 @@ func (a *App) compactToolsFor(ctx context.Context, chatID string) *agent.Compact
++import "slices"
++
+ // compactWindowLimit is the context window (tokens) below which a local model
+ // runs in the compact profile: a short system prompt with nothing personal in
+ // it, a reserved share for the reply, smaller memory and skill shares, no
+@@ -129,8 +131,14 @@ func (a *App) compactToolsFor(ctx context.Context, chatID string) *agent.Compact
  		return nil
  	}
  	pinned := agent.NormalHybridCoreTools
@@ -47,57 +47,6 @@ index 170f0291..cc53fcca 100644
  	}
  	return agent.NewOnDemandTools(a.compactGroups.get(chatID), pinned, func(g string) {
  		a.compactGroups.add(chatID, g)
-diff --git a/internal/app/compact_mode_test.go b/internal/app/compact_mode_test.go
-index cde4ad79..f871586f 100644
---- a/internal/app/compact_mode_test.go
-+++ b/internal/app/compact_mode_test.go
-@@ -4,6 +4,7 @@ import (
- 	"context"
- 	"net/http"
- 	"net/http/httptest"
-+	"slices"
- 	"strings"
- 	"testing"
- 
-@@ -203,6 +204,38 @@ func TestBuildMessagesForSession_LargeWindowAgentTurnUsesOnDemandWhenEnabledAndF
- 	}
- }
- 
-+// The assistant of the system has the tools for the computer at hand; a small window
-+// has no room for all of them and still loads them.
-+func TestCompactToolsFor_ToolsForTheComputerAreThereAtOnce(t *testing.T) {
-+	t.Setenv("KORTEKS_OS_MODE", "1")
-+	a, _, chatID := newCompactTestApp(t)
-+	a.cfg.AgentMode.OnDemandTools = true
-+	a.agentEnabled = true
-+	a.agentExecutor = agent.NewExecutor(t.TempDir(), nil, nil, nil)
-+	offered := func(window int) (names []string, load string) {
-+		ctx := localRouteCtx(window)
-+		defs := a.compactToolsFor(ctx, chatID).Filter(a.agentToolDefs(ctx, chatID), nil)
-+		for _, d := range defs {
-+			names = append(names, d.Function.Name)
-+		}
-+		t.Logf("window %d: %d tools, ~%d tokens", window, len(defs), agent.DefinitionTokens(defs))
-+		return names, defs[0].Function.Description
-+	}
-+	large, loadLarge := offered(32768)
-+	small, loadSmall := offered(8192)
-+	for _, tool := range agent.OSToolNames {
-+		if !slices.Contains(large, tool) {
-+			t.Errorf("%s has to be loaded first", tool)
-+		}
-+		if slices.Contains(small, tool) {
-+			t.Errorf("%s takes the room of a small window", tool)
-+		}
-+	}
-+	if strings.Contains(loadLarge, "os_apps") || !strings.Contains(loadSmall, "os_apps") {
-+		t.Errorf("load_tools says:\n%s\n%s", loadLarge, loadSmall)
-+	}
-+}
-+
- func TestExcludedAgentTools_HidesDisconnectedIntegrations(t *testing.T) {
- 	a, _, chatID := newCompactTestApp(t)
- 	a.agentEnabled = true
 diff --git a/internal/app/os_prompt.go b/internal/app/os_prompt.go
 index 5f092f61..a2c532fe 100644
 --- a/internal/app/os_prompt.go

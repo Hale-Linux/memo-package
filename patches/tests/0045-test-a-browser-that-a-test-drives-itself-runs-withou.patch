@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:04:46 +0300
+Subject: [PATCH] test: a browser that a test drives itself runs without a
+ window only
+
+The tests of the web chat need a real engine. It runs headless with a profile
+of its own; asked for anything else the stand-in only writes it down.
+---
+ internal/testdesk/testdesk.go      | 20 +++++++++++++++++--
+ internal/testdesk/testdesk_test.go | 31 ++++++++++++++++++++++++++++++
+ 2 files changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/internal/testdesk/testdesk.go b/internal/testdesk/testdesk.go
+index 73699f07..c6abe6b5 100644
+--- a/internal/testdesk/testdesk.go
++++ b/internal/testdesk/testdesk.go
+@@ -17,6 +17,7 @@ import (
+ 	"os/exec"
+ 	"path/filepath"
+ 	"runtime"
++	"slices"
+ 	"strings"
+ 	"testing"
+ )
+@@ -24,7 +25,12 @@ import (
+ // openers are the programs that show a page or ask the session to start something.
+ var openers = []string{"xdg-open", "open", "gio", "gvfs-open", "kde-open", "kde-open5", "kde-open6", "kfmclient",
+ 	"exo-open", "gnome-open", "gtk-launch", "dex", "wslview", "sensible-browser", "x-www-browser", "www-browser",
+-	"firefox", "chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "brave", "systemd-run", "flatpak"}
++	"firefox", "systemd-run", "flatpak"}
++
++// engines are browsers that some tests drive themselves. Without a window and with a
++// profile of their own they run, everything else is only written down.
++var engines = []string{"chromium", "chromium-browser", "google-chrome", "google-chrome-stable", "chrome", "brave",
++	"brave-browser", "microsoft-edge", "microsoft-edge-stable", "vivaldi", "vivaldi-stable"}
+ 
+ const dirKey = "MEMO_TEST_DESK"
+ 
+@@ -57,6 +63,16 @@ func Isolate() (restore func(), err error) {
+ 			return nil, err
+ 		}
+ 	}
++	for _, name := range engines {
++		real, err := exec.LookPath(name)
++		if err != nil {
++			continue // a stand-in would look like an installed browser
++		}
++		allowed := "#!/bin/sh\ncase \" $*\" in *' --headless'*) case \" $*\" in *' --user-data-dir='*) exec '" + real + "' \"$@\";; esac;; esac\n"
++		if err := os.WriteFile(filepath.Join(bin, name), []byte(allowed+strings.TrimPrefix(script, "#!/bin/sh\n")), 0o755); err != nil {
++			return nil, err
++		}
++	}
+ 	before := map[string]*string{}
+ 	set := func(key, value string) {
+ 		before[key] = nil
+@@ -111,7 +127,7 @@ func Reachable() error {
+ 	if runtime.GOOS == "windows" {
+ 		return nil // rundll32 has no stand-in: the script is for a POSIX shell
+ 	}
+-	for _, name := range openers {
++	for _, name := range slices.Concat(openers, engines) {
+ 		if path, err := exec.LookPath(name); err == nil && !strings.HasPrefix(path, dir) {
+ 			return fmt.Errorf("%s is %s", name, path)
+ 		}
+diff --git a/internal/testdesk/testdesk_test.go b/internal/testdesk/testdesk_test.go
+index 084f670b..6d61ef24 100644
+--- a/internal/testdesk/testdesk_test.go
++++ b/internal/testdesk/testdesk_test.go
+@@ -39,6 +39,37 @@ func TestReachable(t *testing.T) {
+ 	}
+ }
+ 
++// A browser runs only without a window and away from the person's own profile.
++func TestEngines(t *testing.T) {
++	if runtime.GOOS == "windows" {
++		t.Skip("the stand-ins are for a POSIX shell")
++	}
++	real := t.TempDir()
++	if err := os.WriteFile(filepath.Join(real, "chromium"), []byte("#!/bin/sh\necho real\n"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("PATH", real+string(os.PathListSeparator)+os.Getenv("PATH"))
++	restore, err := Isolate()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer restore()
++	for args, runs := range map[string]bool{
++		"https://example.test/":                                  false,
++		"--headless https://example.test/":                       false,
++		"--user-data-dir=/x https://example.test/":               false,
++		"--user-data-dir=/x --headless=new https://example.test": true,
++	} {
++		out, err := exec.Command("chromium", strings.Fields(args)...).Output()
++		if err != nil || (string(out) == "real\n") != runs {
++			t.Errorf("chromium %s: %q, %v", args, out, err)
++		}
++		if noted := slices.Contains(Opened(), "chromium "+args); noted == runs {
++			t.Errorf("chromium %s: noted %v", args, noted)
++		}
++	}
++}
++
+ // Whatever package can open a page or speak to the desktop, its tests have to run
+ // isolated. This one fails when a new package forgets it.
+ func TestEveryPackageIsIsolated(t *testing.T) {

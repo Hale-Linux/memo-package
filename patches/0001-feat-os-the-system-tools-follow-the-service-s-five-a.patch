@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: BugraAkdemir <bugrakaptan5@gmail.com>
+From: Hale <hale-linux@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 01:46:18 +0300
 Subject: [PATCH] feat(os): the system tools follow the service's five answers
 
@@ -24,19 +24,16 @@ only guess what an unfinished answer means.
   in the chat like run_command: ToolDef.DangerFn rates a call by its
   arguments.
 ---
- internal/agent/execute_tool_call.go    |   5 +-
- internal/agent/permission_ask.go       |   2 +-
- internal/agent/pipeline.go             |   5 +-
- internal/agent/tools.go                |  17 +-
- internal/agent/tools_os.go             | 281 ++++++++++++++++++-------
- internal/agent/tools_os_test.go        | 211 +++++++++++++++----
- internal/app/llm.go                    |   2 +
- internal/app/mcp.go                    |   2 +-
- internal/osbridge/client.go            |  64 ++++--
- internal/osbridge/client_test.go       |  19 +-
- internal/webserver/handlers_os.go      |   9 +-
- internal/webserver/handlers_os_test.go |   5 +-
- 12 files changed, 471 insertions(+), 151 deletions(-)
+ internal/agent/execute_tool_call.go |   5 +-
+ internal/agent/permission_ask.go    |   2 +-
+ internal/agent/pipeline.go          |   5 +-
+ internal/agent/tools.go             |  13 +-
+ internal/agent/tools_os.go          | 281 +++++++++++++++++++++-------
+ internal/app/llm.go                 |   2 +
+ internal/app/mcp.go                 |   2 +-
+ internal/osbridge/client.go         |  65 +++++--
+ internal/webserver/handlers_os.go   |   9 +-
+ 9 files changed, 282 insertions(+), 102 deletions(-)
 
 diff --git a/internal/agent/execute_tool_call.go b/internal/agent/execute_tool_call.go
 index 09637192..e2dc6ff2 100644
@@ -98,20 +95,16 @@ index 19e52b9b..8b769d4e 100644
  				start := time.Now()
  				toolCtx := ctx
 diff --git a/internal/agent/tools.go b/internal/agent/tools.go
-index 02cfdbb3..27df01c3 100644
+index 02cfdbb3..6cbd3e46 100644
 --- a/internal/agent/tools.go
 +++ b/internal/agent/tools.go
-@@ -43,8 +43,11 @@ type ToolDef struct {
- 	Description string
- 	Parameters  json.RawMessage // JSON Schema describing the arguments
+@@ -45,6 +45,9 @@ type ToolDef struct {
  	DangerLevel DangerLevel
--	ExecuteFn   func(ctx context.Context, args json.RawMessage, basePath string, createBackup func(string) error) (string, error)
--	PreviewFn   func(args json.RawMessage, basePath string) (string, error)
+ 	ExecuteFn   func(ctx context.Context, args json.RawMessage, basePath string, createBackup func(string) error) (string, error)
+ 	PreviewFn   func(args json.RawMessage, basePath string) (string, error)
 +	// DangerFn, when set, rates one call by its arguments instead of
 +	// DangerLevel, for a tool whose actions differ widely.
-+	DangerFn  func(args json.RawMessage) DangerLevel
-+	ExecuteFn func(ctx context.Context, args json.RawMessage, basePath string, createBackup func(string) error) (string, error)
-+	PreviewFn func(args json.RawMessage, basePath string) (string, error)
++	DangerFn func(args json.RawMessage) DangerLevel
  	// SkillOwner is the name of the skill that contributed this tool, or ""
  	// for a built-in tool. Tools are registered unconditionally (at skill
  	// install/discover time, not at "activate" time) — SkillOwner is what
@@ -140,25 +133,21 @@ index 02cfdbb3..27df01c3 100644
  	}
  	return r
 diff --git a/internal/agent/tools_os.go b/internal/agent/tools_os.go
-index 3a454485..b69e1b0f 100644
+index 3a454485..bbd66f65 100644
 --- a/internal/agent/tools_os.go
 +++ b/internal/agent/tools_os.go
-@@ -3,93 +3,230 @@ package agent
- import (
- 	"context"
- 	"encoding/json"
-+	"errors"
- 	"fmt"
--	"memo/internal/osbridge"
+@@ -8,88 +8,227 @@ import (
  	"os"
-+	"strconv"
-+	"sync"
-+	"time"
-+
-+	"memo/internal/osbridge"
  )
  
 -// RegisterOSTools registers Ring-1 KorteksOS system tools backed by memo-sysd.
++import (
++	"errors"
++	"strconv"
++	"sync"
++	"time"
++)
++
 +// The system tools of Hale. Memo only asks: the system service decides what runs
 +// at once, what the person has to approve on the approval screen, and what is
 +// refused. That is why these tools do not ask in the chat as well.
@@ -446,246 +435,6 @@ index 3a454485..b69e1b0f 100644
  	if os.Getenv("KORTEKS_OS_MODE") == "1" {
  		return true
  	}
-diff --git a/internal/agent/tools_os_test.go b/internal/agent/tools_os_test.go
-index 2e92c431..8c311789 100644
---- a/internal/agent/tools_os_test.go
-+++ b/internal/agent/tools_os_test.go
-@@ -7,63 +7,196 @@ import (
- 	"net/http"
- 	"path/filepath"
- 	"strings"
-+	"sync"
- 	"testing"
- 
- 	"memo/internal/osbridge"
- )
- 
--func TestOSToolsRegistrationAndExecution(t *testing.T) {
--	sock := filepath.Join(t.TempDir(), "sysd.sock")
--	ln, err := net.Listen("unix", sock)
--	if err != nil {
--		t.Fatal(err)
--	}
--	defer ln.Close()
-+// fakeSysd answers like Hale's system service: answers are taken one after the
-+// other from script, the last one repeats.
-+type fakeSysd struct {
-+	mu     sync.Mutex
-+	script []osbridge.ActionResult
-+	got    []map[string]any
-+}
- 
-+func (f *fakeSysd) handler() http.Handler {
- 	mux := http.NewServeMux()
- 	mux.HandleFunc("/v1/execute", func(w http.ResponseWriter, r *http.Request) {
--		var req osbridge.ActionRequest
-+		var req map[string]any
- 		_ = json.NewDecoder(r.Body).Decode(&req)
--		_ = json.NewEncoder(w).Encode(osbridge.ActionResult{
--			Status:        "executed",
--			Ring:          1,
--			SnapshotID:    "pre-memo-test-os",
--			Output:        req.Tool + ":" + req.Action,
--			UndoAvailable: true,
--		})
-+		f.mu.Lock()
-+		defer f.mu.Unlock()
-+		f.got = append(f.got, req)
-+		res := f.script[0]
-+		if len(f.script) > 1 {
-+			f.script = f.script[1:]
-+		}
-+		_ = json.NewEncoder(w).Encode(res)
- 	})
--	srv := &http.Server{Handler: mux}
--	go func() { _ = srv.Serve(ln) }()
--	defer srv.Close()
-+	return mux
-+}
- 
-+func osRegistry(t *testing.T, script ...osbridge.ActionResult) (*ToolRegistry, *fakeSysd) {
-+	t.Helper()
-+	sock := filepath.Join(t.TempDir(), "sysd.sock")
-+	ln, err := net.Listen("unix", sock)
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	f := &fakeSysd{script: script}
-+	srv := &http.Server{Handler: f.handler()}
-+	go func() { _ = srv.Serve(ln) }()
-+	t.Cleanup(func() { _ = srv.Close() })
- 	t.Setenv("KORTEKS_OS_MODE", "1")
- 	t.Setenv("KORTEKS_SYSD_SOCKET", sock)
-+	return NewRegistry(), f
-+}
- 
--	reg := NewRegistry()
--	for _, name := range []string{
--		"sys_btrfs_snapshot",
--		"sys_systemd_manage",
--		"sys_package_env",
--		"sys_kde_control",
--		"sys_gpu_model_orchestrator",
--		"sys_network_security",
--	} {
--		if _, ok := reg.Get(name); !ok {
--			t.Fatalf("expected OS tool %s to be registered when KORTEKS_OS_MODE=1", name)
-+func callOSTool(t *testing.T, reg *ToolRegistry, ctx context.Context, name, args string) map[string]any {
-+	t.Helper()
-+	out, err := reg.Execute(ctx, name, json.RawMessage(args), t.TempDir(), nil)
-+	if err != nil {
-+		t.Fatalf("%s %s: %v", name, args, err)
-+	}
-+	var res map[string]any
-+	if err := json.Unmarshal([]byte(out), &res); err != nil {
-+		t.Fatalf("answer %q: %v", out, err)
-+	}
-+	return res
-+}
-+
-+func TestOSTools_OnlyInOSMode(t *testing.T) {
-+	reg, _ := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK})
-+	for _, name := range OSToolNames {
-+		def, ok := reg.Get(name)
-+		if !ok {
-+			t.Fatalf("%s is missing in OS mode", name)
-+		}
-+		var schema struct {
-+			Properties map[string]any `json:"properties"`
-+			Required   []string       `json:"required"`
-+		}
-+		if err := json.Unmarshal(def.Parameters, &schema); err != nil || schema.Properties["action"] == nil {
-+			t.Errorf("%s: bad schema: %v", name, err)
- 		}
- 	}
-+	t.Setenv("KORTEKS_OS_MODE", "")
-+	if _, ok := NewRegistry().Get(OSToolNames[0]); ok && !OSMode() {
-+		t.Error("system tools are offered on an ordinary computer")
-+	}
-+}
-+
-+// What the service receives: no claim of approval, text values, the action not
-+// repeated inside args, and the person's own words.
-+func TestOSTools_Request(t *testing.T) {
-+	reg, f := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK, Output: "line"})
-+	ctx := WithAskedFor(context.Background(), "wifi sürekli kopuyor, bak bakalım")
-+	res := callOSTool(t, reg, ctx, "sys_systemd_manage", `{"action":"logs","unit":"NetworkManager.service","lines":50,"target_subvol":""}`)
-+	if res["status"] != "ok" || res["next"] != nil {
-+		t.Errorf("answer = %v", res)
-+	}
-+	got := f.got[0]
-+	args, _ := got["args"].(map[string]any)
-+	if got["action"] != "logs" || got["reason"] != "wifi sürekli kopuyor, bak bakalım" || got["approved"] != nil ||
-+		len(args) != 2 || args["lines"] != "50" || args["unit"] != "NetworkManager.service" {
-+		t.Errorf("request = %v", got)
-+	}
- 
--	out, err := reg.Execute(
--		context.Background(),
--		"sys_systemd_manage",
--		json.RawMessage(`{"action":"restart","unit":"pipewire.service"}`),
--		t.TempDir(),
--		nil,
-+	long := WithAskedFor(context.Background(), strings.Repeat("ğ", 1000))
-+	callOSTool(t, reg, long, "sys_gpu_model_orchestrator", `{"action":"gpu_telemetry"}`)
-+	if r, _ := f.got[1]["reason"].(string); len([]rune(r)) != maxAskedFor || !strings.HasSuffix(r, "ğ…") {
-+		t.Errorf("quote has %d characters", len([]rune(r)))
-+	}
-+}
-+
-+// The model is told what to do about every answer that is not a success, and
-+// waiting means sending the identical request again.
-+func TestOSTools_StatusesAreExplained(t *testing.T) {
-+	reg, f := osRegistry(t,
-+		osbridge.ActionResult{Status: osbridge.StatusPendingApproval, Ring: 1, SnapshotID: "01J"},
-+		osbridge.ActionResult{Status: osbridge.StatusRunning},
-+		osbridge.ActionResult{Status: osbridge.StatusDenied, Reason: "refused", Text: map[string]string{"tr": "Buna izin verilmedi.", "en": "This was not allowed."}},
-+		osbridge.ActionResult{Status: osbridge.StatusFailed},
-+		osbridge.ActionResult{Status: "something new"},
- 	)
--	if err != nil {
--		t.Fatalf("Execute sys_systemd_manage failed: %v", err)
-+	const restart = `{"action":"restart","unit":"bluetooth.service"}`
-+	first := WithAskedFor(context.Background(), "bluetooth'u yeniden başlat")
-+	later := WithAskedFor(context.Background(), "onayladım")
-+
-+	pending := callOSTool(t, reg, first, "sys_systemd_manage", restart)
-+	if next, _ := pending["next"].(string); !strings.Contains(next, "Ctrl+Alt+Shift+Esc") || !strings.Contains(next, "same arguments") {
-+		t.Errorf("pending_approval: next = %q", next)
-+	}
-+	running := callOSTool(t, reg, later, "sys_systemd_manage", restart)
-+	if next, _ := running["next"].(string); !strings.Contains(next, "same arguments") {
-+		t.Errorf("running: next = %q", next)
-+	}
-+	denied := callOSTool(t, reg, later, "sys_systemd_manage", restart)
-+	if next, _ := denied["next"].(string); !strings.Contains(next, "do not look for another way") || denied["reason"] != "refused" {
-+		t.Errorf("denied = %v", denied)
-+	}
-+	if said, _ := denied["text"].(map[string]any); said["tr"] != "Buna izin verilmedi." || pending["text"] != nil {
-+		t.Errorf("the words for the person: %v, %v", denied["text"], pending["text"])
-+	}
-+	for i := 1; i < 3; i++ {
-+		a, _ := json.Marshal(f.got[0])
-+		b, _ := json.Marshal(f.got[i])
-+		if string(a) != string(b) {
-+			t.Errorf("request %d is not identical:\n%s\n%s", i, a, b)
-+		}
-+	}
-+	// Decided: the same action later is a new request with its own reason.
-+	failed := callOSTool(t, reg, later, "sys_systemd_manage", restart)
-+	if f.got[3]["reason"] != "onayladım" || failed["next"] == nil {
-+		t.Errorf("after the decision: request %v, answer %v", f.got[3], failed)
-+	}
-+	if odd := callOSTool(t, reg, later, "sys_systemd_manage", restart); odd["next"] != osNextUnknown {
-+		t.Errorf("unknown status = %v", odd)
- 	}
--	if !strings.Contains(out, "pre-memo-test-os") {
--		t.Fatalf("expected pre-snapshot ID in tool output, got %s", out)
-+}
-+
-+func TestOSTools_BadArguments(t *testing.T) {
-+	reg, f := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK})
-+	for _, args := range []string{`[]`, `{"unit":"x.service"}`, `{"action":"start","unit":["a","b"]}`} {
-+		if _, err := reg.Execute(context.Background(), "sys_systemd_manage", json.RawMessage(args), t.TempDir(), nil); err == nil {
-+			t.Errorf("%s was accepted", args)
-+		}
-+	}
-+	if len(f.got) != 0 {
-+		t.Errorf("the service was asked: %v", f.got)
-+	}
-+}
-+
-+func TestOSTools_ServiceMissing(t *testing.T) {
-+	t.Setenv("KORTEKS_OS_MODE", "1")
-+	t.Setenv("KORTEKS_SYSD_SOCKET", filepath.Join(t.TempDir(), "missing.sock"))
-+	_, err := NewRegistry().Execute(context.Background(), "sys_systemd_manage", json.RawMessage(`{"action":"status","unit":"a.service"}`), t.TempDir(), nil)
-+	if err == nil || !strings.Contains(err.Error(), "nothing was done") {
-+		t.Errorf("err = %v", err)
-+	}
-+}
-+
-+// The approval screen asks about system actions. Only an action with a free
-+// command asks in the chat as well.
-+func TestOSTools_AskOnlyOnce(t *testing.T) {
-+	reg, _ := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK})
-+	pm := NewPermissionManager(t.TempDir())
-+	for _, c := range []struct {
-+		tool, args string
-+		asks       bool
-+	}{
-+		{"sys_systemd_manage", `{"action":"restart","unit":"bluetooth.service"}`, false},
-+		{"sys_package_env", `{"action":"flatpak_install","app_id":"org.mozilla.firefox"}`, false},
-+		{"sys_btrfs_snapshot", `{"action":"rollback","snapshot_id":"1"}`, false},
-+		{"sys_package_env", `{"action":"distrobox_exec","name":"go","command":"go version"}`, true},
-+		{"sys_network_security", `{"action":"sandbox_run","command":"ls"}`, true},
-+	} {
-+		def, _ := reg.Get(c.tool)
-+		args := json.RawMessage(c.args)
-+		if got := pm.Check(c.tool, args, def.Danger(args)).NeedPrompt; got != c.asks {
-+			t.Errorf("%s %s asks in the chat: %v, want %v", c.tool, c.args, got, c.asks)
-+		}
- 	}
- }
 diff --git a/internal/app/llm.go b/internal/app/llm.go
 index 9ae7eef7..321bcc05 100644
 --- a/internal/app/llm.go
@@ -713,27 +462,21 @@ index bda65ee5..9fc5f918 100644
  	}
  	b.a.noteFeature("mcp_server")
 diff --git a/internal/osbridge/client.go b/internal/osbridge/client.go
-index 2fee2821..54b86641 100644
+index 2fee2821..7f544c88 100644
 --- a/internal/osbridge/client.go
 +++ b/internal/osbridge/client.go
-@@ -4,6 +4,7 @@ import (
- 	"bytes"
- 	"context"
- 	"encoding/json"
-+	"errors"
- 	"fmt"
- 	"io"
- 	"net"
-@@ -12,18 +13,39 @@ import (
+@@ -12,18 +12,41 @@ import (
  	"time"
  )
  
 -const DefaultSocketPath = "/run/korteksos/sysd.sock"
++import "errors"
+ 
+-// ActionRequest mirrors memo-sysd's guarded execution payload.
 +// DefaultSocketPath is where Hale's system service listens. KORTEKS_SYSD_SOCKET
 +// overrides it (tests, and memo.service names it explicitly).
 +const DefaultSocketPath = "/run/hale/sysd.sock"
- 
--// ActionRequest mirrors memo-sysd's guarded execution payload.
++
 +// What the service answers to an action. Every decision comes back with HTTP 200;
 +// 4xx only means the request itself was malformed.
 +const (
@@ -768,7 +511,7 @@ index 2fee2821..54b86641 100644
  type ActionResult struct {
  	Status        string `json:"status"`
  	Ring          int    `json:"ring"`
-@@ -31,9 +53,11 @@ type ActionResult struct {
+@@ -31,9 +54,11 @@ type ActionResult struct {
  	Output        string `json:"output,omitempty"`
  	Reason        string `json:"reason,omitempty"`
  	UndoAvailable bool   `json:"undo_available"`
@@ -781,7 +524,7 @@ index 2fee2821..54b86641 100644
  type Client struct {
  	SocketPath string
  	HTTP       *http.Client
-@@ -51,6 +75,7 @@ func NewClient(socketPath string) *Client {
+@@ -51,6 +76,7 @@ func NewClient(socketPath string) *Client {
  	return &Client{
  		SocketPath: socketPath,
  		HTTP: &http.Client{
@@ -789,7 +532,7 @@ index 2fee2821..54b86641 100644
  			Timeout: 60 * time.Second,
  			Transport: &http.Transport{
  				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-@@ -61,7 +86,7 @@ func NewClient(socketPath string) *Client {
+@@ -61,7 +87,7 @@ func NewClient(socketPath string) *Client {
  	}
  }
  
@@ -798,7 +541,7 @@ index 2fee2821..54b86641 100644
  func (c *Client) Execute(ctx context.Context, req ActionRequest) (*ActionResult, error) {
  	raw, err := json.Marshal(req)
  	if err != nil {
-@@ -74,22 +99,22 @@ func (c *Client) Execute(ctx context.Context, req ActionRequest) (*ActionResult,
+@@ -74,22 +100,22 @@ func (c *Client) Execute(ctx context.Context, req ActionRequest) (*ActionResult,
  	httpReq.Header.Set("Content-Type", "application/json")
  	resp, err := c.HTTP.Do(httpReq)
  	if err != nil {
@@ -826,7 +569,7 @@ index 2fee2821..54b86641 100644
  func (c *Client) Health(ctx context.Context) (string, error) {
  	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/v1/health", nil)
  	if err != nil {
-@@ -100,14 +125,14 @@ func (c *Client) Health(ctx context.Context) (string, error) {
+@@ -100,14 +126,14 @@ func (c *Client) Health(ctx context.Context) (string, error) {
  		return "", err
  	}
  	defer resp.Body.Close()
@@ -844,7 +587,7 @@ index 2fee2821..54b86641 100644
  func (c *Client) Rollback(ctx context.Context, snapshotID string) (string, error) {
  	raw, _ := json.Marshal(map[string]string{"snapshot_id": snapshotID})
  	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/rollback", bytes.NewReader(raw))
-@@ -120,14 +145,15 @@ func (c *Client) Rollback(ctx context.Context, snapshotID string) (string, error
+@@ -120,14 +146,15 @@ func (c *Client) Rollback(ctx context.Context, snapshotID string) (string, error
  		return "", err
  	}
  	defer resp.Body.Close()
@@ -863,7 +606,7 @@ index 2fee2821..54b86641 100644
  func (c *Client) SetMode(ctx context.Context, mode string) (string, error) {
  	raw, _ := json.Marshal(map[string]string{"mode": mode})
  	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/mode", bytes.NewReader(raw))
-@@ -140,9 +166,9 @@ func (c *Client) SetMode(ctx context.Context, mode string) (string, error) {
+@@ -140,9 +167,9 @@ func (c *Client) SetMode(ctx context.Context, mode string) (string, error) {
  		return "", err
  	}
  	defer resp.Body.Close()
@@ -875,59 +618,6 @@ index 2fee2821..54b86641 100644
  	}
  	return string(body), nil
  }
-diff --git a/internal/osbridge/client_test.go b/internal/osbridge/client_test.go
-index ec80929d..ac0fdd34 100644
---- a/internal/osbridge/client_test.go
-+++ b/internal/osbridge/client_test.go
-@@ -3,6 +3,7 @@ package osbridge
- import (
- 	"context"
- 	"encoding/json"
-+	"errors"
- 	"net"
- 	"net/http"
- 	"path/filepath"
-@@ -19,13 +20,13 @@ func TestClientExecuteAndRollback(t *testing.T) {
- 
- 	mux := http.NewServeMux()
- 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, _ *http.Request) {
--		_, _ = w.Write([]byte(`{"status":"ok","service":"memo-sysd"}`))
-+		_, _ = w.Write([]byte(`{"status":"ok","mode":"hybrid"}`))
- 	})
- 	mux.HandleFunc("/v1/execute", func(w http.ResponseWriter, r *http.Request) {
- 		var req ActionRequest
- 		_ = json.NewDecoder(r.Body).Decode(&req)
- 		_ = json.NewEncoder(w).Encode(ActionResult{
--			Status:        "executed",
-+			Status:        StatusOK,
- 			Ring:          1,
- 			SnapshotID:    "pre-memo-20261114-164000-test",
- 			Output:        "ran " + req.Tool + "." + req.Action,
-@@ -47,10 +48,9 @@ func TestClientExecuteAndRollback(t *testing.T) {
- 	}
- 
- 	res, err := client.Execute(context.Background(), ActionRequest{
--		Tool:     "sys_systemd_manage",
--		Action:   "restart",
--		Args:     map[string]string{"unit": "pipewire.service"},
--		Approved: true,
-+		Tool:   "sys_systemd_manage",
-+		Action: "restart",
-+		Args:   map[string]string{"unit": "pipewire.service"},
- 	})
- 	if err != nil || res.SnapshotID == "" || !res.UndoAvailable {
- 		t.Fatalf("Execute failed: res=%+v err=%v", res, err)
-@@ -61,3 +61,10 @@ func TestClientExecuteAndRollback(t *testing.T) {
- 		t.Fatalf("Rollback failed: rb=%s err=%v", rb, err)
- 	}
- }
-+
-+func TestExecuteWithoutService(t *testing.T) {
-+	_, err := NewClient(filepath.Join(t.TempDir(), "missing.sock")).Execute(context.Background(), ActionRequest{Tool: "sys_systemd_manage", Action: "status"})
-+	if !errors.Is(err, ErrUnreachable) {
-+		t.Fatalf("err = %v, want ErrUnreachable", err)
-+	}
-+}
 diff --git a/internal/webserver/handlers_os.go b/internal/webserver/handlers_os.go
 index 80058499..86bdf732 100644
 --- a/internal/webserver/handlers_os.go
@@ -949,26 +639,3 @@ index 80058499..86bdf732 100644
  				provisioned = append(provisioned, stack)
  			}
  		}
-diff --git a/internal/webserver/handlers_os_test.go b/internal/webserver/handlers_os_test.go
-index ffdad0a3..cdf457c7 100644
---- a/internal/webserver/handlers_os_test.go
-+++ b/internal/webserver/handlers_os_test.go
-@@ -45,7 +45,7 @@ func startMockSysdSocket(t *testing.T) (string, *[]string, *sync.Mutex) {
- 		mu.Lock()
- 		calls = append(calls, "exec:"+req["tool"].(string)+":"+req["action"].(string))
- 		mu.Unlock()
--		_ = json.NewEncoder(w).Encode(map[string]any{"status": "executed", "ring": 1})
-+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "ring": 1})
- 	})
- 
- 	srv := &http.Server{Handler: mux}
-@@ -126,6 +126,9 @@ func TestOSHandlers_DoctorStatusAndOOBE(t *testing.T) {
- 	if oobeResp["sysd_synced"] != true {
- 		t.Fatalf("expected sysd_synced=true, got %+v", oobeResp)
- 	}
-+	if stacks, _ := oobeResp["provisioned_stacks"].([]any); len(stacks) != 2 {
-+		t.Fatalf("expected both stacks provisioned, got %+v", oobeResp)
-+	}
- 	if _, err := os.Stat(marker); err != nil {
- 		t.Fatalf("expected oobe marker file created: %v", err)
- 	}

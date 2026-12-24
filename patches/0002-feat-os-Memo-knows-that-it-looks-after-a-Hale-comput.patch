@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: BugraAkdemir <bugrakaptan5@gmail.com>
+From: Hale <hale-linux@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 01:52:58 +0300
 Subject: [PATCH] feat(os): Memo knows that it looks after a Hale computer
 
@@ -18,27 +18,26 @@ instead, which the desktop puts next to the step.
 
 Nothing changes outside OS mode.
 ---
- internal/agent/compact_tools.go         | 29 ++++++++++++++++++++-----
- internal/agent/compact_tools_test.go    | 25 +++++++++++++++++++++
- internal/app/agent_chat_context_test.go | 19 ++++++++++++++++
- internal/app/chat.go                    | 11 ++++++----
- internal/app/os_prompt.go               | 29 +++++++++++++++++++++++++
- 5 files changed, 103 insertions(+), 10 deletions(-)
+ internal/agent/compact_tools.go | 30 ++++++++++++++++++++++++------
+ internal/app/chat.go            | 11 +++++++----
+ internal/app/os_prompt.go       | 29 +++++++++++++++++++++++++++++
+ 3 files changed, 60 insertions(+), 10 deletions(-)
  create mode 100644 internal/app/os_prompt.go
 
 diff --git a/internal/agent/compact_tools.go b/internal/agent/compact_tools.go
-index 3a21d620..12a4d71c 100644
+index 3a21d620..389d6396 100644
 --- a/internal/agent/compact_tools.go
 +++ b/internal/agent/compact_tools.go
-@@ -4,6 +4,7 @@ import (
- 	"context"
- 	"encoding/json"
- 	"fmt"
-+	"slices"
- 	"sort"
- 	"strings"
- 	"sync"
-@@ -52,13 +53,29 @@ var ExtendedToolGroups = []ToolGroup{
+@@ -12,6 +12,8 @@ import (
+ 	"memo/internal/truncate"
+ )
+ 
++import "slices"
++
+ // LoadToolsName is the one tool a compact turn starts with.
+ const LoadToolsName = "load_tools"
+ 
+@@ -52,13 +54,29 @@ var ExtendedToolGroups = []ToolGroup{
  	{"skills", "list, load or install skills", []string{"use_skill", "install_project_skill"}},
  	{"system", "working dir, provider config, clone", []string{"change_directory", "configure_provider", "self_clone"}},
  	{"browser", "open apps and interactive browser", []string{"open_app", "browser_navigate", "browser_click", "browser_type", "browser_scroll", "browser_screenshot", "browser_get_text", "browser_close"}},
@@ -71,7 +70,7 @@ index 3a21d620..12a4d71c 100644
  }
  
  func groupByNameIn(groups []ToolGroup, name string) (ToolGroup, bool) {
-@@ -127,7 +144,7 @@ func (c *CompactTools) groups() []ToolGroup {
+@@ -127,7 +145,7 @@ func (c *CompactTools) groups() []ToolGroup {
  	if c.Extended {
  		return allToolGroups
  	}
@@ -80,7 +79,7 @@ index 3a21d620..12a4d71c 100644
  }
  
  // Loaded returns the loaded group names, sorted.
-@@ -165,7 +182,7 @@ func (c *CompactTools) offers(tool string) bool {
+@@ -165,7 +183,7 @@ func (c *CompactTools) offers(tool string) bool {
  
  // groupOf names the group a tool belongs to ("" if none).
  func groupOf(tool string) string {
@@ -89,7 +88,7 @@ index 3a21d620..12a4d71c 100644
  }
  
  func groupOfIn(groups []ToolGroup, tool string) string {
-@@ -182,7 +199,7 @@ func groupOfIn(groups []ToolGroup, tool string) string {
+@@ -182,7 +200,7 @@ func groupOfIn(groups []ToolGroup, tool string) string {
  // LoadToolsDefinition is load_tools as the model sees it on a small window.
  // Static text so the definition itself never changes the prompt.
  func LoadToolsDefinition() provider.ToolDefinition {
@@ -98,77 +97,6 @@ index 3a21d620..12a4d71c 100644
  }
  
  // LoadToolsDefinitionFor builds load_tools advertising only groups from
-diff --git a/internal/agent/compact_tools_test.go b/internal/agent/compact_tools_test.go
-index ac169506..6e816658 100644
---- a/internal/agent/compact_tools_test.go
-+++ b/internal/agent/compact_tools_test.go
-@@ -128,6 +128,31 @@ func TestCompactTools_LoadToolsDefinitionIsSmall(t *testing.T) {
- 	}
- }
- 
-+// As the assistant of the system, Memo reaches the system tools on a small window
-+// as well: each group fits the tool share of an 8k window (a fifth of it).
-+func TestCompactTools_SystemToolsOnASmallWindow(t *testing.T) {
-+	if _, ok := toolGroupByName("os"); ok && !OSMode() {
-+		t.Error("the system group is offered on an ordinary computer")
-+	}
-+	t.Setenv("KORTEKS_OS_MODE", "1")
-+	all := NewRegistry().ToOpenAITools(nil)
-+	seen := map[string]bool{}
-+	for _, g := range osToolGroups {
-+		c := NewCompactTools(8192/5, nil, nil)
-+		if got := c.Load([]byte(`{"groups":["`+g.Name+`"]}`), all, nil); !strings.HasPrefix(got, "Loaded "+g.Name+": ") {
-+			t.Errorf("group %s: %s", g.Name, got)
-+		}
-+		for _, name := range g.Tools {
-+			seen[name] = c.offers(name)
-+		}
-+	}
-+	for _, name := range OSToolNames {
-+		if !seen[name] {
-+			t.Errorf("%s cannot be reached on a small window", name)
-+		}
-+	}
-+}
-+
- func TestCompactTools_BuiltInGroupToolsExist(t *testing.T) {
- 	reg := NewRegistry()
- 	for _, g := range ToolGroups {
-diff --git a/internal/app/agent_chat_context_test.go b/internal/app/agent_chat_context_test.go
-index 7d87ce2e..f8cbb227 100644
---- a/internal/app/agent_chat_context_test.go
-+++ b/internal/app/agent_chat_context_test.go
-@@ -5,7 +5,9 @@ import (
- 	"strings"
- 	"testing"
- 
-+	"memo/internal/agent"
- 	"memo/internal/config"
-+	"memo/internal/truncate"
- )
- 
- func TestCodeSubModeDirective_DefaultsPerSubMode(t *testing.T) {
-@@ -94,3 +96,20 @@ func TestAgentPrompts_AskTheModelToNarrate(t *testing.T) {
- 		}
- 	}
- }
-+
-+// As the assistant of the system Memo has to know where it runs, and the desktop
-+// announces the tools itself.
-+func TestAgentPrompts_OnHale(t *testing.T) {
-+	if !agent.OSMode() && strings.Contains(buildAgentSystemPrompt(), "Hale") {
-+		t.Error("an ordinary computer is described as Hale")
-+	}
-+	t.Setenv("KORTEKS_OS_MODE", "1")
-+	for name, p := range map[string]string{"agent": buildAgentSystemPrompt(), "code": buildCodeAgentSystemPrompt()} {
-+		if strings.Count(p, osPrompt) != 1 || strings.Contains(p, agentPromptNarration) {
-+			t.Errorf("%s prompt: the rules of the system must replace the general narration rule", name)
-+		}
-+	}
-+	if n := truncate.EstimateTokens(osPrompt); n > 480 {
-+		t.Errorf("the rules of the system cost ~%d tokens, too much for a small window", n)
-+	}
-+}
 diff --git a/internal/app/chat.go b/internal/app/chat.go
 index 93a0d425..95f7f6f7 100644
 --- a/internal/app/chat.go

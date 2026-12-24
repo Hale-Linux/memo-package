@@ -1,0 +1,175 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:29:05 +0300
+Subject: [PATCH] fix(assistants): look again after every sign-in, however it
+ ended
+
+The dialog kept what it had read before the installation. A cancel at the
+sign-in, or one that took too long, then offered to install an assistant that
+was already there. It now reads the state afresh whenever a sign-in ends, and
+when that cannot be read it says so instead of guessing.
+
+A second request of the desktop no longer lays a second dialog on the first,
+which covered the welcome once more after closing.
+---
+ frontend/lib/screens/app_shell.dart           |  6 +-
+ .../widgets/assistants/assistant_dialog.dart  | 63 +++++++++++++++----
+ 2 files changed, 52 insertions(+), 17 deletions(-)
+
+diff --git a/frontend/lib/screens/app_shell.dart b/frontend/lib/screens/app_shell.dart
+index 22e99adf..0b34b0ba 100644
+--- a/frontend/lib/screens/app_shell.dart
++++ b/frontend/lib/screens/app_shell.dart
+@@ -241,11 +241,7 @@ class _AppShellState extends ConsumerState<AppShell> {
+       unawaited(ref.read(launchpadSeenProvider.notifier).markSeen());
+     }
+     if (assistantOfPage(page) case final id?) {
+-      await showDialog<void>(
+-        context: context,
+-        builder: (_) => AssistantDialog(id: id),
+-      );
+-      return;
++      return showAssistant(context, id);
+     }
+     if (page != 'subscriptions') return;
+     await showDialog<void>(
+diff --git a/frontend/lib/widgets/assistants/assistant_dialog.dart b/frontend/lib/widgets/assistants/assistant_dialog.dart
+index 04cd1952..ec652331 100644
+--- a/frontend/lib/widgets/assistants/assistant_dialog.dart
++++ b/frontend/lib/widgets/assistants/assistant_dialog.dart
+@@ -13,6 +13,18 @@ import '../../providers/settings_provider.dart';
+ import '../subscriptions/sign_in.dart';
+ import '../subscriptions/sign_in_progress.dart';
+ 
++/// Opens [AssistantDialog], or shows the one that is open how things are now.
++Future<void> showAssistant(BuildContext context, String id) async {
++  final open = _AssistantDialogState._open;
++  if (open != null && open.mounted) {
++    // The desktop may ask while one is open, and two would lie on top of each other.
++    if (open.widget.id == id) return open._signIn.busy ? null : open._look();
++    final route = ModalRoute.of(open.context);
++    if (route != null) Navigator.of(open.context).removeRoute(route);
++  }
++  await showDialog<void>(context: context, builder: (_) => AssistantDialog(id: id));
++}
++
+ /// The one place to install another assistant or to sign in to it. The desktop opens
+ /// it with `memo gui --assistant ID`.
+ class AssistantDialog extends ConsumerStatefulWidget {
+@@ -31,13 +43,21 @@ class _AssistantDialogState extends ConsumerState<AssistantDialog> {
+       return ref.read(subscriptionsProvider).valueOrNull;
+     },
+     cancelLogin: () => ref.read(subscriptionsProvider.notifier).cancelLogin(),
+-    onSignedIn: (_) => unawaited(_look()),
+-    onFailed: (e) => unawaited(_look(problem: e)),
++    onSignedIn: (_) {}, // however it ends, _changed looks again
++    onFailed: (e) {
++      if (mounted) setState(() => _problem = e);
++    },
+   );
+ 
++  static _AssistantDialogState? _open;
++
+   Assistant? _assistant;
+   bool _looked = false;
+-  String _problem = '';
++  bool _wasBusy = false;
++  bool _cancelling = false;
++
++  /// Why the sign-in failed, and why Memo could not say how things are.
++  String _problem = '', _unread = '';
+ 
+   /// OpenCode is set up in its own window.
+   bool get _ownWindow => widget.id == 'opencode';
+@@ -45,36 +65,54 @@ class _AssistantDialogState extends ConsumerState<AssistantDialog> {
+   @override
+   void initState() {
+     super.initState();
++    _open = this;
+     _signIn.addListener(_changed);
+     unawaited(_look());
+   }
+ 
++  /// What was read before a sign-in says nothing after it: it may have installed the
++  /// assistant and then been cancelled, failed or taken too long.
+   void _changed() {
+-    if (mounted) setState(() {});
++    if (!mounted) return;
++    final ended = _wasBusy && !_signIn.busy;
++    _wasBusy = _signIn.busy;
++    setState(() => _looked = _looked && !ended);
++    if (ended && !_cancelling) unawaited(_look());
++  }
++
++  /// The way on is offered once Memo has let go of the old sign-in.
++  Future<void> _cancel() async {
++    _cancelling = true;
++    await _signIn.cancel();
++    _cancelling = false;
++    if (mounted) await _look();
+   }
+ 
+   @override
+   void dispose() {
++    if (_open == this) _open = null;
+     _signIn.removeListener(_changed);
+     _signIn.dispose();
+     super.dispose();
+   }
+ 
+-  Future<void> _look({String problem = ''}) async {
++  Future<void> _look() async {
++    if (_looked) setState(() => _looked = false);
+     Assistant? found;
++    var unread = '';
+     try {
+       final list = await ref.read(apiClientProvider).getAssistants();
+       found = list.where((a) => a.id == widget.id).firstOrNull;
+     } catch (e) {
+-      found = _assistant;
+-      if (problem.isEmpty) problem = FriendlyError.describeGeneric(e);
++      unread = FriendlyError.describeGeneric(e);
+     }
+     if (!mounted) return;
+     setState(() {
+       _assistant = found;
++      _unread = unread;
+       _looked = true;
+       // OpenCode answers a sign-in with where it is done, which is said here anyway.
+-      _problem = _ownWindow && found != null && !found.missing ? '' : problem;
++      if (_ownWindow && found != null && !found.missing) _problem = '';
+     });
+   }
+ 
+@@ -99,6 +137,7 @@ class _AssistantDialogState extends ConsumerState<AssistantDialog> {
+     final theme = MemoTheme.of(context);
+     final a = _assistant;
+     final login = ref.watch(subscriptionsProvider).valueOrNull?.login ?? const SubscriptionLogin();
++    final problem = _problem.isNotEmpty ? _problem : _unread;
+     final text = TextStyle(fontSize: 14, height: 1.5, color: theme.textDim);
+     return AlertDialog(
+       title: Text(a?.name ?? 'Memo'),
+@@ -122,11 +161,11 @@ class _AssistantDialogState extends ConsumerState<AssistantDialog> {
+                 SignInProgress(signIn: _signIn, login: login)
+               else if (a != null)
+                 Text(_text(a), style: text)
+-              else if (_problem.isEmpty)
++              else if (problem.isEmpty)
+                 Text(L10n.t('helper_unknown'), style: text),
+-              if (_problem.isNotEmpty) ...[
++              if (_looked && problem.isNotEmpty) ...[
+                 const SizedBox(height: 12),
+-                Text(_problem, style: text.copyWith(color: MemoTheme.warningOrange)),
++                Text(problem, style: text.copyWith(color: MemoTheme.warningOrange)),
+               ],
+             ],
+           ),
+@@ -134,7 +173,7 @@ class _AssistantDialogState extends ConsumerState<AssistantDialog> {
+       ),
+       actions: [
+         if (_signIn.busy)
+-          TextButton(onPressed: _signIn.cancel, child: Text(L10n.t('cancel')))
++          TextButton(onPressed: _cancel, child: Text(L10n.t('cancel')))
+         else ...[
+           TextButton(onPressed: () => Navigator.of(context).pop(), child: Text(L10n.t('close'))),
+           if (_looked && (a == null || !a.ready && !a.missing && _ownWindow))

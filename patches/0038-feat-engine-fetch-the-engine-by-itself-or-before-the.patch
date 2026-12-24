@@ -1,0 +1,912 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:11:20 +0300
+Subject: [PATCH] feat(engine): fetch the engine by itself, or before the first
+ start
+
+A Memo of an operating system comes without an engine for models on this
+computer, and nobody told the person where to get one. Now it is fetched in
+the background, signed and going on where it stopped: at once when a model on
+this computer was chosen, otherwise later, not over a metered connection and
+not onto a nearly full disk. The installer can fetch it with setup engine for
+everybody who uses the computer.
+
+Whoever follows the activity also hears now that a chat was deleted or got
+another name.
+---
+ cli_setup.go                        |   8 +-
+ cmd/system-setup/main.go            |   9 +-
+ internal/agent/tools_os.go          |   2 +-
+ internal/agent/tools_os_design.go   |   2 +-
+ internal/app/activity.go            |  20 +++-
+ internal/app/app.go                 |   1 +
+ internal/app/bring_engine.go        |  99 +++++++++++++++++
+ internal/app/chosen_model.go        |  19 +---
+ internal/app/engine_install.go      |  43 ++++----
+ internal/app/sessions.go            |   8 +-
+ internal/app/update.go              |  21 +---
+ internal/components/components.go   |  19 ++++
+ internal/enginesetup/enginesetup.go | 162 ++++++++++++++++++++++++++++
+ internal/llama/llama.go             |   6 +-
+ internal/models/activity.go         |   3 +
+ internal/netcost/netcost.go         |  34 ++++++
+ internal/updater/components.go      |   9 ++
+ internal/updater/download.go        |  13 +++
+ internal/updater/fetch.go           |  23 ++++
+ internal/whisper/whisper.go         |   6 +-
+ 20 files changed, 441 insertions(+), 66 deletions(-)
+ create mode 100644 internal/app/bring_engine.go
+ create mode 100644 internal/enginesetup/enginesetup.go
+ create mode 100644 internal/netcost/netcost.go
+
+diff --git a/cli_setup.go b/cli_setup.go
+index 11338292..9da776f5 100644
+--- a/cli_setup.go
++++ b/cli_setup.go
+@@ -13,8 +13,10 @@ import (
+ 
+ 	"memo/internal/app"
+ 	"memo/internal/bysystem"
++	"memo/internal/enginesetup"
+ 	"memo/internal/replcli"
+ 	"memo/internal/signin"
++	"memo/internal/updater"
+ )
+ 
+ // maxSetupInput is far more than a key, a sign-in and a few names need.
+@@ -26,6 +28,7 @@ const maxSetupInput = 128 << 10
+ //	setup          reads {"mode","provider","api_key","model","service","agents"} on stdin and saves it
+ //	setup check    tries the same input and saves nothing
+ //	setup login    signs in with a second device while installing (internal/signin)
++//	setup engine   fetches the engine for models on this computer (internal/enginesetup)
+ //	setup status   says whether Memo is set up, and how
+ //
+ // The answer is one JSON object on stdout. The key comes in on stdin only, because
+@@ -45,8 +48,11 @@ func runSetupCommand(args []string) int {
+ 		}
+ 		return signin.Main(args[1:], path, os.Stdout)
+ 	}
++	if verb == "engine" {
++		return enginesetup.Main(args[1:], updater.ClientFromEnvironment(), os.Stdout)
++	}
+ 	if len(args) > 1 || verb != "" && verb != "check" && verb != "status" {
+-		fmt.Fprintln(os.Stderr, "usage: setup [check|status|login --service ID --state DIR]  < {\"mode\",\"provider\",\"api_key\",\"model\",\"service\",\"agents\"}")
++		fmt.Fprintln(os.Stderr, "usage: setup [check|status|login --service ID --state DIR|engine --data DIR]  < {\"mode\",\"provider\",\"api_key\",\"model\",\"service\",\"agents\"}")
+ 		return 2
+ 	}
+ 	path, err := app.SetupFilePath()
+diff --git a/cmd/system-setup/main.go b/cmd/system-setup/main.go
+index 7f6b8298..52ef31ec 100644
+--- a/cmd/system-setup/main.go
++++ b/cmd/system-setup/main.go
+@@ -1,7 +1,7 @@
+ // SPDX-License-Identifier: AGPL-3.0-or-later
+ 
+ // Command system-setup is `/usr/lib/memo/setup` on an installation medium. Of
+-// `memo setup` it only knows `login`: the rest of Memo is not there.
++// `memo setup` it only knows `login` and `engine`: the rest of Memo is not there.
+ package main
+ 
+ import (
+@@ -9,15 +9,20 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 
++	"memo/internal/enginesetup"
+ 	"memo/internal/logx"
+ 	"memo/internal/signin"
++	"memo/internal/updater"
+ )
+ 
+ func main() {
+ 	logx.SetOutput(os.Stderr)
+ 	exe, err := os.Executable()
++	if err == nil && len(os.Args) > 1 && os.Args[1] == "engine" {
++		os.Exit(enginesetup.Main(os.Args[2:], updater.ClientFromEnvironment(), os.Stdout))
++	}
+ 	if err != nil || len(os.Args) < 2 || os.Args[1] != "login" {
+-		fmt.Fprintln(os.Stderr, "usage: setup login --service ID --state DIR")
++		fmt.Fprintln(os.Stderr, "usage: setup login --service ID --state DIR | setup engine --data DIR")
+ 		os.Exit(2)
+ 	}
+ 	os.Exit(signin.Main(os.Args[2:], filepath.Join(filepath.Dir(exe), "setup.json"), os.Stdout))
+diff --git a/internal/agent/tools_os.go b/internal/agent/tools_os.go
+index 62e96531..32c8d3a3 100644
+--- a/internal/agent/tools_os.go
++++ b/internal/agent/tools_os.go
+@@ -42,7 +42,7 @@ var osToolSpecs = map[string]struct{ description, parameters string }{
+ 	},
+ 	"sys_kde_control": {
+ 		"Desktop settings, applied at once: display_set (output, mode, scale, hdr, vrr), audio_route (node_id), power_profile (profile), theme_apply (scheme), kwin_tile (layout: the window in front, or all of them with columns and grid). The person's own design (colours, fonts, wallpaper, strip, windows, terminal, icons, motion, shortcuts), also from a picture: design_help first, once in a chat, then design_show, design_palette, design_apply, design_undo, design_reset (without fields everything is lost: say what, wait for a clear yes in the chat, then confirmed true). " + protectedParts,
+-		`{"type":"object","properties":{"action":{"type":"string","enum":["display_set","audio_route","power_profile","theme_apply","kwin_tile","design_help","design_show","design_palette","design_apply","design_undo","design_reset"]},"design":{"type":"object","description":"only the fields that change"},"fields":{"type":"array","items":{"type":"string"},"description":"for design_reset"},"confirmed":{"type":"boolean","description":"the person said yes to losing the whole design"},"file":{"type":"string","description":"a picture; leave it out for the one attached to this chat"},"picture":{"type":"integer","description":"which attached one, 1 is the first"},"output":{"type":"string","description":"a display, for example DP-1"},"mode":{"type":"string","description":"for example 2560x1440@144"},"hdr":{"type":"string","enum":["true","false"]},"vrr":{"type":"string","enum":["never","always","automatic"]},"scale":{"type":"string","description":"0.5 to 4"},"node_id":{"type":"string","description":"a sound device or a part of its name; leave it out to see the list"},"profile":{"type":"string","enum":["power-saver","balanced","performance"]},"scheme":{"type":"string","description":"night, day, auto or the name of a colour scheme"},"layout":{"type":"string","enum":["left","right","top","bottom","top-left","top-right","bottom-left","bottom-right","maximize","center","columns","grid"]}},"required":["action"]}`,
++		`{"type":"object","properties":{"action":{"type":"string","enum":["display_set","audio_route","power_profile","theme_apply","kwin_tile","design_help","design_show","design_palette","design_apply","design_undo","design_reset"]},"design":{"type":"object","description":"only the fields that change"},"fields":{"type":"array","items":{"type":"string"},"description":"for design_reset"},"confirmed":{"type":"boolean","description":"the person said yes to losing the whole design"},"file":{"type":"string","description":"a picture; leave it out for the one attached to this chat"},"id":{"type":"string","description":"a change to take back with design_undo; leave it out for the last one"},"picture":{"type":"integer","description":"which attached one, 1 is the first"},"output":{"type":"string","description":"a display, for example DP-1"},"mode":{"type":"string","description":"for example 2560x1440@144"},"hdr":{"type":"string","enum":["true","false"]},"vrr":{"type":"string","enum":["never","always","automatic"]},"scale":{"type":"string","description":"0.5 to 4"},"node_id":{"type":"string","description":"a sound device or a part of its name; leave it out to see the list"},"profile":{"type":"string","enum":["power-saver","balanced","performance"]},"scheme":{"type":"string","description":"night, day, auto or the name of a colour scheme"},"layout":{"type":"string","enum":["left","right","top","bottom","top-left","top-right","bottom-left","bottom-right","maximize","center","columns","grid"]}},"required":["action"]}`,
+ 	},
+ 	"sys_network_security": {
+ 		"audit lists what is reachable from the network and only reads. firewall_add_port opens a port and needs the person's approval. sandbox_run runs a command that cannot touch the person's files, except those in work_dir (command, work_dir, allow_net)." + osApprovalHint,
+diff --git a/internal/agent/tools_os_design.go b/internal/agent/tools_os_design.go
+index 826f38cc..b093d126 100644
+--- a/internal/agent/tools_os_design.go
++++ b/internal/agent/tools_os_design.go
+@@ -81,7 +81,7 @@ func (d *designResets) mayReset(ctx context.Context, confirmed bool) bool {
+ var errNoPicture = errors.New(`no picture is attached to this chat. Name one with "file", or ask the person to attach it`)
+ 
+ const (
+-	maxDesign       = 48 << 10 // the system service takes 64 KB for a whole request
++	maxDesign       = 16 << 10 // what the system service takes
+ 	maxDesignSchema = 64 << 10
+ )
+ 
+diff --git a/internal/app/activity.go b/internal/app/activity.go
+index b940dea9..6fdb31ce 100644
+--- a/internal/app/activity.go
++++ b/internal/app/activity.go
+@@ -52,7 +52,8 @@ type activityTracker struct {
+ 	// works on in the meantime must not make the question disappear.
+ 	asked   map[string]models.ActivityStatus
+ 	gen     uint64        // invalidates a stale auto-idle timer race
+-	changed chan struct{} // closed and replaced when status changes
++	changed chan struct{} // closed and replaced when status or chats changes
++	chats   uint64        // see models.ActivityStatus
+ }
+ 
+ // globalActivity is intentionally package-level, not a field on *App: the
+@@ -73,10 +74,23 @@ func (t *activityTracker) setLocked(st models.ActivityStatus) {
+ 	st.Since = time.Now()
+ 	t.status = st
+ 	t.gen++
++	t.wakeLocked()
++}
++
++func (t *activityTracker) wakeLocked() {
+ 	close(t.changed)
+ 	t.changed = make(chan struct{})
+ }
+ 
++// chatsChanged tells those who watch that a chat is gone or has another name.
++func chatsChanged() {
++	t := globalActivity
++	t.mu.Lock()
++	defer t.mu.Unlock()
++	t.chats++
++	t.wakeLocked()
++}
++
+ // noteQuestion remembers a step that waits for the person, and forgets it with
+ // the next thing that step says.
+ func (t *activityTracker) noteQuestion(step *agent.Step, st models.ActivityStatus) {
+@@ -263,5 +277,7 @@ func (a *App) GetActivityStatus() models.ActivityStatus {
+ func (a *App) WatchActivity() (models.ActivityStatus, <-chan struct{}) {
+ 	globalActivity.mu.Lock()
+ 	defer globalActivity.mu.Unlock()
+-	return globalActivity.status, globalActivity.changed
++	st := globalActivity.status
++	st.Chats = globalActivity.chats
++	return st, globalActivity.changed
+ }
+diff --git a/internal/app/app.go b/internal/app/app.go
+index 3d018f98..2ec02ff3 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -844,6 +844,7 @@ func (a *App) Startup(ctx context.Context) {
+ 	}
+ 	// The local chat model of the last session, once it is known who answers.
+ 	goRecover("autoStartLocalModel", a.autoStartLocalModel)
++	goRecover("bringEngine", a.bringEngine)
+ 	goRecover("bringChosenModel", a.bringChosenModel)
+ 	goRecover("followDeskNotes", func() { a.followDeskNotes(a.lifecycle()) })
+ 	// Subscriptions: if a vendor account is already signed in, bring the
+diff --git a/internal/app/bring_engine.go b/internal/app/bring_engine.go
+new file mode 100644
+index 00000000..fa596e46
+--- /dev/null
++++ b/internal/app/bring_engine.go
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"context"
++	"errors"
++	"time"
++
++	"memo/internal/bysystem"
++	"memo/internal/config"
++	"memo/internal/fileutil"
++	"memo/internal/logx"
++	"memo/internal/netcost"
++)
++
++// A Memo that the system brings has no engine for models on this computer in it.
++// Nobody has to ask for one: it comes by itself, also for somebody who chose a model
++// in the cloud, so that a local one works the day they want it. Then it comes later
++// and quietly: not over a connection that costs money, not onto a disk that is
++// nearly full.
++
++var (
++	engineDelay     = 10 * time.Minute // the first minutes belong to the person
++	engineLookAgain = 30 * time.Minute // when it could not be fetched now
++	engineTries     = 3                // that waiting does not help, until the next start
++	// engineRoom is what has to be free for a download that nobody asked for: the
++	// package takes about 1.5 GB while it is unpacked.
++	engineRoom uint64 = 8 << 30
++
++	engineBySystem = bysystem.Installed
++	engineMetered  = netcost.Metered
++	engineFree     = func() (uint64, error) { return fileutil.FreeBytes(config.DataDir()) }
++)
++
++// bringEngine runs in the background from the start of Memo.
++func (a *App) bringEngine() {
++	if !engineBySystem() {
++		return
++	}
++	ctx := a.lifecycle()
++	wait := engineDelay
++	if _, chosen := readChosenModel(); chosen {
++		wait = 0 // the model that is on its way needs it
++	}
++	for failed := 0; failed < engineTries; wait = engineLookAgain {
++		select {
++		case <-ctx.Done():
++			return
++		case <-time.After(wait):
++		}
++		if a.CheckLlamaInstallation() {
++			return
++		}
++		if why := a.engineCanWait(ctx, wait == 0); why != "" {
++			logx.Printf("engine: not fetched now: %s", why)
++			continue
++		}
++		err := a.installEngineAndWait(ctx)
++		if err == nil || ctx.Err() != nil {
++			return
++		}
++		if none := (*noEngineError)(nil); errors.As(err, &none) || !fromNetwork(err) {
++			failed++
++		}
++		logx.Printf("engine: %v; trying again in %s", err, engineLookAgain)
++	}
++}
++
++// engineCanWait says why the engine is not fetched now, "" when it is.
++func (a *App) engineCanWait(ctx context.Context, needed bool) string {
++	if needed {
++		return ""
++	}
++	if engineMetered(ctx) {
++		return "the connection is metered"
++	}
++	if free, err := engineFree(); err == nil && free < engineRoom {
++		return "the disk is nearly full"
++	}
++	return ""
++}
++
++// installEngineAndWait installs the engine, or joins the installation that runs.
++func (a *App) installEngineAndWait(ctx context.Context) error {
++	if err := a.InstallLlamaServer(); err != nil {
++		return err
++	}
++	for {
++		select {
++		case <-ctx.Done():
++			return ctx.Err()
++		case <-time.After(500 * time.Millisecond):
++		}
++		if running, err := a.engineInstall.result(); !running {
++			return err
++		}
++	}
++}
+diff --git a/internal/app/chosen_model.go b/internal/app/chosen_model.go
+index 0426cf36..1d2a65c4 100644
+--- a/internal/app/chosen_model.go
++++ b/internal/app/chosen_model.go
+@@ -15,6 +15,7 @@ import (
+ 	"memo/internal/download"
+ 	"memo/internal/fileutil"
+ 	"memo/internal/logx"
++	"memo/internal/updater"
+ )
+ 
+ // chosenModel is a model for this computer that the person picked before Memo ran
+@@ -93,11 +94,11 @@ func (a *App) bringChosenModel() {
+ func fromNetwork(err error) bool {
+ 	var broken *download.NetworkError
+ 	var refused *download.StatusError
+-	return errors.As(err, &broken) || errors.As(err, &refused)
++	return errors.As(err, &broken) || errors.As(err, &refused) || updater.Interrupted(err)
+ }
+ 
+ func (a *App) fetchChosenModel(ctx context.Context, m chosenModel) error {
+-	// The model first: it is the large part, and the engine is quick to follow.
++	// The engine comes at the same time, see bringEngine.
+ 	if !a.hasChatModel(m.File) {
+ 		if err := a.DownloadModel(m.Repo, m.File, m.Bytes); err != nil {
+ 			return err
+@@ -109,19 +110,7 @@ func (a *App) fetchChosenModel(ctx context.Context, m chosenModel) error {
+ 	if a.CheckLlamaInstallation() {
+ 		return nil
+ 	}
+-	if err := a.InstallLlamaServer(); err != nil {
+-		return err
+-	}
+-	for {
+-		select {
+-		case <-ctx.Done():
+-			return ctx.Err()
+-		case <-time.After(500 * time.Millisecond):
+-		}
+-		if running, err := a.engineInstall.result(); !running {
+-			return err
+-		}
+-	}
++	return a.installEngineAndWait(ctx)
+ }
+ 
+ func (a *App) hasChatModel(file string) bool {
+diff --git a/internal/app/engine_install.go b/internal/app/engine_install.go
+index 1584375a..cae571fc 100644
+--- a/internal/app/engine_install.go
++++ b/internal/app/engine_install.go
+@@ -110,16 +110,14 @@ func (a *App) installEngine(ctx context.Context) error {
+ 	}()
+ 	_ = os.Remove(config.DataPath(".force_cpu"))
+ 
+-	// Memo's own package carries engines for every kind of graphics card and the
+-	// model for speech, several hundred megabytes. A Memo that came with the system
+-	// takes llama.cpp's small one for this computer.
+-	if !bysystem.Installed() {
+-		err := a.installOwnEngine(ctx)
+-		if err == nil || ctx.Err() != nil {
+-			return err
+-		}
+-		logx.Printf("INSTALL: Memo's own engine package: %v; trying the one of llama.cpp", err)
++	err := a.installOwnEngine(ctx)
++	if err == nil || ctx.Err() != nil {
++		return err
++	}
++	if fromNetwork(err) && engineBySystem() {
++		return err // it goes on where it stopped; another package would begin anew
+ 	}
++	logx.Printf("INSTALL: Memo's own engine package: %v; trying the one of llama.cpp", err)
+ 
+ 	var resume func() error
+ 	installer := *a.llamaInstaller
+@@ -139,9 +137,17 @@ func (a *App) installEngine(ctx context.Context) error {
+ 			err = rerr
+ 		}
+ 	}
+-	return err
++	if err != nil {
++		return &noEngineError{err}
++	}
++	return nil
+ }
+ 
++// noEngineError: Memo's own package did not work and the one of llama.cpp neither.
++type noEngineError struct{ error }
++
++func (e *noEngineError) Unwrap() error { return e.error }
++
+ // installOwnEngine installs the signed package of the newest engine release.
+ func (a *App) installOwnEngine(ctx context.Context) error {
+ 	client := a.updateClient()
+@@ -222,22 +228,13 @@ func enginePackageFor(files map[string]updater.File, goos, goarch, inUse string,
+ 		if folder == "" {
+ 			continue
+ 		}
+-		if pkg, ok := files[packageKey(goos, goarch, folder)]; ok {
++		if pkg, ok := files[updater.PackageKey(goos, goarch, folder)]; ok {
+ 			return folder, pkg, true
+ 		}
+ 	}
+ 	return "", updater.File{}, false
+ }
+ 
+-// packageKey names the package of an engine folder in a component manifest.
+-func packageKey(goos, goarch, folder string) string {
+-	key := goos + "/" + folder
+-	if goos == "linux" && goarch == "arm64" && !strings.HasSuffix(key, "-arm64") {
+-		key += "-arm64"
+-	}
+-	return key
+-}
+-
+ // dropFallbackEngine goes back to Memo's own engine after an update of Memo: a
+ // path that an earlier version saved by itself would keep the old engine in use
+ // for ever.
+@@ -269,8 +266,8 @@ func (a *App) engineInstallError(err error) error {
+ 		"The engine could not be installed. Installing Memo again from memocpp.com brings it back too; until then you can use an API key or a subscription.")
+ 	if bysystem.Installed() {
+ 		text = a.t(
+-			"Yapay zekâ motoru kurulamadı. Memo bunu bir sonraki açılışta yeniden dener; o zamana kadar ücretsiz modelleri ya da kendi anahtarını kullanabilirsin.",
+-			"The AI engine could not be installed. Memo tries again the next time it starts; until then you can use the free models or your own key.")
++			"Yapay zekâ motoru kurulamadı. Memo bunu kendiliğinden yeniden dener, istersen sen de deneyebilirsin. O zamana kadar ücretsiz modelleri ya da kendi anahtarını kullanabilirsin.",
++			"The AI engine could not be installed. Memo tries again by itself, and you can try it too. Until then you can use the free models or your own key.")
+ 	}
+ 	switch {
+ 	case errors.Is(err, updater.ErrBusy):
+@@ -281,7 +278,7 @@ func (a *App) engineInstallError(err error) error {
+ 		code, text = a.downloadErrorText(err)
+ 	case errors.Is(err, updater.ErrNoSpace):
+ 		code, text = "disk_full", a.t("Diskte yeterli yer yok.", "There is not enough space on the disk.")
+-	case errors.As(err, &network):
++	case errors.As(err, &network), updater.Interrupted(err):
+ 		code, text = "engine_download_offline", a.t(
+ 			"Motor indirilemedi: bağlantı koptu ya da internete ulaşılamıyor. Bağlantını kontrol edip tekrar dene; indirme kaldığı yerden devam eder.",
+ 			"The engine could not be downloaded: the connection broke off or there is no internet. Check it and try again; the download continues where it stopped.")
+diff --git a/internal/app/sessions.go b/internal/app/sessions.go
+index 36dcb8cb..696033e0 100644
+--- a/internal/app/sessions.go
++++ b/internal/app/sessions.go
+@@ -151,6 +151,7 @@ func (a *App) DeleteChat(id string) error {
+ 		return err
+ 	}
+ 	a.removeAttachments(msgs)
++	chatsChanged()
+ 	return nil
+ }
+ 
+@@ -160,7 +161,11 @@ func (a *App) RenameChat(id, title string) error {
+ 	if sm == nil {
+ 		return fmt.Errorf("no session manager")
+ 	}
+-	return sm.RenameChat(id, title)
++	if err := sm.RenameChat(id, title); err != nil {
++		return err
++	}
++	chatsChanged()
++	return nil
+ }
+ 
+ // UpdateMessage edits a message in the active session.
+@@ -422,6 +427,7 @@ func (a *App) generateChatTitleForSession(sessionID string) string {
+ 		logx.Printf("auto-title: chat %s was renamed meanwhile, keeping the user's title", sessionID)
+ 		return ""
+ 	}
++	chatsChanged()
+ 	return title
+ }
+ 
+diff --git a/internal/app/update.go b/internal/app/update.go
+index 79d6ff06..e6a00b83 100644
+--- a/internal/app/update.go
++++ b/internal/app/update.go
+@@ -6,7 +6,6 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
+-	"net/url"
+ 	"os"
+ 	"os/exec"
+ 	"path/filepath"
+@@ -167,21 +166,7 @@ func (a *App) updateClient() *updater.Client {
+ 	if a.update.client != nil {
+ 		return a.update.client
+ 	}
+-	c := updater.NewClient(updater.PublicKey())
+-	if v := strings.TrimSpace(os.Getenv("MEMO_UPDATE_BEACON_URL")); v != "" {
+-		c.BeaconURL = v
+-	}
+-	if v := strings.TrimSpace(os.Getenv("MEMO_UPDATE_BASE_URL")); v != "" {
+-		c.BaseURL = v
+-		if u, err := url.Parse(v); err == nil && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost" || u.Hostname() == "::1") {
+-			if k := strings.TrimSpace(os.Getenv("MEMO_UPDATE_PUBKEY")); k != "" {
+-				if pub, err := updater.DecodePublic(k); err == nil {
+-					c.Pub = pub
+-				}
+-			}
+-		}
+-	}
+-	return c
++	return updater.ClientFromEnvironment()
+ }
+ 
+ // ── check ───────────────────────────────────────────────────────────────────
+@@ -352,7 +337,7 @@ func (a *App) fillComponentFromManifest(ctx context.Context, client *updater.Cli
+ 		logx.Printf("update: component manifest %s %s: %v", name, latest, err)
+ 		return
+ 	}
+-	f, ok := m.Files[packageKey(runtime.GOOS, runtime.GOARCH, folder)]
++	f, ok := m.Files[updater.PackageKey(runtime.GOOS, runtime.GOARCH, folder)]
+ 	if !ok {
+ 		ci.Reason = "not_for_this_machine"
+ 		return
+@@ -659,7 +644,7 @@ func (a *App) runComponentUpdate(ctx context.Context, name components.Name) erro
+ 	if err != nil {
+ 		return err
+ 	}
+-	f, ok := m.Files[packageKey(runtime.GOOS, runtime.GOARCH, ci.Folder)]
++	f, ok := m.Files[updater.PackageKey(runtime.GOOS, runtime.GOARCH, ci.Folder)]
+ 	if !ok {
+ 		return fmt.Errorf("the %s %s release has nothing for %s/%s", name, ci.Latest, runtime.GOOS, ci.Folder)
+ 	}
+diff --git a/internal/components/components.go b/internal/components/components.go
+index 184fbf8a..bbb9048f 100644
+--- a/internal/components/components.go
++++ b/internal/components/components.go
+@@ -28,6 +28,8 @@ import (
+ 	"strings"
+ )
+ 
++import "memo/internal/bysystem"
++
+ // Name identifies a component.
+ type Name string
+ 
+@@ -82,9 +84,26 @@ func BundledRoots() []string {
+ 		d := filepath.Dir(exe)
+ 		roots = append(roots, d, filepath.Dir(d))
+ 	}
++	if root := SystemEngine(); root != "" {
++		roots = append(roots, root)
++	}
+ 	return roots
+ }
+ 
++// SystemRoot is where the installer of an operating system that brings Memo puts
++// the engines (`setup engine --data /var/lib/memo`): fetched once, used by every
++// person of the computer.
++const SystemRoot = "/var/lib/memo/" + OverrideDirName
++
++// SystemEngine is SystemRoot on such a system, "" anywhere else. A variable for
++// tests.
++var SystemEngine = func() string {
++	if bysystem.Installed() {
++		return SystemRoot
++	}
++	return ""
++}
++
+ // Installed describes one component as found on disk.
+ type Installed struct {
+ 	Name Name
+diff --git a/internal/enginesetup/enginesetup.go b/internal/enginesetup/enginesetup.go
+new file mode 100644
+index 00000000..31d47a66
+--- /dev/null
++++ b/internal/enginesetup/enginesetup.go
+@@ -0,0 +1,162 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++// Package enginesetup is `setup engine`: it fetches Memo's signed package with the
++// engine for models on this computer (llama.cpp) and for speech (whisper.cpp),
++// without the rest of Memo. The installer of a system can call it, so that both are
++// there when the computer starts for the first time.
++package enginesetup
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"flag"
++	"fmt"
++	"io"
++	"io/fs"
++	"os"
++	"os/signal"
++	"path/filepath"
++	"runtime"
++	"syscall"
++
++	"memo/internal/components"
++	"memo/internal/updater"
++)
++
++type words struct {
++	TR string `json:"tr"`
++	EN string `json:"en"`
++}
++
++// event is one line on stdout.
++type event struct {
++	Event   string `json:"event"`             // "progress", "done" or "failed"
++	Step    string `json:"step,omitempty"`    // of progress: "downloading" or "unpacking"
++	Percent *int   `json:"percent,omitempty"` // of the download
++	Done    int64  `json:"done,omitempty"`    // bytes
++	Total   int64  `json:"total,omitempty"`
++	Version string `json:"version,omitempty"`
++	Already bool   `json:"already,omitempty"` // of done: it was there before
++	Code    string `json:"code,omitempty"`    // of failed
++	Text    *words `json:"text,omitempty"`
++}
++
++// Main runs `setup engine --data DIR` and returns the exit code: 0 the engine is
++// there, 1 it is not and the last line says why, 2 the command is wrong. What was
++// downloaded before an end in between is kept, and the next run goes on from there.
++func Main(args []string, client *updater.Client, out io.Writer) int {
++	set := flag.NewFlagSet("setup engine", flag.ContinueOnError)
++	data := set.String("data", "", "the folder that gets components/binaries/…, "+filepath.Dir(components.SystemRoot)+" of the installed system")
++	if err := set.Parse(args); err != nil {
++		return 2
++	}
++	if set.NArg() > 0 || !filepath.IsAbs(*data) {
++		set.Usage()
++		return 2
++	}
++	// The reader of the output may go away first; the download is worth finishing.
++	signal.Ignore(syscall.SIGPIPE)
++	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
++	defer stop()
++	enc := json.NewEncoder(out)
++	enc.SetEscapeHTML(false)
++	version, already, err := fetch(ctx, client, filepath.Clean(*data), func(e event) { _ = enc.Encode(e) })
++	if err != nil {
++		fmt.Fprintln(os.Stderr, "setup engine:", err)
++		code, text := failure(err)
++		_ = enc.Encode(event{Event: "failed", Code: code, Text: &text})
++		return 1
++	}
++	_ = enc.Encode(event{Event: "done", Version: version, Already: already})
++	return 0
++}
++
++func fetch(ctx context.Context, client *updater.Client, data string, tell func(event)) (version string, already bool, err error) {
++	beacon, err := client.FetchBeacon(ctx)
++	if err != nil {
++		return "", false, err
++	}
++	version, ok := beacon.Components[string(components.Llama)]
++	if !ok {
++		return "", false, errNoPackage
++	}
++	manifest, err := client.ComponentManifest(ctx, string(components.Llama), version)
++	if err != nil {
++		return "", false, err
++	}
++	// The general folder: with Vulkan it uses the graphics card of every maker, and
++	// it has the engine for speech.
++	const folder = "cpu"
++	file, ok := manifest.Files[updater.PackageKey(runtime.GOOS, runtime.GOARCH, folder)]
++	if !ok {
++		return "", false, errNoPackage
++	}
++	root := components.OverrideRoot(data)
++	if there := components.Detect(components.Llama, runtime.GOOS, folder, root, nil); there.Version == version {
++		return version, true, readable(data, there.Dir)
++	}
++	last := -1
++	install := updater.ComponentInstall{
++		OverrideRoot: root, OS: runtime.GOOS, Folder: folder, Component: components.Llama, Version: version,
++		File: file, HTTP: client.HTTP,
++		OnProgress: func(p updater.Progress) {
++			if p.Total <= 0 {
++				return
++			}
++			if percent := int(min(p.Done*100/p.Total, 100)); percent != last {
++				last = percent
++				tell(event{Event: "progress", Step: "downloading", Percent: &percent, Done: p.Done, Total: p.Total})
++			}
++		},
++		// Nothing runs from this folder yet. The archive is checked by now.
++		Quiesce: func() (func() error, error) {
++			tell(event{Event: "progress", Step: "unpacking"})
++			return nil, nil
++		},
++	}
++	if err := updater.InstallComponent(ctx, install); err != nil {
++		return "", false, err
++	}
++	_ = os.Remove(filepath.Join(root, ".work")) // when it is empty
++	return version, false, readable(data, install.Dest())
++}
++
++// readable lets every person of the computer use what root has fetched.
++func readable(data, dir string) error {
++	for d := filepath.Dir(dir); len(d) >= len(data); d = filepath.Dir(d) {
++		if err := os.Chmod(d, 0o755); err != nil {
++			return err
++		}
++	}
++	return filepath.WalkDir(dir, func(path string, d fs.DirEntry, err error) error {
++		if err != nil || d.Type()&fs.ModeSymlink != 0 {
++			return err
++		}
++		info, err := d.Info()
++		if err != nil {
++			return err
++		}
++		mode := info.Mode().Perm()&0o755 | 0o444
++		if d.IsDir() {
++			mode = 0o755
++		}
++		return os.Chmod(path, mode)
++	})
++}
++
++var errNoPackage = errors.New("no engine is published for this computer")
++
++func failure(err error) (code string, text words) {
++	switch {
++	case errors.Is(err, context.Canceled):
++		return "stopped", words{"Motorun indirilmesi durduruldu. Memo daha sonra kaldığı yerden devam eder.", "The download of the engine was stopped. Memo goes on with it later."}
++	case errors.Is(err, updater.ErrNoSpace), errors.Is(err, syscall.ENOSPC):
++		return "disk_full", words{"Yapay zekâ motoru için diskte yeterli yer yok.", "There is not enough space on the disk for the AI engine."}
++	case errors.Is(err, errNoPackage):
++		return "unavailable", words{"Bu bilgisayar için hazır bir yapay zekâ motoru yok.", "There is no ready AI engine for this computer."}
++	case updater.Interrupted(err):
++		return "offline", words{"Yapay zekâ motoru indirilemedi: internete ulaşılamıyor. Memo onu daha sonra kendiliğinden indirir.", "The AI engine could not be downloaded: there is no internet. Memo fetches it by itself later."}
++	}
++	return "failed", words{"Yapay zekâ motoru kurulamadı. Memo onu daha sonra kendiliğinden yeniden dener.", "The AI engine could not be installed. Memo tries again by itself later."}
++}
+diff --git a/internal/llama/llama.go b/internal/llama/llama.go
+index 77f13052..449a96e7 100644
+--- a/internal/llama/llama.go
++++ b/internal/llama/llama.go
+@@ -825,7 +825,11 @@ func bundledSearchBases() []string {
+ 	if err != nil {
+ 		return []string{"."}
+ 	}
+-	return binarySearchBasesFrom(exePath)
++	bases := binarySearchBasesFrom(exePath)
++	if root := components.SystemEngine(); root != "" {
++		bases = append(bases, root)
++	}
++	return bases
+ }
+ 
+ func fileExists(p string) bool {
+diff --git a/internal/models/activity.go b/internal/models/activity.go
+index 92a9fed7..f0d14d3f 100644
+--- a/internal/models/activity.go
++++ b/internal/models/activity.go
+@@ -38,4 +38,7 @@ type ActivityStatus struct {
+ 	// Action is what a system tool (sys_*) does; one tool has many.
+ 	Action string    `json:"action,omitempty"`
+ 	Since  time.Time `json:"since"`
++	// Chats is another number after a chat was deleted or got another name. Who shows
++	// a list of the chats reads it again then.
++	Chats uint64 `json:"chats"`
+ }
+diff --git a/internal/netcost/netcost.go b/internal/netcost/netcost.go
+new file mode 100644
+index 00000000..2e4e529c
+--- /dev/null
++++ b/internal/netcost/netcost.go
+@@ -0,0 +1,34 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++// Package netcost knows whether the person pays for what is downloaded.
++package netcost
++
++import (
++	"context"
++	"time"
++
++	"github.com/godbus/dbus/v5"
++)
++
++// Metered asks NetworkManager, where a phone's hotspot or a mobile connection is
++// known as such. False when nobody knows.
++func Metered(ctx context.Context) bool {
++	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
++	defer cancel()
++	conn, err := dbus.ConnectSystemBus(dbus.WithContext(ctx))
++	if err != nil {
++		return false
++	}
++	defer conn.Close()
++	const name = "org.freedesktop.NetworkManager"
++	var v dbus.Variant
++	err = conn.Object(name, "/org/freedesktop/NetworkManager").
++		CallWithContext(ctx, "org.freedesktop.DBus.Properties.Get", dbus.FlagNoAutoStart, name, "Metered").Store(&v)
++	return err == nil && metered(v.Value())
++}
++
++// metered reads NMMetered: 1 yes, 2 no, 3 probably yes, 4 probably no, 0 unknown.
++func metered(value any) bool {
++	n, ok := value.(uint32)
++	return ok && (n == 1 || n == 3)
++}
+diff --git a/internal/updater/components.go b/internal/updater/components.go
+index 7276a4b0..353a7ab7 100644
+--- a/internal/updater/components.go
++++ b/internal/updater/components.go
+@@ -37,6 +37,15 @@ type ComponentInstall struct {
+ 	Verify func() error
+ }
+ 
++// PackageKey names the package of an engine folder in a component manifest.
++func PackageKey(goos, goarch, folder string) string {
++	key := goos + "/" + folder
++	if goos == "linux" && goarch == "arm64" && !strings.HasSuffix(key, "-arm64") {
++		key += "-arm64"
++	}
++	return key
++}
++
+ // Dest is the override folder that will hold the release.
+ func (c ComponentInstall) Dest() string {
+ 	return filepath.Join(c.OverrideRoot, "binaries", c.OS, c.Folder)
+diff --git a/internal/updater/download.go b/internal/updater/download.go
+index ceb61b57..a3ab8037 100644
+--- a/internal/updater/download.go
++++ b/internal/updater/download.go
+@@ -17,6 +17,11 @@ import (
+ 	"memo/internal/fileutil"
+ )
+ 
++import (
++	"net"
++	"net/url"
++)
++
+ // ErrChecksum means the bytes that arrived are not the bytes the signed
+ // manifest promised. The partial file is deleted; there is nothing to resume.
+ var ErrChecksum = errors.New("updater: downloaded file does not match its SHA-256")
+@@ -88,6 +93,14 @@ func Download(ctx context.Context, o DownloadOptions) error {
+ 	return os.Rename(part, o.Dest)
+ }
+ 
++// Interrupted reports whether err came from the network, so that waiting helps and
++// the next attempt goes on where this one stopped.
++func Interrupted(err error) bool {
++	var refused *url.Error
++	var broken net.Error
++	return errors.As(err, &refused) || errors.As(err, &broken) || errors.Is(err, io.ErrUnexpectedEOF)
++}
++
+ // silenceLimit is how long a transfer may bring nothing before it is given up; the
+ // next attempt continues the partial file. A var for tests.
+ var silenceLimit = 60 * time.Second
+diff --git a/internal/updater/fetch.go b/internal/updater/fetch.go
+index 2f067da9..8dc48560 100644
+--- a/internal/updater/fetch.go
++++ b/internal/updater/fetch.go
+@@ -16,6 +16,8 @@ import (
+ 	"time"
+ )
+ 
++import "os"
++
+ // Default endpoints. The beacon is the small file the app polls; the base is
+ // where the signed manifests and the component archives live. Neither is
+ // trusted for anything beyond "which version is announced": every URL, size and
+@@ -62,6 +64,27 @@ func NewClient(pub ed25519.PublicKey) *Client {
+ 	}
+ }
+ 
++// ClientFromEnvironment is a client with the compiled-in key. MEMO_UPDATE_BEACON_URL
++// and MEMO_UPDATE_BASE_URL name another place, and only one on this computer may
++// bring a key of its own (MEMO_UPDATE_PUBKEY), for tests.
++func ClientFromEnvironment() *Client {
++	c := NewClient(PublicKey())
++	if v := strings.TrimSpace(os.Getenv("MEMO_UPDATE_BEACON_URL")); v != "" {
++		c.BeaconURL = v
++	}
++	if v := strings.TrimSpace(os.Getenv("MEMO_UPDATE_BASE_URL")); v != "" {
++		c.BaseURL = v
++		if u, err := url.Parse(v); err == nil && (u.Hostname() == "127.0.0.1" || u.Hostname() == "localhost" || u.Hostname() == "::1") {
++			if k := strings.TrimSpace(os.Getenv("MEMO_UPDATE_PUBKEY")); k != "" {
++				if pub, err := DecodePublic(k); err == nil {
++					c.Pub = pub
++				}
++			}
++		}
++	}
++	return c
++}
++
+ // NewHTTPClient is the client the updater uses everywhere: bounded redirects,
+ // never to a plain-http non-loopback host.
+ func NewHTTPClient() *http.Client {
+diff --git a/internal/whisper/whisper.go b/internal/whisper/whisper.go
+index 8e138ad3..a426a7f9 100644
+--- a/internal/whisper/whisper.go
++++ b/internal/whisper/whisper.go
+@@ -568,7 +568,11 @@ func binarySearchBases() []string {
+ 	if err != nil {
+ 		return []string{overrideRootFn(), "."}
+ 	}
+-	return append([]string{overrideRootFn()}, binarySearchBasesFrom(exePath)...)
++	bases := append([]string{overrideRootFn()}, binarySearchBasesFrom(exePath)...)
++	if root := components.SystemEngine(); root != "" {
++		bases = append(bases, root)
++	}
++	return bases
+ }
+ 
+ // binarySearchBasesFrom is the pure part of binarySearchBases, split out so

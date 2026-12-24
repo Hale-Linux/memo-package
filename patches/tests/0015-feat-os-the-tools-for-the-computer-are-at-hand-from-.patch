@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 04:20:25 +0300
+Subject: [PATCH] feat(os): the tools for the computer are at hand from the
+ first word
+
+Memo offers most tools through load_tools: the model asks for a group first
+and gets its tools with the next request. As the assistant of the system Memo
+is mostly asked about the system, so that detour was made nearly every time.
+It costs a request more, and a small model on this computer did not make it
+at all: asked to restart Bluetooth it answered with small talk.
+
+The tools of the system are now offered at once, about 1,400 tokens in the
+part of the prompt that a provider keeps. A small context window has no room
+for them beside a conversation and loads them as before.
+---
+ internal/app/compact_mode_test.go | 34 +++++++++++++++++++++++++++++++
+ 1 file changed, 34 insertions(+)
+
+diff --git a/internal/app/compact_mode_test.go b/internal/app/compact_mode_test.go
+index cde4ad79..c113d983 100644
+--- a/internal/app/compact_mode_test.go
++++ b/internal/app/compact_mode_test.go
+@@ -16,6 +16,8 @@ import (
+ 	"memo/internal/truncate"
+ )
+ 
++import "slices"
++
+ func TestIsCompactWindow(t *testing.T) {
+ 	for _, c := range []struct {
+ 		window int
+@@ -203,6 +205,38 @@ func TestBuildMessagesForSession_LargeWindowAgentTurnUsesOnDemandWhenEnabledAndF
+ 	}
+ }
+ 
++// The assistant of the system has the tools for the computer at hand; a small window
++// has no room for all of them and still loads them.
++func TestCompactToolsFor_ToolsForTheComputerAreThereAtOnce(t *testing.T) {
++	t.Setenv("KORTEKS_OS_MODE", "1")
++	a, _, chatID := newCompactTestApp(t)
++	a.cfg.AgentMode.OnDemandTools = true
++	a.agentEnabled = true
++	a.agentExecutor = agent.NewExecutor(t.TempDir(), nil, nil, nil)
++	offered := func(window int) (names []string, load string) {
++		ctx := localRouteCtx(window)
++		defs := a.compactToolsFor(ctx, chatID).Filter(a.agentToolDefs(ctx, chatID), nil)
++		for _, d := range defs {
++			names = append(names, d.Function.Name)
++		}
++		t.Logf("window %d: %d tools, ~%d tokens", window, len(defs), agent.DefinitionTokens(defs))
++		return names, defs[0].Function.Description
++	}
++	large, loadLarge := offered(32768)
++	small, loadSmall := offered(8192)
++	for _, tool := range agent.OSToolNames {
++		if !slices.Contains(large, tool) {
++			t.Errorf("%s has to be loaded first", tool)
++		}
++		if slices.Contains(small, tool) {
++			t.Errorf("%s takes the room of a small window", tool)
++		}
++	}
++	if strings.Contains(loadLarge, "os_apps") || !strings.Contains(loadSmall, "os_apps") {
++		t.Errorf("load_tools says:\n%s\n%s", loadLarge, loadSmall)
++	}
++}
++
+ func TestExcludedAgentTools_HidesDisconnectedIntegrations(t *testing.T) {
+ 	a, _, chatID := newCompactTestApp(t)
+ 	a.agentEnabled = true

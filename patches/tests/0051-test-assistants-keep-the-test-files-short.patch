@@ -1,0 +1,301 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:12:30 +0300
+Subject: [PATCH] test(assistants): keep the test files short
+
+---
+ internal/app/assistant_tools_test.go | 139 +++++++++++++++++++++++++++
+ internal/app/assistants_test.go      | 123 ------------------------
+ 2 files changed, 139 insertions(+), 123 deletions(-)
+ create mode 100644 internal/app/assistant_tools_test.go
+
+diff --git a/internal/app/assistant_tools_test.go b/internal/app/assistant_tools_test.go
+new file mode 100644
+index 00000000..d8f807da
+--- /dev/null
++++ b/internal/app/assistant_tools_test.go
+@@ -0,0 +1,139 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"context"
++	"encoding/json"
++	"net"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"memo/internal/agent"
++	"memo/internal/api"
++	"memo/internal/mcpserver"
++)
++
++// What the program of an assistant reaches of Memo is one answer's tools.
++func TestServeRun_OnlyTheToolsOfThisAnswer(t *testing.T) {
++	a, _, _ := assistantHome(t)
++	if err := a.SetMCPEnabled(true); err != nil {
++		t.Fatal(err)
++	}
++	other, token, err := a.CreateMCPClient("other", nil, "general")
++	if err != nil || other.ID == "" {
++		t.Fatal(err)
++	}
++	run := a.assistantRuns.begin(mcpserver.Client{ID: "assistant:codex", Name: "Codex"}, &assistantTurn{a: a, assistant: "codex", ctx: context.Background()})
++	defer a.assistantRuns.end(run)
++	socket, stop, err := a.serveRun(run)
++	if err != nil {
++		t.Fatal(err)
++	}
++	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
++	}}}
++	get := func(path, token string) int {
++		req, _ := http.NewRequest(http.MethodPost, "http://memo"+path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"x","version":"1"}}}`))
++		req.Header.Set("Authorization", "Bearer "+token)
++		req.Header.Set("Content-Type", "application/json")
++		req.Header.Set("Accept", "application/json, text/event-stream")
++		resp, err := client.Do(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		resp.Body.Close()
++		return resp.StatusCode
++	}
++	if code := get("/mcp", run.token); code != http.StatusOK {
++		t.Errorf("its own tools: %d", code)
++	}
++	for _, c := range [][2]string{{"/mcp", token}, {"/mcp", ""}, {"/api/chats", run.token}, {"/", run.token}} {
++		if code := get(c[0], c[1]); code != http.StatusNotFound {
++			t.Errorf("%s with another key: %d", c[0], code)
++		}
++	}
++	stop()
++	if _, err := os.Stat(filepath.Dir(socket)); err == nil {
++		t.Error("the socket stays")
++	}
++}
++
++func TestRunSystemFor_SaysWhoAsksAndAsksThePerson(t *testing.T) {
++	a, _, _ := assistantHome(t)
++	dir, err := os.MkdirTemp("", "haled-")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer os.RemoveAll(dir)
++	l, err := net.Listen("unix", filepath.Join(dir, "s"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	got := make(chan map[string]any, 4)
++	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		var body map[string]any
++		_ = json.NewDecoder(r.Body).Decode(&body)
++		got <- body
++		_, _ = w.Write([]byte(`{"status":"ok"}`))
++	})}
++	go func() { _ = srv.Serve(l) }()
++	defer srv.Close()
++	t.Setenv("KORTEKS_SYSD_SOCKET", filepath.Join(dir, "s"))
++
++	policy := agent.DenyOnce
++	chat, asked := a.NewChatNoActivate(), ""
++	turn := &assistantTurn{a: a, chatID: chat, assistant: "claude-code", asked: "make it blue", ctx: context.Background(), out: func(c api.StreamChunk) {
++		var ev agent.AgentEvent
++		_ = json.Unmarshal([]byte(c.Content), &ev)
++		if ev.Type == agent.EventPermissionRequest {
++			asked = ev.Preview
++			go func() { _ = a.agentExecutor.HandlePermissionAnswer(ev.RequestID, policy, "") }()
++		}
++	}}
++	run := a.assistantRuns.begin(mcpserver.Client{ID: "c1", Name: "Claude", Groups: SystemAgentGroups()}, turn)
++	defer a.assistantRuns.end(run)
++	b := mcpBackend{a}
++	call := func(name, args string) error {
++		_, err := b.RunSystemFor(context.Background(), run.client, name, json.RawMessage(args))
++		return err
++	}
++	if err := call("sys_systemd_manage", `{"action":"status","unit":"x"}`); err != nil {
++		t.Fatal(err)
++	}
++	if body := <-got; body["assistant"] != "claude-code" || body["reason"] != "make it blue" || asked != "" {
++		t.Errorf("sent %v, asked %q", body, asked)
++	}
++	free := `{"action":"sandbox_run","command":"ls -l"}`
++	if err := call("sys_network_security", free); err == nil || len(got) != 0 || asked != "ls -l" {
++		t.Errorf("refused: %v, %d sent, asked %q", err, len(got), asked)
++	}
++	policy = agent.AllowOnce
++	if err := call("sys_network_security", free); err != nil || len(got) != 1 {
++		t.Errorf("allowed: %v, %d sent", err, len(got))
++	}
++	if _, err := b.RunSystemFor(context.Background(), mcpserver.Client{ID: "c1"}, "sys_systemd_manage", json.RawMessage(`{"action":"status"}`)); err == nil {
++		t.Error("another client got through")
++	}
++}
++
++func TestAssistantTurn_NotInTheHomeFolder(t *testing.T) {
++	a, sm, home := assistantHome(t)
++	readyClaude(t, home, claudeWorks)
++	chat, err := a.NewChatWith("claude-code", false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := sm.SetCLIWorkdir(chat, home); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, last := ask(t, a, chat, "hello", nil); !last.Done || !strings.Contains(last.Error, "folder") && !strings.Contains(last.Error, "klasör") {
++		t.Errorf("last = %+v", last)
++	}
++	if _, err := os.Stat(filepath.Join(home, "args")); err == nil {
++		t.Error("it ran there")
++	}
++}
+diff --git a/internal/app/assistants_test.go b/internal/app/assistants_test.go
+index c3298b61..c56e8d5c 100644
+--- a/internal/app/assistants_test.go
++++ b/internal/app/assistants_test.go
+@@ -6,8 +6,6 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
+-	"net"
+-	"net/http"
+ 	"os"
+ 	"path/filepath"
+ 	"slices"
+@@ -469,109 +467,6 @@ func TestAssistantTurn_StopKeepsWhatWasSaid(t *testing.T) {
+ 	}
+ }
+ 
+-// What the program of an assistant reaches of Memo is one answer's tools.
+-func TestServeRun_OnlyTheToolsOfThisAnswer(t *testing.T) {
+-	a, _, _ := assistantHome(t)
+-	if err := a.SetMCPEnabled(true); err != nil {
+-		t.Fatal(err)
+-	}
+-	other, token, err := a.CreateMCPClient("other", nil, "general")
+-	if err != nil || other.ID == "" {
+-		t.Fatal(err)
+-	}
+-	run := a.assistantRuns.begin(mcpserver.Client{ID: "assistant:codex", Name: "Codex"}, &assistantTurn{a: a, assistant: "codex", ctx: context.Background()})
+-	defer a.assistantRuns.end(run)
+-	socket, stop, err := a.serveRun(run)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	client := http.Client{Transport: &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+-		return (&net.Dialer{}).DialContext(ctx, "unix", socket)
+-	}}}
+-	get := func(path, token string) int {
+-		req, _ := http.NewRequest(http.MethodPost, "http://memo"+path, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"x","version":"1"}}}`))
+-		req.Header.Set("Authorization", "Bearer "+token)
+-		req.Header.Set("Content-Type", "application/json")
+-		req.Header.Set("Accept", "application/json, text/event-stream")
+-		resp, err := client.Do(req)
+-		if err != nil {
+-			t.Fatal(err)
+-		}
+-		resp.Body.Close()
+-		return resp.StatusCode
+-	}
+-	if code := get("/mcp", run.token); code != http.StatusOK {
+-		t.Errorf("its own tools: %d", code)
+-	}
+-	for _, c := range [][2]string{{"/mcp", token}, {"/mcp", ""}, {"/api/chats", run.token}, {"/", run.token}} {
+-		if code := get(c[0], c[1]); code != http.StatusNotFound {
+-			t.Errorf("%s with another key: %d", c[0], code)
+-		}
+-	}
+-	stop()
+-	if _, err := os.Stat(filepath.Dir(socket)); err == nil {
+-		t.Error("the socket stays")
+-	}
+-}
+-
+-func TestRunSystemFor_SaysWhoAsksAndAsksThePerson(t *testing.T) {
+-	a, _, _ := assistantHome(t)
+-	dir, err := os.MkdirTemp("", "haled-")
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	defer os.RemoveAll(dir)
+-	l, err := net.Listen("unix", filepath.Join(dir, "s"))
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	got := make(chan map[string]any, 4)
+-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+-		var body map[string]any
+-		_ = json.NewDecoder(r.Body).Decode(&body)
+-		got <- body
+-		_, _ = w.Write([]byte(`{"status":"ok"}`))
+-	})}
+-	go func() { _ = srv.Serve(l) }()
+-	defer srv.Close()
+-	t.Setenv("KORTEKS_SYSD_SOCKET", filepath.Join(dir, "s"))
+-
+-	policy := agent.DenyOnce
+-	chat, asked := a.NewChatNoActivate(), ""
+-	turn := &assistantTurn{a: a, chatID: chat, assistant: "claude-code", asked: "make it blue", ctx: context.Background(), out: func(c api.StreamChunk) {
+-		var ev agent.AgentEvent
+-		_ = json.Unmarshal([]byte(c.Content), &ev)
+-		if ev.Type == agent.EventPermissionRequest {
+-			asked = ev.Preview
+-			go func() { _ = a.agentExecutor.HandlePermissionAnswer(ev.RequestID, policy, "") }()
+-		}
+-	}}
+-	run := a.assistantRuns.begin(mcpserver.Client{ID: "c1", Name: "Claude", Groups: SystemAgentGroups()}, turn)
+-	defer a.assistantRuns.end(run)
+-	b := mcpBackend{a}
+-	call := func(name, args string) error {
+-		_, err := b.RunSystemFor(context.Background(), run.client, name, json.RawMessage(args))
+-		return err
+-	}
+-	if err := call("sys_systemd_manage", `{"action":"status","unit":"x"}`); err != nil {
+-		t.Fatal(err)
+-	}
+-	if body := <-got; body["assistant"] != "claude-code" || body["reason"] != "make it blue" || asked != "" {
+-		t.Errorf("sent %v, asked %q", body, asked)
+-	}
+-	free := `{"action":"sandbox_run","command":"ls -l"}`
+-	if err := call("sys_network_security", free); err == nil || len(got) != 0 || asked != "ls -l" {
+-		t.Errorf("refused: %v, %d sent, asked %q", err, len(got), asked)
+-	}
+-	policy = agent.AllowOnce
+-	if err := call("sys_network_security", free); err != nil || len(got) != 1 {
+-		t.Errorf("allowed: %v, %d sent", err, len(got))
+-	}
+-	if _, err := b.RunSystemFor(context.Background(), mcpserver.Client{ID: "c1"}, "sys_systemd_manage", json.RawMessage(`{"action":"status"}`)); err == nil {
+-		t.Error("another client got through")
+-	}
+-}
+-
+ // OpenCode cannot work confined, so a Memo of the system does not offer it, and any
+ // other Memo does.
+ func TestAssistants_OpenCodeOnlyWhereItRunsOpen(t *testing.T) {
+@@ -592,21 +487,3 @@ func TestAssistants_OpenCodeOnlyWhereItRunsOpen(t *testing.T) {
+ 		t.Errorf("elsewhere: %q", got)
+ 	}
+ }
+-
+-func TestAssistantTurn_NotInTheHomeFolder(t *testing.T) {
+-	a, sm, home := assistantHome(t)
+-	readyClaude(t, home, claudeWorks)
+-	chat, err := a.NewChatWith("claude-code", false)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	if err := sm.SetCLIWorkdir(chat, home); err != nil {
+-		t.Fatal(err)
+-	}
+-	if _, _, last := ask(t, a, chat, "hello", nil); !last.Done || !strings.Contains(last.Error, "folder") && !strings.Contains(last.Error, "klasör") {
+-		t.Errorf("last = %+v", last)
+-	}
+-	if _, err := os.Stat(filepath.Join(home, "args")); err == nil {
+-		t.Error("it ran there")
+-	}
+-}

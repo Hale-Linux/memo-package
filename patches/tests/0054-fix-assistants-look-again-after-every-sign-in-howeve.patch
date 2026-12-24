@@ -1,0 +1,224 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 17:29:05 +0300
+Subject: [PATCH] fix(assistants): look again after every sign-in, however it
+ ended
+
+The dialog kept what it had read before the installation. A cancel at the
+sign-in, or one that took too long, then offered to install an assistant that
+was already there. It now reads the state afresh whenever a sign-in ends, and
+when that cannot be read it says so instead of guessing.
+
+A second request of the desktop no longer lays a second dialog on the first,
+which covered the welcome once more after closing.
+---
+ .../test/widgets/assistant_dialog_test.dart   | 106 +++++++++++++++++-
+ .../test/widgets/system_welcome_test.dart     |  36 ++++++
+ 2 files changed, 140 insertions(+), 2 deletions(-)
+
+diff --git a/frontend/test/widgets/assistant_dialog_test.dart b/frontend/test/widgets/assistant_dialog_test.dart
+index 00037c2a..728842ee 100644
+--- a/frontend/test/widgets/assistant_dialog_test.dart
++++ b/frontend/test/widgets/assistant_dialog_test.dart
+@@ -23,14 +23,17 @@ class _Memo implements HttpClientAdapter {
+   final List<Map<String, dynamic>> answers;
+   Map<String, dynamic> login = {};
+   final asked = <Object?>[];
++  bool broken = false;
++  String get id => name == 'Claude' ? 'claude-code' : name.toLowerCase();
+ 
+   @override
+   Future<ResponseBody> fetch(RequestOptions options, Stream<Uint8List>? body, Future<void>? cancel) async {
+     Object answer;
++    if (broken) return ResponseBody.fromString('{}', 500);
+     if (options.path == '/api/assistants') {
+       answer = [
+         {'id': 'memo', 'name': 'Memo', 'state': 'ready'},
+-        {'id': name.toLowerCase(), 'name': name, 'state': state},
++        {'id': id, 'name': name, 'state': state},
+       ];
+     } else {
+       final data = options.data;
+@@ -56,6 +59,18 @@ class _State extends SubscriptionsNotifier {
+ 
+   @override
+   Future<void> reload() async => state = AsyncValue.data(_now);
++
++  @override
++  Future<void> cancelLogin() async {
++    memo.login = {};
++    await reload();
++  }
++}
++
++Future<void> _settle(WidgetTester tester) async {
++  for (var i = 0; i < 5; i++) {
++    await tester.pump(const Duration(milliseconds: 60));
++  }
+ }
+ 
+ void main() {
+@@ -88,7 +103,7 @@ void main() {
+       ],
+       child: MaterialApp(
+         theme: dark ? ThemeData.dark() : ThemeData.light(),
+-        home: Scaffold(body: AssistantDialog(id: memo.name.toLowerCase())),
++        home: Scaffold(body: AssistantDialog(id: memo.id)),
+       ),
+     ));
+     for (var i = 0; i < 4; i++) {
+@@ -150,6 +165,93 @@ void main() {
+       await leave(tester);
+     });
+ 
++    for (final name in ['Claude', 'Codex']) {
++      /// Presses the button of a missing assistant, up to the download or the sign-in.
++      Future<_Memo> begin(WidgetTester tester, {required bool installed}) async {
++        final memo = _Memo(name, 'missing', [
++          {'preparing': 'soon'},
++          if (installed) {'auth_url': _page},
++        ]);
++        await show(tester, memo, locale);
++        expect(find.text(L10n.t('helper_install')), findsOneWidget);
++        await tester.tap(find.byKey(const Key('assistant_go')));
++        await _settle(tester);
++        expect(find.text(L10n.t('helper_coming', {'name': name})), findsOneWidget);
++        if (!installed) return memo;
++        memo.state = 'sign-in';
++        await tester.pump(const Duration(seconds: 5));
++        await _settle(tester);
++        expect(find.text(_page), findsOneWidget);
++        return memo;
++      }
++
++      void offers(String button, String text) {
++        expect(find.widgetWithText(FilledButton, L10n.t(button)), findsOneWidget);
++        expect(find.text(L10n.t(text, {'name': name})), findsOneWidget);
++      }
++
++      testWidgets('$name: cancelled at the sign-in it is installed ($locale)', (tester) async {
++        final memo = await begin(tester, installed: true);
++        await tester.tap(find.text(L10n.t('cancel')));
++        await _settle(tester);
++        offers('helper_do_sign_in', 'helper_sign_in');
++        expect(find.text(L10n.t('helper_install')), findsNothing);
++        await tester.tap(find.byKey(const Key('assistant_go')));
++        await _settle(tester);
++        expect(memo.asked.last, 'assistant:${memo.id}');
++        expect(find.text(_page), findsOneWidget);
++        await leave(tester);
++      });
++
++      testWidgets('$name: cancelled at the download it is still missing ($locale)', (tester) async {
++        await begin(tester, installed: false);
++        await tester.tap(find.text(L10n.t('cancel')));
++        await _settle(tester);
++        offers('helper_install', 'helper_missing');
++        await leave(tester);
++      });
++
++      testWidgets('$name: a sign-in that fails after the download ($locale)', (tester) async {
++        final memo = await begin(tester, installed: true);
++        memo.login = {'provider': 'assistant:${memo.id}', 'done': true, 'error': 'denied'};
++        await tester.pump(const Duration(seconds: 2));
++        await _settle(tester);
++        offers('helper_do_sign_in', 'helper_sign_in');
++        expect(find.textContaining('denied'), findsOneWidget);
++        await leave(tester);
++      });
++
++      testWidgets('$name: a sign-in that takes too long ($locale)', (tester) async {
++        await begin(tester, installed: true);
++        for (var i = 0; i < 185; i++) {
++          await tester.pump(const Duration(seconds: 2));
++        }
++        await _settle(tester);
++        offers('helper_do_sign_in', 'helper_sign_in');
++        await leave(tester);
++      });
++    }
++
++    testWidgets('what cannot be read is not guessed ($locale)', (tester) async {
++      final memo = _Memo('Codex', 'missing', [
++        {'preparing': 'soon'},
++      ]);
++      await show(tester, memo, locale);
++      await tester.tap(find.byKey(const Key('assistant_go')));
++      await _settle(tester);
++      memo
++        ..broken = true
++        ..state = 'sign-in';
++      await tester.tap(find.text(L10n.t('cancel')));
++      await _settle(tester);
++      expect(find.text(L10n.t('helper_install')), findsNothing);
++      memo.broken = false;
++      await tester.tap(find.text(L10n.t('helper_look_again')));
++      await _settle(tester);
++      expect(find.text(L10n.t('helper_do_sign_in')), findsOneWidget);
++      await leave(tester);
++    });
++
+     testWidgets('OpenCode is set up in its own window ($locale)', (tester) async {
+       final memo = _Memo('OpenCode', 'sign-in');
+       await show(tester, memo, locale);
+diff --git a/frontend/test/widgets/system_welcome_test.dart b/frontend/test/widgets/system_welcome_test.dart
+index 5bc28f65..48d5a3c4 100644
+--- a/frontend/test/widgets/system_welcome_test.dart
++++ b/frontend/test/widgets/system_welcome_test.dart
+@@ -16,6 +16,7 @@ import 'package:memo_flutter/providers/auth_gate_provider.dart';
+ import 'package:memo_flutter/providers/chat_provider.dart';
+ import 'package:memo_flutter/providers/settings_provider.dart';
+ import 'package:memo_flutter/providers/welcome_provider.dart';
++import 'package:memo_flutter/widgets/assistants/assistant_dialog.dart';
+ import 'package:memo_flutter/widgets/setup_wizard_view.dart';
+ import 'package:shared_preferences/shared_preferences.dart';
+ 
+@@ -77,6 +78,11 @@ class _Memo implements HttpClientAdapter {
+           'login': login,
+           if (data['action'] == 'login') 'auth_url': 'https://sign-in.example/x',
+         };
++      case '/api/assistants':
++        out = [
++          {'id': 'claude-code', 'name': 'Claude', 'state': 'sign-in'},
++          {'id': 'codex', 'name': 'Codex', 'state': 'missing'},
++        ];
+       case '/api/memory/enabled':
+         out = {'enabled': true};
+     }
+@@ -252,6 +258,36 @@ void main() {
+     expect(memo.ended, 0);
+   });
+ 
++  testWidgets('an assistant opened over the welcome leaves it usable', (tester) async {
++    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
++    debugOpenPage = (_) async => true;
++    final memo = await pump(tester, {'mode': 'free'});
++    expect(find.text(L10n.t('greet_may_title')), findsOneWidget);
++    final page = tester.element(find.byType(SetupWizardOverlay));
++
++    // The desktop asks twice for one, then for another: there is only ever one.
++    for (final id in ['codex', 'claude-code', 'claude-code']) {
++      showAssistant(page, id);
++      await _settle(tester);
++      expect(find.byType(AssistantDialog), findsOneWidget);
++    }
++    expect(find.text('Claude'), findsOneWidget);
++    await tester.tap(find.byKey(const Key('assistant_go')));
++    await _settle(tester);
++    await tester.tap(find.text(L10n.t('cancel')));
++    await _settle(tester);
++    await tester.tap(find.text(L10n.t('close')));
++    await _settle(tester);
++    expect(find.byType(AssistantDialog), findsNothing);
++
++    expect(find.text(L10n.t('greet_may_title')), findsOneWidget);
++    await tap(tester, 'welcome_next');
++    await tap(tester, 'welcome_try_2');
++    expect(memo.ended, 1);
++    expect(find.byKey(const Key('system_welcome')), findsNothing);
++    debugDefaultTargetPlatformOverride = null;
++  });
++
+   testWidgets('a Memo without a system does not even ask', (tester) async {
+     debugPartOfSystem = false;
+     await pump(tester, {});

@@ -1,0 +1,276 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 13:53:01 +0300
+Subject: [PATCH] fix(subscriptions): the sign-in page reaches the browser
+
+Claude Code closes inherited channels before it starts another program, so the
+pipe that should have brought the address never did, and nothing opened. A small
+file carries it now, and the address that Claude Code prints is the way out when
+none is opened: that page ends with a code, which can be handed over.
+
+A Memo that is a service of the system has no display. The session's service
+manager starts the browser for it, and Memo's window can open the page itself.
+
+The tests found a real Claude Code on a computer that has one in /usr/bin and
+began a real sign-in there. They only see their own programs now.
+---
+ internal/app/first_subscription_test.go       | 129 +++++++++++++++++-
+ internal/browseropen/browseropen_test.go      |  16 +++
+ .../webserver/subscriptions_callback_test.go  |  33 +++++
+ 3 files changed, 176 insertions(+), 2 deletions(-)
+
+diff --git a/internal/app/first_subscription_test.go b/internal/app/first_subscription_test.go
+index 43052cf0..81e852f6 100644
+--- a/internal/app/first_subscription_test.go
++++ b/internal/app/first_subscription_test.go
+@@ -6,11 +6,13 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"os"
++	"os/exec"
+ 	"path/filepath"
+ 	"strings"
+ 	"testing"
+ 	"time"
+ 
++	"memo/internal/agentcli"
+ 	"memo/internal/config"
+ 	"memo/internal/provider"
+ 	"memo/internal/signin"
+@@ -97,13 +99,31 @@ func TestSetUp_AgentsOnly(t *testing.T) {
+ 	}
+ }
+ 
++// onlyPrograms leaves nothing else to be found. With the folders of the system in
++// PATH a computer that has Claude Code there ran the real one, which began a real
++// sign-in.
++func onlyPrograms(t *testing.T, names ...string) {
++	t.Helper()
++	dir := t.TempDir()
++	for _, name := range names {
++		real, err := exec.LookPath(name)
++		if err == nil {
++			err = os.Symlink(real, filepath.Join(dir, name))
++		}
++		if err != nil {
++			t.Fatal(err)
++		}
++	}
++	t.Setenv("PATH", dir)
++}
++
+ // pretendClaude is Claude Code as far as signing in goes.
+ func pretendClaude(t *testing.T) *App {
+ 	t.Helper()
+ 	home := t.TempDir()
+ 	t.Setenv("HOME", home)
+ 	t.Setenv("MEMO_DATA_DIR", filepath.Join(home, "data"))
+-	t.Setenv("PATH", "/usr/bin:/bin")
++	onlyPrograms(t, "sh", "touch", "rm", "sleep", "mv")
+ 	bin := filepath.Join(home, ".local", "bin")
+ 	if err := os.MkdirAll(bin, 0o755); err != nil {
+ 		t.Fatal(err)
+@@ -111,7 +131,7 @@ func pretendClaude(t *testing.T) *App {
+ 	script := `#!/bin/sh
+ case "$1 $2" in
+ "auth status") [ -f ~/in ] && echo '{"loggedIn":true,"email":"deniz@example.org"}' && exit 0; echo '{"loggedIn":false}'; exit 1 ;;
+-"auth login") xdg-open 'https://claude.example/authorize?x=1'; touch ~/in ;;
++"auth login") exec 3>&- 4>&-; xdg-open 'https://claude.example/authorize?x=1'; touch ~/in ;;
+ "auth logout") rm -f ~/in ;;
+ *) echo '{"type":"assistant","message":{"content":[{"type":"text","text":"'"$*"'"}]}}'; echo '{"type":"result","session_id":"s","result":"ok"}' ;;
+ esac
+@@ -119,6 +139,9 @@ esac
+ 	if err := os.WriteFile(filepath.Join(bin, "claude"), []byte(script), 0o755); err != nil {
+ 		t.Fatal(err)
+ 	}
++	if path, ok := agentcli.Find("claude"); !ok || !strings.HasPrefix(path, home) {
++		t.Fatalf("the real Claude Code would run: %s", path)
++	}
+ 	only, open := claudeCodeOnly, openClaudePage
+ 	claudeCodeOnly, openClaudePage = func() bool { return true }, func(string) error { return nil }
+ 	t.Cleanup(func() { claudeCodeOnly, openClaudePage = only, open })
+@@ -179,3 +202,105 @@ func TestClaude_IsFetchedFirstWhenMissing(t *testing.T) {
+ 		t.Errorf("to fetch = %v", got)
+ 	}
+ }
++
++// replaceClaude changes what `claude auth login` does.
++func replaceClaude(t *testing.T, login string) {
++	t.Helper()
++	script := "#!/bin/sh\n[ \"$1 $2\" = \"auth status\" ] && { [ -f ~/in ] && echo '{\"loggedIn\":true}' || echo '{\"loggedIn\":false}'; exit; }\n" + login
++	if err := os.WriteFile(filepath.Join(os.Getenv("HOME"), ".local", "bin", "claude"), []byte(script), 0o755); err != nil {
++		t.Fatal(err)
++	}
++}
++
++func waitForLogin(t *testing.T, a *App) (st string) {
++	t.Helper()
++	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(20 * time.Millisecond) {
++		if l := a.claudeCode.loginState(); l.Done {
++			return l.Error
++		}
++	}
++	t.Fatal("the sign-in did not end")
++	return ""
++}
++
++// Without a page that opens, the printed address and the code it ends with do.
++func TestClaude_PrintedAddressAndCode(t *testing.T) {
++	a := pretendClaude(t)
++	old := claudePrintedAfter
++	claudePrintedAfter = 50 * time.Millisecond
++	t.Cleanup(func() { claudePrintedAfter = old })
++	replaceClaude(t, `echo "If the browser didn't open, visit: https://claude.example/oauth/authorize?code=true&x=2"
++read code; [ "$code" = "abc#def" ] || { echo "wrong code, see https://claude.example/?secret=1" >&2; exit 1; }; touch ~/in`)
++	url, err := a.StartSubscriptionLoginPage("claude")
++	if err != nil || url != "https://claude.example/oauth/authorize?code=true&x=2" {
++		t.Fatalf("page = %q, %v", url, err)
++	}
++	if l := a.claudeCode.loginState(); !l.NeedsPaste || !l.PasteCode || l.URL != url {
++		t.Errorf("state = %+v", l)
++	}
++	if err := a.SubmitSubscriptionCallback("two\nlines"); err == nil {
++		t.Error("two lines were taken for a code")
++	}
++	if err := a.SubmitSubscriptionCallback(" abc#def "); err != nil {
++		t.Fatal(err)
++	}
++	if msg := waitForLogin(t, a); msg != "" || !a.signedIn("claude") {
++		t.Errorf("after the code: %q", msg)
++	}
++	// A wrong one fails, and what is shown carries no address with a secret.
++	_ = os.Remove(filepath.Join(os.Getenv("HOME"), "in"))
++	if _, err := a.StartSubscriptionLoginPage("claude"); err != nil {
++		t.Fatal(err)
++	}
++	if err := a.SubmitSubscriptionCallback("nonsense"); err != nil {
++		t.Fatal(err)
++	}
++	if msg := waitForLogin(t, a); msg == "" || strings.Contains(msg, "secret") {
++		t.Errorf("a wrong code: %q", msg)
++	}
++}
++
++func TestClaude_NoPageIsSaidInWords(t *testing.T) {
++	a := pretendClaude(t)
++	old := claudePageWait
++	claudePageWait = 200 * time.Millisecond
++	t.Cleanup(func() { claudePageWait = old })
++	replaceClaude(t, "exec sleep 30")
++	if _, err := a.StartSubscriptionLogin("claude"); err == nil || !strings.Contains(err.Error(), "internet") {
++		t.Errorf("error = %v", err)
++	}
++	if a.claudeCode.loginState().Running {
++		t.Error("the program still waits")
++	}
++	left, _ := filepath.Glob(filepath.Join(config.DataPath("claude-code"), "sign-in-*"))
++	for end := time.Now().Add(6 * time.Second); len(left) > 0 && time.Now().Before(end); time.Sleep(50 * time.Millisecond) {
++		left, _ = filepath.Glob(filepath.Join(config.DataPath("claude-code"), "sign-in-*"))
++	}
++	if len(left) > 0 {
++		t.Errorf("left behind: %v", left)
++	}
++}
++
++// Memo's own window opens the page: nothing else may do it a second time.
++func TestClaude_WindowOpensThePageItself(t *testing.T) {
++	a := pretendClaude(t)
++	opened := make(chan string, 1)
++	openClaudePage = func(u string) error { opened <- u; return nil }
++	if url, err := a.StartSubscriptionLoginPage("claude"); err != nil || url == "" {
++		t.Fatalf("%q %v", url, err)
++	}
++	waitForLogin(t, a)
++	select {
++	case u := <-opened:
++		t.Errorf("Memo opened %s as well", u)
++	default:
++	}
++	if _, err := a.StartSubscriptionLogin("claude"); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-opened:
++	case <-time.After(5 * time.Second):
++		t.Error("nobody opened the page")
++	}
++}
+diff --git a/internal/browseropen/browseropen_test.go b/internal/browseropen/browseropen_test.go
+index 2ec23e98..a0b46bf0 100644
+--- a/internal/browseropen/browseropen_test.go
++++ b/internal/browseropen/browseropen_test.go
+@@ -4,6 +4,11 @@ package browseropen
+ 
+ import "testing"
+ 
++import (
++	"context"
++	"slices"
++)
++
+ // TestBrowserCommand_PerPlatform guards the one thing that actually matters
+ // in this package: picking the right opener binary and argument shape per
+ // OS. OpenURL itself isn't exercised directly — it calls cmd.Start(), which
+@@ -41,3 +46,14 @@ func equalArgs(a, b []string) bool {
+ 	}
+ 	return true
+ }
++
++// The sign-in page of a Memo that is a service never opened: the service has no
++// display. The session's service manager has to start the browser.
++func TestSessionCommand(t *testing.T) {
++	args := sessionCommand(context.Background(), "https://example.com/a?b=c").Args
++	end := slices.Index(args, "--")
++	if args[0] != "systemd-run" || !slices.Contains(args, "--user") || end < 0 ||
++		!equalArgs(args[end+1:], []string{"xdg-open", "https://example.com/a?b=c"}) {
++		t.Errorf("command = %v", args)
++	}
++}
+diff --git a/internal/webserver/subscriptions_callback_test.go b/internal/webserver/subscriptions_callback_test.go
+index d1b631c2..182e2cc0 100644
+--- a/internal/webserver/subscriptions_callback_test.go
++++ b/internal/webserver/subscriptions_callback_test.go
+@@ -10,6 +10,8 @@ import (
+ 	"testing"
+ )
+ 
++import "memo/internal/models"
++
+ // callbackBridge records what the Subscriptions handler hands to the bridge.
+ type callbackBridge struct {
+ 	swarmStubBridge
+@@ -62,3 +64,34 @@ func TestSubscriptions_SubmitCallbackSurfacesTheBridgeError(t *testing.T) {
+ 		t.Errorf("body = %q, want the bridge's reason", rec.Body.String())
+ 	}
+ }
++
++// pageBridge starts a sign-in whose page the caller opens.
++type pageBridge struct {
++	swarmStubBridge
++	err error
++}
++
++func (b *pageBridge) StartSubscriptionLogin(string) (string, error) {
++	return "https://e.example/opened", b.err
++}
++func (b *pageBridge) StartSubscriptionLoginPage(string) (string, error) {
++	return "https://e.example/page", b.err
++}
++
++func TestSubscriptions_LoginForTheWindow(t *testing.T) {
++	b := &pageBridge{}
++	s := &Server{fullBridge: b}
++	if got := postSubscriptions(s, `{"action":"login","provider":"claude","window":true}`).Body.String(); !strings.Contains(got, "/page") {
++		t.Errorf("window: %s", got)
++	}
++	if got := postSubscriptions(s, `{"action":"login","provider":"claude"}`).Body.String(); !strings.Contains(got, "/opened") {
++		t.Errorf("elsewhere: %s", got)
++	}
++	b.err = &models.SubscriptionPreparing{Text: "is being fetched"}
++	if rec := postSubscriptions(s, `{"action":"login","provider":"claude","window":true}`); rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"preparing":"is being fetched"`) {
++		t.Errorf("window, still fetching: %d %s", rec.Code, rec.Body)
++	}
++	if rec := postSubscriptions(s, `{"action":"login","provider":"claude"}`); rec.Code == http.StatusOK {
++		t.Error("elsewhere it is an error in words")
++	}
++}

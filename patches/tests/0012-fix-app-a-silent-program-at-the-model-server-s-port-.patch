@@ -1,0 +1,54 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:14:07 +0300
+Subject: [PATCH] fix(app): a silent program at the model server's port does
+ not keep Memo from starting
+
+GET /api/status asks the configured model server for its models and waited up to
+3 seconds for the answer. The same call is how the backend, the terminal and the
+window find out whether Memo is there, and they give it 300 to 500 ms. With any
+program at port 8081 that accepts connections and says nothing, Memo ended with
+"backend did not come up" although it was running.
+
+The check now takes 200 ms at most. Nothing reads its result but people who call
+the API by hand.
+---
+ internal/app/connection_check_test.go | 29 +++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+ create mode 100644 internal/app/connection_check_test.go
+
+diff --git a/internal/app/connection_check_test.go b/internal/app/connection_check_test.go
+new file mode 100644
+index 00000000..7add2302
+--- /dev/null
++++ b/internal/app/connection_check_test.go
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"net"
++	"testing"
++	"time"
++
++	"memo/internal/api"
++)
++
++// A program that took the port of the model server and never answers must not make
++// GET /api/status, and with it the start of Memo, wait.
++func TestCheckConnectionIsQuick(t *testing.T) {
++	l, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer l.Close() // accepts connections, reads nothing
++	a := &App{client: api.NewClient("http://"+l.Addr().String()+"/v1", 60)}
++	begin := time.Now()
++	if st := a.CheckConnection(); st.Connected || st.Error == "" {
++		t.Errorf("status %+v of a server that says nothing", st)
++	}
++	if took := time.Since(begin); took > 280*time.Millisecond {
++		t.Errorf("took %s, callers wait 300 ms", took)
++	}
++}

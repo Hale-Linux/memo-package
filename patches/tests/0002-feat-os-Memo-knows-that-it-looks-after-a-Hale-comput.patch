@@ -1,0 +1,97 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 01:52:58 +0300
+Subject: [PATCH] feat(os): Memo knows that it looks after a Hale computer
+
+In OS mode the agent prompt now says where Memo runs: which tool groups look
+after the computer, that /usr is read-only, where apps and developer tools
+come from, and that changes to the system are approved on the approval screen
+and nowhere else. The block replaces the general rule on narrating, because
+the desktop shows each step by name; the model is asked for the finding
+instead, which the desktop puts next to the step.
+
+- The one "os" tool group becomes two (os, os_apps), so each fits the tool
+  share of an 8k window, and small local models are offered them as well.
+  Until now a model below 10k tokens had no system tools at all.
+- On such a window an agent turn gets these rules instead of the general
+  agent prompt, which takes about 3,300 of its 8,192 tokens.
+
+Nothing changes outside OS mode.
+---
+ internal/agent/compact_tools_test.go    | 25 +++++++++++++++++++++++++
+ internal/app/agent_chat_context_test.go | 22 ++++++++++++++++++++++
+ 2 files changed, 47 insertions(+)
+
+diff --git a/internal/agent/compact_tools_test.go b/internal/agent/compact_tools_test.go
+index ac169506..6e816658 100644
+--- a/internal/agent/compact_tools_test.go
++++ b/internal/agent/compact_tools_test.go
+@@ -128,6 +128,31 @@ func TestCompactTools_LoadToolsDefinitionIsSmall(t *testing.T) {
+ 	}
+ }
+ 
++// As the assistant of the system, Memo reaches the system tools on a small window
++// as well: each group fits the tool share of an 8k window (a fifth of it).
++func TestCompactTools_SystemToolsOnASmallWindow(t *testing.T) {
++	if _, ok := toolGroupByName("os"); ok && !OSMode() {
++		t.Error("the system group is offered on an ordinary computer")
++	}
++	t.Setenv("KORTEKS_OS_MODE", "1")
++	all := NewRegistry().ToOpenAITools(nil)
++	seen := map[string]bool{}
++	for _, g := range osToolGroups {
++		c := NewCompactTools(8192/5, nil, nil)
++		if got := c.Load([]byte(`{"groups":["`+g.Name+`"]}`), all, nil); !strings.HasPrefix(got, "Loaded "+g.Name+": ") {
++			t.Errorf("group %s: %s", g.Name, got)
++		}
++		for _, name := range g.Tools {
++			seen[name] = c.offers(name)
++		}
++	}
++	for _, name := range OSToolNames {
++		if !seen[name] {
++			t.Errorf("%s cannot be reached on a small window", name)
++		}
++	}
++}
++
+ func TestCompactTools_BuiltInGroupToolsExist(t *testing.T) {
+ 	reg := NewRegistry()
+ 	for _, g := range ToolGroups {
+diff --git a/internal/app/agent_chat_context_test.go b/internal/app/agent_chat_context_test.go
+index 7d87ce2e..9027f7f0 100644
+--- a/internal/app/agent_chat_context_test.go
++++ b/internal/app/agent_chat_context_test.go
+@@ -8,6 +8,11 @@ import (
+ 	"memo/internal/config"
+ )
+ 
++import (
++	"memo/internal/agent"
++	"memo/internal/truncate"
++)
++
+ func TestCodeSubModeDirective_DefaultsPerSubMode(t *testing.T) {
+ 	var cfg config.AgentModeConfig
+ 	cases := []struct {
+@@ -94,3 +99,20 @@ func TestAgentPrompts_AskTheModelToNarrate(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// As the assistant of the system Memo has to know where it runs, and the desktop
++// announces the tools itself.
++func TestAgentPrompts_OnHale(t *testing.T) {
++	if !agent.OSMode() && strings.Contains(buildAgentSystemPrompt(), "Hale") {
++		t.Error("an ordinary computer is described as Hale")
++	}
++	t.Setenv("KORTEKS_OS_MODE", "1")
++	for name, p := range map[string]string{"agent": buildAgentSystemPrompt(), "code": buildCodeAgentSystemPrompt()} {
++		if strings.Count(p, osPrompt) != 1 || strings.Contains(p, agentPromptNarration) {
++			t.Errorf("%s prompt: the rules of the system must replace the general narration rule", name)
++		}
++	}
++	if n := truncate.EstimateTokens(osPrompt); n > 480 {
++		t.Errorf("the rules of the system cost ~%d tokens, too much for a small window", n)
++	}
++}

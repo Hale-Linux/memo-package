@@ -1,0 +1,381 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 03:53:31 +0300
+Subject: [PATCH] feat(system): reminders reach the person while the window is
+ closed
+
+Memo's window says what is due and puts it on the desktop when the person
+looks elsewhere. The Memo of an operating system goes on working after its
+window was closed, and then nobody said it: a reminder came and went.
+
+Now such a Memo shows a message on the desktop itself while its window is
+closed: for a reminder of the calendar, which can be put off for ten minutes
+or answered there, and for a routine whose result went nowhere else or that
+gave up. A click opens the window. While the window is open it speaks, as
+before, and what was answered in one place disappears in the other.
+
+The connection to the message bus exists only while there is something to
+show. Nothing changes for any other Memo.
+---
+ internal/app/desktop_notes_linux_test.go | 170 ++++++++++++++++++++++
+ internal/deskbus/deskbus_test.go         | 174 +++++++++++++++++++++++
+ 2 files changed, 344 insertions(+)
+ create mode 100644 internal/app/desktop_notes_linux_test.go
+ create mode 100644 internal/deskbus/deskbus_test.go
+
+diff --git a/internal/app/desktop_notes_linux_test.go b/internal/app/desktop_notes_linux_test.go
+new file mode 100644
+index 00000000..9ab00e2b
+--- /dev/null
++++ b/internal/app/desktop_notes_linux_test.go
+@@ -0,0 +1,170 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"slices"
++	"testing"
++	"time"
++
++	"memo/internal/calendar"
++	"memo/internal/config"
++	"memo/internal/deskbus"
++	"memo/internal/routine"
++)
++
++// fakeDesk writes down what it is told.
++type fakeDesk struct {
++	log    []string
++	shown  []deskbus.Message
++	window bool
++	gone   bool
++	err    error
++}
++
++func (d *fakeDesk) Connected() bool     { return !d.gone }
++func (d *fakeDesk) Running(string) bool { return d.window }
++func (d *fakeDesk) Take(id uint32)      { d.log = append(d.log, fmt.Sprintf("take %d", id)) }
++func (d *fakeDesk) Close()              { d.log = append(d.log, "leave") }
++func (d *fakeDesk) Show(_ context.Context, m deskbus.Message) (uint32, error) {
++	if d.err != nil {
++		return 0, d.err
++	}
++	d.shown = append(d.shown, m)
++	d.log = append(d.log, "show "+m.Title)
++	return uint32(len(d.shown)), nil
++}
++
++func (d *fakeDesk) told(t *testing.T, want ...string) {
++	t.Helper()
++	if !slices.Equal(d.log, want) {
++		t.Errorf("the desktop was told %q, not %q", d.log, want)
++	}
++	d.log = nil
++}
++
++func TestDeskNotes(t *testing.T) {
++	d, connected := &fakeDesk{}, 0
++	n := deskNotes{told: map[string]uint32{}, connect: func() (desk, error) {
++		connected++
++		d.gone = false
++		return d, nil
++	}}
++	note := func(key string) deskNote { return deskNote{key: key, Message: deskbus.Message{Title: key}} }
++	tell := func(keys ...string) {
++		var due []deskNote
++		for _, k := range keys {
++			due = append(due, note(k))
++		}
++		n.tell(t.Context(), due)
++	}
++
++	tell()
++	if connected != 0 {
++		t.Error("connected although there is nothing to say")
++	}
++	tell("a", "b")
++	d.told(t, "show a", "show b")
++	tell("a", "b")
++	d.told(t)
++	tell("b", "c") // a was answered in the window or on a phone
++	d.told(t, "take 1", "show c")
++	tell("c")
++	d.told(t, "take 2")
++	tell()
++	d.told(t, "take 3", "leave")
++
++	d.window = true // the window says it itself
++	tell("a")
++	d.told(t)
++	d.window = false // and closing it does not repeat it
++	tell("a")
++	d.told(t)
++	tell()
++	d.told(t, "leave")
++
++	d.err = errors.New("nobody shows messages yet")
++	tell("a")
++	d.err = nil
++	d.told(t, "leave")
++	tell("a", "b", "c", "d", "e")
++	d.told(t, "show a", "show b", "show c")
++	d.gone = true
++	tell("a", "b", "c", "d", "e")
++	d.told(t, "leave", "show d", "show e")
++}
++
++func TestDeskNotes_WhatIsDue(t *testing.T) {
++	config.ResetForTests()
++	t.Cleanup(config.ResetForTests)
++	cal, err := calendar.NewStore(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = cal.Close() })
++	routines, err := routine.NewStore(t.TempDir())
++	if err != nil {
++		t.Fatal(err)
++	}
++	a := &App{cfg: &config.AppConfig{}, lifecycleCtx: t.Context(), calendarStore: cal, routineStore: routines}
++	a.cfg.Calendar.ReminderLeadMinutes = 30
++	if notes := a.dueDeskNotes(); len(notes) != 0 {
++		t.Fatalf("%+v", notes)
++	}
++
++	now := time.Now()
++	for title, start := range map[string]time.Time{"Dişçi": now.Add(20*time.Minute + 10*time.Second), "Toplantı": now.Add(3 * time.Hour)} {
++		if _, err := cal.Add(t.Context(), calendar.Event{Title: title, StartTime: start, CreatedAt: now.Add(-time.Hour)}); err != nil {
++			t.Fatal(err)
++		}
++	}
++	r, err := routines.Create(routine.Routine{Prompt: "haberler", Enabled: true})
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, err := routines.Modify(r.ID, func(r *routine.Routine) {
++		r.Notice, r.LastGeneratedContent = routine.NoticeReady, "Bugün hava güzel."
++	}); err != nil {
++		t.Fatal(err)
++	}
++
++	notes := a.dueDeskNotes()
++	if len(notes) != 2 {
++		t.Fatalf("%+v", notes)
++	}
++	reminder, ready := notes[0], notes[1]
++	if want := "In 20 min · " + now.Add(20*time.Minute+10*time.Second).Format("15:04"); reminder.Title != "Dişçi" || reminder.Text != want || !reminder.Stay {
++		t.Errorf("%+v, not %q", reminder, want)
++	}
++	if ready.Title != "Your routine is ready: haberler" || ready.Text != "Bugün hava güzel." || ready.Stay {
++		t.Errorf("%+v", ready)
++	}
++
++	reminder.Chosen("later", "")
++	if notes := a.dueDeskNotes(); len(notes) != 1 {
++		t.Errorf("the reminder is not put off: %+v", notes)
++	}
++	ready.Chosen("done", "")
++	if notes := a.dueDeskNotes(); len(notes) != 0 {
++		t.Errorf("the routine is not answered: %+v", notes)
++	}
++}
++
++func TestReminderWhen(t *testing.T) {
++	a := &App{cfg: &config.AppConfig{}}
++	at := time.Date(2026, 12, 24, 9, 5, 0, 0, time.Local)
++	for want, r := range map[string]calendar.DueReminder{
++		"In 5 min · 09:05": {MinutesLeft: 5},
++		"Now · 09:05":      {MinutesLeft: -1},
++		"Began at 09:05":   {MinutesLeft: -2},
++		"Today":            {Event: calendar.Event{AllDay: true}, MinutesLeft: -300},
++	} {
++		r.StartTime = at
++		if got := a.reminderWhen(r); got != want {
++			t.Errorf("%q, not %q", got, want)
++		}
++	}
++}
+diff --git a/internal/deskbus/deskbus_test.go b/internal/deskbus/deskbus_test.go
+new file mode 100644
+index 00000000..17dde52c
+--- /dev/null
++++ b/internal/deskbus/deskbus_test.go
+@@ -0,0 +1,174 @@
++//go:build linux
++
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package deskbus
++
++import (
++	"bufio"
++	"os/exec"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/godbus/dbus/v5"
++)
++
++// server shows messages the way a desktop does.
++type server struct {
++	conn  *dbus.Conn
++	shown chan shown
++	taken chan uint32
++}
++
++type shown struct {
++	app, icon, title, text string
++	actions                []string
++	entry                  any
++	expires                int32
++}
++
++func (s *server) Notify(app string, _ uint32, icon, title, text string, actions []string, hints map[string]dbus.Variant, expires int32) (uint32, *dbus.Error) {
++	s.shown <- shown{app, icon, title, text, actions, hints["desktop-entry"].Value(), expires}
++	return 7, nil
++}
++
++func (s *server) CloseNotification(id uint32) *dbus.Error {
++	s.taken <- id
++	return nil
++}
++
++func (s *server) emit(t *testing.T, member string, values ...any) {
++	t.Helper()
++	if err := s.conn.Emit(object, service+"."+member, values...); err != nil {
++		t.Fatal(err)
++	}
++}
++
++// session starts a message bus of its own with a desktop on it.
++func session(t *testing.T) *server {
++	t.Helper()
++	bus, err := exec.LookPath("dbus-daemon")
++	if err != nil {
++		t.Skip("needs dbus-daemon")
++	}
++	cmd := exec.Command(bus, "--session", "--nofork", "--print-address")
++	out, err := cmd.StdoutPipe()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := cmd.Start(); err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
++	address, err := bufio.NewReader(out).ReadString('\n')
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("DBUS_SESSION_BUS_ADDRESS", strings.TrimSpace(address))
++
++	conn, err := dbus.Connect(strings.TrimSpace(address))
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { _ = conn.Close() })
++	s := &server{conn: conn, shown: make(chan shown, 4), taken: make(chan uint32, 4)}
++	if err := conn.Export(s, object, service); err != nil {
++		t.Fatal(err)
++	}
++	if reply, err := conn.RequestName(service, dbus.NameFlagDoNotQueue); err != nil || reply != dbus.RequestNameReplyPrimaryOwner {
++		t.Fatal(reply, err)
++	}
++	return s
++}
++
++func receive[T any](t *testing.T, what string, c <-chan T) T {
++	t.Helper()
++	select {
++	case v := <-c:
++		return v
++	case <-time.After(5 * time.Second):
++		t.Fatalf("no %s", what)
++	}
++	panic("unreachable")
++}
++
++func TestDesktop(t *testing.T) {
++	s := session(t)
++	d, err := Connect(Program{Name: "Memo", Icon: "memo", Entry: "org.example.Memo"})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer d.Close()
++
++	type choice struct{ key, token string }
++	chosen := make(chan choice, 4)
++	id, err := d.Show(t.Context(), Message{Title: "Dişçi\nrandevusu", Text: "<b>30</b> dk & sonra", Stay: true,
++		Choices: []Choice{{Key: Open}, {"done", "Tamam"}}, Chosen: func(key, token string) { chosen <- choice{key, token} }})
++	if err != nil || id != 7 {
++		t.Fatal(id, err)
++	}
++	got := receive(t, "message", s.shown)
++	if got.app != "Memo" || got.icon != "memo" || got.entry != "org.example.Memo" || got.title != "Dişçi randevusu" ||
++		got.text != "&lt;b&gt;30&lt;/b&gt; dk &amp; sonra" || strings.Join(got.actions, "|") != "default||done|Tamam" || got.expires != 0 {
++		t.Errorf("%+v", got)
++	}
++
++	s.emit(t, "ActionInvoked", uint32(8), "done") // somebody else's message
++	s.emit(t, "ActivationToken", uint32(7), "tok")
++	s.emit(t, "ActionInvoked", uint32(7), "default")
++	s.emit(t, "NotificationClosed", uint32(7), uint32(2))
++	s.emit(t, "ActionInvoked", uint32(7), "done")
++	if c := receive(t, "choice", chosen); c != (choice{"default", "tok"}) {
++		t.Errorf("%+v", c)
++	}
++	select {
++	case c := <-chosen:
++		t.Errorf("a second choice: %+v", c)
++	case <-time.After(100 * time.Millisecond):
++	}
++
++	if d.Running("org.example.Memo") {
++		t.Error("a program that does not run")
++	}
++	if _, err := s.conn.RequestName("org.example.Memo", dbus.NameFlagDoNotQueue); err != nil {
++		t.Fatal(err)
++	}
++	if !d.Running("org.example.Memo") {
++		t.Error("a program that runs")
++	}
++
++	d.Take(7)
++	if id := receive(t, "end of the message", s.taken); id != 7 {
++		t.Error(id)
++	}
++	if d.Close(); d.Connected() {
++		t.Error("still connected")
++	}
++}
++
++func TestNoDesktop(t *testing.T) {
++	t.Setenv("DBUS_SESSION_BUS_ADDRESS", "")
++	for _, dir := range []string{"", t.TempDir()} {
++		t.Setenv("XDG_RUNTIME_DIR", dir)
++		if d, err := Connect(Program{}); err == nil {
++			d.Close()
++			t.Errorf("connected with %q", dir)
++		}
++	}
++}
++
++func TestShort(t *testing.T) {
++	for in, want := range map[string]string{
++		" bir\n\tiki  üç ":  "bir iki üç",
++		"a\x00b\xff":        "ab\uFFFD",
++		"ığüşöçİIĞÜŞÖÇ":     "ığüşöçİIĞ…",
++		"on karakter":       "on karakt…",
++		"tam on kar":        "tam on kar",
++		"dokuz bur aa  bbb": "dokuz bur…",
++	} {
++		if got := short(in, 10); got != want {
++			t.Errorf("%q: %q, not %q", in, got, want)
++		}
++	}
++}

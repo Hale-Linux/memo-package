@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: BugraAkdemir <bugrakaptan5@gmail.com>
+From: Hale <hale-linux@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 08:19:50 +0300
 Subject: [PATCH] fix(web): a short name is not this computer
 
@@ -9,53 +9,23 @@ give it out. But whoever runs that network, a guest Wi-Fi for example, can point
 reads every answer of Memo. Now a request has to name localhost, one of the
 addresses of this computer, or its host name.
 ---
- internal/webserver/foreign_page_test.go | 13 ++++++++++---
- internal/webserver/handlers_auth.go     | 23 +++++++++++++++++++----
- 2 files changed, 29 insertions(+), 7 deletions(-)
+ internal/webserver/handlers_auth.go | 24 ++++++++++++++++++++----
+ 1 file changed, 20 insertions(+), 4 deletions(-)
 
-diff --git a/internal/webserver/foreign_page_test.go b/internal/webserver/foreign_page_test.go
-index 7195b47b..d5c499df 100644
---- a/internal/webserver/foreign_page_test.go
-+++ b/internal/webserver/foreign_page_test.go
-@@ -24,15 +24,22 @@ func TestNamesThisComputer(t *testing.T) {
- 		"[::1]":                  true,
- 		"localhost:8090":         true,
- 		"LOCALHOST.":             true,
--		"192.168.1.5:8090":       true,
--		"nas:8090":               true,
-+		"192.0.2.7:8090":         false, // the address of another computer
-+		"0.0.0.0:8090":           false,
-+		"nas:8090":               false, // whoever runs the network can point it here
-+		"login":                  false,
-+		"foo.localhost:8090":     false,
- 		"evil.example:8090":      false,
- 		"evil.example.":          false,
- 		"localhost.evil.example": false,
- 		"127.0.0.1.evil.example": false,
- 	}
- 	if own, err := os.Hostname(); err == nil {
--		cases[own+":8090"] = true
-+		cases[own+":8090"], cases[strings.ToUpper(own)] = true, true
-+		cases[own+"x"], cases["x"+own] = false, false
-+	}
-+	for _, ip := range lanIPs() {
-+		cases[ip+":8090"] = true
- 	}
- 	for host, want := range cases {
- 		if got := namesThisComputer(host); got != want {
 diff --git a/internal/webserver/handlers_auth.go b/internal/webserver/handlers_auth.go
-index b5dc360b..2fa6c99f 100644
+index b5dc360b..bd978890 100644
 --- a/internal/webserver/handlers_auth.go
 +++ b/internal/webserver/handlers_auth.go
-@@ -9,6 +9,7 @@ import (
- 	"net/http"
- 	"net/url"
- 	"os"
-+	"slices"
- 	"strconv"
- 	"strings"
- 	"time"
-@@ -513,22 +514,36 @@ func fromThisComputer(r *http.Request) bool {
+@@ -17,6 +17,8 @@ import (
+ 	"memo/internal/remoteauth"
+ )
+ 
++import "slices"
++
+ // isRemoteLoginPath reports whether path is the password-login endpoint
+ // (including the /api/v1/ alias) — exempt from remoteAuthMiddleware's
+ // credential check for the same reason isSwarmWorkerAddPath is: you need to
+@@ -513,22 +515,36 @@ func fromThisComputer(r *http.Request) bool {
  }
  
  // namesThisComputer reports whether a Host header can only mean the computer it

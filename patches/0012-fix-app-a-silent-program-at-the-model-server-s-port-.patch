@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: BugraAkdemir <bugrakaptan5@gmail.com>
+From: Hale <hale-linux@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 03:14:07 +0300
 Subject: [PATCH] fix(app): a silent program at the model server's port does
  not keep Memo from starting
@@ -13,17 +13,15 @@ program at port 8081 that accepts connections and says nothing, Memo ended with
 The check now takes 200 ms at most. Nothing reads its result but people who call
 the API by hand.
 ---
- internal/api/client.go                |  3 +++
- internal/app/connection_check_test.go | 29 +++++++++++++++++++++++++++
- internal/app/settings.go              |  7 ++++++-
- 3 files changed, 38 insertions(+), 1 deletion(-)
- create mode 100644 internal/app/connection_check_test.go
+ internal/api/client.go   | 3 +++
+ internal/app/settings.go | 7 ++++++-
+ 2 files changed, 9 insertions(+), 1 deletion(-)
 
 diff --git a/internal/api/client.go b/internal/api/client.go
-index 9dd32ab4..375b7ed2 100644
+index 2aef0bc0..41892ca6 100644
 --- a/internal/api/client.go
 +++ b/internal/api/client.go
-@@ -290,6 +290,9 @@ func (c *Client) TranscribeAudio(ctx context.Context, audioData []byte, filename
+@@ -291,6 +291,9 @@ func (c *Client) TranscribeAudio(ctx context.Context, audioData []byte, filename
  }
  
  func (c *Client) CheckConnection(ctx context.Context) ([]ModelInfo, error) {
@@ -33,41 +31,6 @@ index 9dd32ab4..375b7ed2 100644
  	reqCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
  	defer cancel()
  
-diff --git a/internal/app/connection_check_test.go b/internal/app/connection_check_test.go
-new file mode 100644
-index 00000000..7add2302
---- /dev/null
-+++ b/internal/app/connection_check_test.go
-@@ -0,0 +1,29 @@
-+// SPDX-License-Identifier: AGPL-3.0-or-later
-+
-+package app
-+
-+import (
-+	"net"
-+	"testing"
-+	"time"
-+
-+	"memo/internal/api"
-+)
-+
-+// A program that took the port of the model server and never answers must not make
-+// GET /api/status, and with it the start of Memo, wait.
-+func TestCheckConnectionIsQuick(t *testing.T) {
-+	l, err := net.Listen("tcp", "127.0.0.1:0")
-+	if err != nil {
-+		t.Fatal(err)
-+	}
-+	defer l.Close() // accepts connections, reads nothing
-+	a := &App{client: api.NewClient("http://"+l.Addr().String()+"/v1", 60)}
-+	begin := time.Now()
-+	if st := a.CheckConnection(); st.Connected || st.Error == "" {
-+		t.Errorf("status %+v of a server that says nothing", st)
-+	}
-+	if took := time.Since(begin); took > 280*time.Millisecond {
-+		t.Errorf("took %s, callers wait 300 ms", took)
-+	}
-+}
 diff --git a/internal/app/settings.go b/internal/app/settings.go
 index 5533a969..2edd8f7b 100644
 --- a/internal/app/settings.go

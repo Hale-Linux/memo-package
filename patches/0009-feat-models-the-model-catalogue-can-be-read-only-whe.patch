@@ -1,5 +1,5 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
-From: BugraAkdemir <bugrakaptan5@gmail.com>
+From: Hale <hale-linux@users.noreply.github.com>
 Date: Thu, 24 Dec 2026 02:34:48 +0300
 Subject: [PATCH] feat(models): the model catalogue can be read only when it is
  needed
@@ -12,27 +12,12 @@ disk is used as before, so this costs a download every six hours at most.
 
 The default stays as it was.
 ---
- AGENTS.md                             |  2 +-
- internal/app/app.go                   | 10 ++++++++--
- internal/app/auto_route.go            |  2 +-
- internal/provider/context_window.go   |  8 ++++++--
- internal/routecatalog/catalog.go      | 22 ++++++++++++++++++++++
- internal/routecatalog/catalog_test.go | 27 +++++++++++++++++++++++++++
- 6 files changed, 65 insertions(+), 6 deletions(-)
+ internal/app/app.go                 | 10 ++++++++--
+ internal/app/auto_route.go          |  2 +-
+ internal/provider/context_window.go |  8 ++++++--
+ internal/routecatalog/catalog.go    | 23 +++++++++++++++++++++++
+ 4 files changed, 38 insertions(+), 5 deletions(-)
 
-diff --git a/AGENTS.md b/AGENTS.md
-index cc5834a0..fa840463 100644
---- a/AGENTS.md
-+++ b/AGENTS.md
-@@ -477,7 +477,7 @@ confirm every single time before tagging or pushing a tag.
-   The gauge shows unknown for 0; prompt budgeting then uses `unknownContextBudget` (128K) which is a safety margin, not capacity. Only the
-   selected provider is ever asked (a test pins that). `llama.max_context_tokens` (global override, not in any UI) beats everything: a
-   stale value left in `config/config.yaml` showed 16.4K for every cloud model on 5 Nov — check it first when the gauge looks wrong.
--  `MEMO_CATALOG_PRELOAD=off` skips the startup models.dev load (the e2e harness sets it; its tests write their own snapshot).
-+  `MEMO_CATALOG_PRELOAD=off` skips the startup models.dev load (the e2e harness sets it; its tests write their own snapshot). `=needed` reads it only while a window is looked up and does not keep it in memory (a service that waits all day).
- - **Quota (`remaining`, `reset_at`, `quota_window` on each model)** has two sources, both read with the token from the
-   credential file (it goes only to the vendor, never to the API, logs or UI): Antigravity's catalogue call
-   (`fetchAvailableModels` → `quotaInfo.remainingFraction`, per model) and the account meters of Codex
 diff --git a/internal/app/app.go b/internal/app/app.go
 index b5a65cd6..52d3b58c 100644
 --- a/internal/app/app.go
@@ -90,18 +75,19 @@ index 4f52cbe6..41c1e62d 100644
  		if m, ok := c.LookupVendor(vendor, strings.TrimPrefix(model, "models/")); ok && m.Limit.Context > 0 {
  			return m.Limit.Context
 diff --git a/internal/routecatalog/catalog.go b/internal/routecatalog/catalog.go
-index e93666aa..79738d2b 100644
+index e93666aa..99b690a5 100644
 --- a/internal/routecatalog/catalog.go
 +++ b/internal/routecatalog/catalog.go
-@@ -12,6 +12,7 @@ import (
- 	"os"
- 	"strings"
- 	"sync"
-+	"sync/atomic"
+@@ -15,6 +15,8 @@ import (
  	"time"
  )
  
-@@ -39,6 +40,7 @@ type Vendor struct {
++import "sync/atomic"
++
+ const SourceURL = "https://models.dev/api.json?type=all"
+ 
+ type Model struct {
+@@ -39,6 +41,7 @@ type Vendor struct {
  type Catalog struct {
  	mu     sync.Mutex
  	data   map[string]Vendor
@@ -109,7 +95,7 @@ index e93666aa..79738d2b 100644
  	tried  time.Time
  	path   string
  	client *http.Client
-@@ -62,6 +64,26 @@ func Shared() *Catalog {
+@@ -62,6 +65,26 @@ func Shared() *Catalog {
  	return shared
  }
  
@@ -136,38 +122,3 @@ index e93666aa..79738d2b 100644
  // Ensure retains the last good disk snapshot on outages and rate-limits retries.
  // No prompt, model selection, key or account identifier is sent to this host.
  func (c *Catalog) Ensure(ctx context.Context) {
-diff --git a/internal/routecatalog/catalog_test.go b/internal/routecatalog/catalog_test.go
-index 78402349..b7fa1009 100644
---- a/internal/routecatalog/catalog_test.go
-+++ b/internal/routecatalog/catalog_test.go
-@@ -69,3 +69,30 @@ func TestLookupVendorIsNotAmbiguousAcrossResellers(t *testing.T) {
- 		t.Fatal("unknown vendor matched")
- 	}
- }
-+
-+// A service that waits all day has the catalogue in memory only while it is asked.
-+func TestUseWhenNeededLetsGo(t *testing.T) {
-+	WhenNeeded.Store(true)
-+	defer WhenNeeded.Store(false)
-+	asked := 0
-+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-+		asked++
-+		w.Write([]byte(`{"one":{"models":{"m":{"id":"m","limit":{"context":1000}}}}}`))
-+	}))
-+	defer srv.Close()
-+	c := New(filepath.Join(t.TempDir(), "cache.json"), srv.URL, srv.Client())
-+	first, second := c.Use(context.Background()), c.Use(context.Background())
-+	first()
-+	first() // once is enough
-+	if _, ok := c.LookupVendor("one", "m"); !ok {
-+		t.Error("gone while somebody still asks")
-+	}
-+	second()
-+	if c.data != nil {
-+		t.Error("kept in memory after the last question")
-+	}
-+	defer c.Use(context.Background())()
-+	if _, ok := c.LookupVendor("one", "m"); !ok || asked != 1 {
-+		t.Errorf("not read again from the disk: found %v, %d downloads", ok, asked)
-+	}
-+}

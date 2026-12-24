@@ -1,0 +1,182 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 08:56:38 +0300
+Subject: [PATCH] fix(desktop): the window fetches a shared file itself when
+ Memo has a key
+
+---
+ frontend/lib/core/api_client.dart           | 21 +++++++++++-
+ frontend/lib/core/local_key.dart            | 10 ++++--
+ frontend/lib/utils/shared_file.dart         | 38 +++++++++++++++++++++
+ frontend/lib/widgets/chat_message_list.dart | 17 +++++----
+ frontend/lib/widgets/mascot_window.dart     |  3 +-
+ 5 files changed, 79 insertions(+), 10 deletions(-)
+ create mode 100644 frontend/lib/utils/shared_file.dart
+
+diff --git a/frontend/lib/core/api_client.dart b/frontend/lib/core/api_client.dart
+index c350b49c..75b51caf 100644
+--- a/frontend/lib/core/api_client.dart
++++ b/frontend/lib/core/api_client.dart
+@@ -168,6 +168,16 @@ class AccountPermissions {
+       };
+ }
+ 
++/// The name in `attachment; filename="…"` as internal/webserver writes it: quoted by Go,
++/// in UTF-8. A header arrives here as Latin-1.
++@visibleForTesting
++String sharedFileName(String disposition) {
++  final quoted = RegExp(r'filename="((?:[^"\\]|\\.)*)"').firstMatch(disposition)?.group(1) ?? '';
++  final name = quoted.replaceAllMapped(RegExp(r'\\(.)'), (m) => m[1]!);
++  if (name.runes.any((r) => r > 0xff)) return name;
++  return utf8.decode(latin1.encode(name), allowMalformed: true);
++}
++
+ /// Memo Go backend REST API client.
+ /// Connects to headless Go server on localhost (plain HTTP, no TLS).
+ class MemoApiClient {
+@@ -218,7 +228,7 @@ class MemoApiClient {
+         headers: {'Content-Type': 'application/json'},
+       ),
+     );
+-    _dio.interceptors.add(LocalKeyInterceptor(_dio));
++    addLocalKey(_dio);
+     if (savedRemoteToken != null && savedRemoteToken.isNotEmpty) {
+       _dio.options.headers['X-Memo-Token'] = savedRemoteToken;
+     }
+@@ -4309,6 +4319,15 @@ class MemoApiClient {
+     return Uint8List.fromList(_guard<List<int>>(res.data));
+   }
+ 
++  /// A file that Memo hands over in a chat (internal/app/sendfile.go), with its name.
++  Future<(String, Uint8List)> downloadSharedFile(String path) async {
++    final res = await _dio.get(path, options: Options(responseType: ResponseType.bytes));
++    return (
++      sharedFileName(res.headers.value('content-disposition') ?? ''),
++      Uint8List.fromList(_guard<List<int>>(res.data)),
++    );
++  }
++
+   Future<List<MailMessageSummary>> searchMail(
+     String accountId,
+     String query, {
+diff --git a/frontend/lib/core/local_key.dart b/frontend/lib/core/local_key.dart
+index b682e004..e9e7c9ee 100644
+--- a/frontend/lib/core/local_key.dart
++++ b/frontend/lib/core/local_key.dart
+@@ -24,8 +24,14 @@ Map<String, String> localKeyHeaders(String url) {
+ WebSocketChannel connectWithLocalKey(Uri uri) =>
+     platform.connectWebSocket(uri, localKeyHeaders(uri.toString()));
+ 
+-class LocalKeyInterceptor extends Interceptor {
+-  LocalKeyInterceptor(this._dio);
++/// Lets a client show the key, if it talks to this computer. To any other its requests
++/// stay as they are.
++void addLocalKey(Dio dio) {
++  if (isThisDeviceUrl(dio.options.baseUrl)) dio.interceptors.add(_LocalKeyInterceptor(dio));
++}
++
++class _LocalKeyInterceptor extends Interceptor {
++  _LocalKeyInterceptor(this._dio);
+ 
+   final Dio _dio;
+   static const _askedAgain = 'local_key_asked_again';
+diff --git a/frontend/lib/utils/shared_file.dart b/frontend/lib/utils/shared_file.dart
+new file mode 100644
+index 00000000..c8fbd9a7
+--- /dev/null
++++ b/frontend/lib/utils/shared_file.dart
+@@ -0,0 +1,38 @@
++import 'dart:async';
++
++import 'package:flutter/material.dart';
++import 'package:flutter_riverpod/flutter_riverpod.dart';
++import 'package:url_launcher/url_launcher.dart';
++
++import '../core/friendly_error.dart';
++import '../core/l10n.dart';
++import '../providers/chat_provider.dart' show apiClientProvider;
++import 'mail_attachments.dart';
++
++/// Saves a file that Memo hands over in a chat (internal/app/sendfile.go) where the
++/// person chooses. Elsewhere the browser does this, but a browser cannot show the key
++/// that Memo asks the programs of this computer for (core/local_key.dart).
++Future<void> saveSharedFile(BuildContext context, String path) async {
++  final providers = ProviderScope.containerOf(context, listen: false);
++  final messenger = ScaffoldMessenger.of(context);
++  void say(String text, {SnackBarAction? action}) => messenger.showSnackBar(
++        SnackBar(content: Text(text), behavior: SnackBarBehavior.floating, action: action),
++      );
++  try {
++    final (name, bytes) = await providers.read(apiClientProvider).downloadSharedFile(path);
++    final saved = await providers.read(attachmentSaverProvider)(safeAttachmentName(name), bytes);
++    if (saved == null) return; // cancelled
++    final onDisk = saved.scheme == 'file';
++    say(
++      L10n.t('mail_attachment_saved', {'path': onDisk ? saved.toFilePath() : name}),
++      action: onDisk && canOpenAttachment(saved.path)
++          ? SnackBarAction(
++              label: L10n.t('mail_attachment_open'),
++              onPressed: () => unawaited(launchUrl(saved)),
++            )
++          : null,
++    );
++  } catch (e) {
++    say(FriendlyError.describeGeneric(e));
++  }
++}
+diff --git a/frontend/lib/widgets/chat_message_list.dart b/frontend/lib/widgets/chat_message_list.dart
+index 34f666f1..75b4a397 100644
+--- a/frontend/lib/widgets/chat_message_list.dart
++++ b/frontend/lib/widgets/chat_message_list.dart
+@@ -22,6 +22,9 @@ import 'message_frame.dart';
+ import 'stream_progress.dart';
+ import '../models/stream_timing.dart';
+ 
++import '../core/local_key.dart';
++import '../utils/shared_file.dart';
++
+ // Opens a markdown link tapped in a chat message. A share_file download
+ // link (internal/app/sendfile.go's App.DeliverFile) comes back as a
+ // relative path — the backend has no reliable way to know which
+@@ -29,11 +32,13 @@ import '../models/stream_timing.dart';
+ // leaves that to whoever already knows: the client itself, via apiBaseUrl.
+ // Anything not starting with "/" is treated as already-absolute (a normal
+ // external link) and launched as-is.
+-Future<void> _openChatLink(String apiBaseUrl, String href) async {
+-  final uri = href.startsWith('/')
+-      ? Uri.parse('$apiBaseUrl$href')
+-      : Uri.parse(href);
+-  await launchUrl(uri, mode: LaunchMode.externalApplication);
++Future<void> _openChatLink(BuildContext context, String apiBaseUrl, String href) async {
++  final ofMemo = href.startsWith('/');
++  final url = ofMemo ? '$apiBaseUrl$href' : href;
++  if (ofMemo && localKeyHeaders(url).isNotEmpty) {
++    return saveSharedFile(context, href);
++  }
++  await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+ }
+ 
+ /// Style sheets of the active look, by text colour. Building one for every
+@@ -141,7 +146,7 @@ class _MessageMarkdown extends StatelessWidget {
+       builders: {'pre': CodeBlockBuilder()},
+       onTapLink: (text, href, title) {
+         if (href != null && !(isUser && isMentionLink(href))) {
+-          _openChatLink(apiBaseUrl, href);
++          _openChatLink(context, apiBaseUrl, href);
+         }
+       },
+     );
+diff --git a/frontend/lib/widgets/mascot_window.dart b/frontend/lib/widgets/mascot_window.dart
+index aa526e0b..aa9d6847 100644
+--- a/frontend/lib/widgets/mascot_window.dart
++++ b/frontend/lib/widgets/mascot_window.dart
+@@ -158,7 +158,8 @@ class _MascotSurfaceState extends State<_MascotSurface> with WindowListener {
+     });
+     _stopPolling();
+     final dio = Dio(BaseOptions(baseUrl: _baseUrl, connectTimeout: const Duration(seconds: 2)));
+-    _dio = dio..interceptors.add(LocalKeyInterceptor(dio));
++    addLocalKey(dio);
++    _dio = dio;
+     unawaited(_poll());
+     _pollTimer = Timer.periodic(_pollInterval, (_) => _poll());
+     await windowManager.show();

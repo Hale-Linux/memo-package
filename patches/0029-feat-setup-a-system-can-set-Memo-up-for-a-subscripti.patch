@@ -1,0 +1,620 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 09:23:35 +0300
+Subject: [PATCH] feat(setup): a system can set Memo up for a subscription or
+ for agents only
+
+The sign-in of the installation is taken over, or its page opens once after the
+first login. For agents only there is no model, no account and no wizard. The
+wizard no longer asks what the installer has asked.
+---
+ cli_setup.go                                |  20 ++-
+ cli_system.go                               |  20 ++-
+ frontend/lib/core/desktop_link.dart         |   6 +
+ frontend/lib/screens/app_shell.dart         |  19 +++
+ frontend/lib/widgets/setup_wizard_view.dart |  14 +-
+ internal/app/app.go                         |   1 +
+ internal/app/first_setup.go                 |  92 +++++++++--
+ internal/app/first_subscription.go          | 174 ++++++++++++++++++++
+ internal/bysystem/service.go                |   8 +-
+ 9 files changed, 330 insertions(+), 24 deletions(-)
+ create mode 100644 internal/app/first_subscription.go
+
+diff --git a/cli_setup.go b/cli_setup.go
+index 4bfbf02e..11338292 100644
+--- a/cli_setup.go
++++ b/cli_setup.go
+@@ -14,16 +14,18 @@ import (
+ 	"memo/internal/app"
+ 	"memo/internal/bysystem"
+ 	"memo/internal/replcli"
++	"memo/internal/signin"
+ )
+ 
+-// maxSetupInput is far more than a key and three names need.
+-const maxSetupInput = 64 << 10
++// maxSetupInput is far more than a key, a sign-in and a few names need.
++const maxSetupInput = 128 << 10
+ 
+ // runSetupCommand implements `memo setup`, which an operating system that brings
+ // Memo runs before Memo's first start (/usr/lib/memo/setup is a link to it):
+ //
+-//	setup          reads {"mode","provider","api_key","model"} on stdin and saves it
++//	setup          reads {"mode","provider","api_key","model","service","agents"} on stdin and saves it
+ //	setup check    tries the same input and saves nothing
++//	setup login    signs in with a second device while installing (internal/signin)
+ //	setup status   says whether Memo is set up, and how
+ //
+ // The answer is one JSON object on stdout. The key comes in on stdin only, because
+@@ -35,8 +37,16 @@ func runSetupCommand(args []string) int {
+ 	if len(args) > 0 {
+ 		verb = args[0]
+ 	}
++	if verb == "login" {
++		path, err := app.SetupFilePath()
++		if err != nil {
++			fmt.Fprintln(os.Stderr, err)
++			return 2
++		}
++		return signin.Main(args[1:], path, os.Stdout)
++	}
+ 	if len(args) > 1 || verb != "" && verb != "check" && verb != "status" {
+-		fmt.Fprintln(os.Stderr, "usage: setup [check|status]  < {\"mode\",\"provider\",\"api_key\",\"model\"}")
++		fmt.Fprintln(os.Stderr, "usage: setup [check|status|login --service ID --state DIR]  < {\"mode\",\"provider\",\"api_key\",\"model\",\"service\",\"agents\"}")
+ 		return 2
+ 	}
+ 	path, err := app.SetupFilePath()
+@@ -79,7 +89,7 @@ func readSetupChoice(in io.Reader) (choice app.SetupChoice, err error) {
+ 	case len(raw) > maxSetupInput:
+ 		return choice, errors.New("the input is too long")
+ 	case json.Unmarshal(raw, &choice) != nil:
+-		return choice, errors.New("the input is not a JSON object with the texts mode, provider, api_key and model")
++		return choice, errors.New("the input is not a JSON object with the texts mode, provider, api_key, model and service, and the list agents")
+ 	}
+ 	return choice, nil
+ }
+diff --git a/cli_system.go b/cli_system.go
+index db702220..adda0586 100644
+--- a/cli_system.go
++++ b/cli_system.go
+@@ -5,6 +5,8 @@ import (
+ 	"flag"
+ 	"fmt"
+ 	"os"
++	"slices"
++	"strings"
+ 	"time"
+ 
+ 	"memo/internal/bysystem"
+@@ -36,14 +38,28 @@ func localKeyFile() string {
+ 	return os.Getenv(localkey.EnvFile)
+ }
+ 
+-// runGUICommand is `memo gui [--chat ID]`. A desktop with its own way to talk to
+-// Memo opens the chat it wrote in with that.
++// guiPages are the places of the window that `memo gui --page` knows
++// (frontend/lib/core/desktop_link.dart).
++var guiPages = []string{"subscriptions"}
++
++// runGUICommand is `memo gui [--chat ID | --page NAME]`. A desktop with its own way to
++// talk to Memo opens the chat it wrote in with that.
+ func runGUICommand(args []string) int {
+ 	fs := flag.NewFlagSet("gui", flag.ContinueOnError)
+ 	chat := fs.String("chat", "", "The chat to show, instead of a new one")
++	page := fs.String("page", "", "The page to show: "+strings.Join(guiPages, ", "))
+ 	if err := fs.Parse(args); err != nil {
+ 		return 2
+ 	}
++	if *page != "" {
++		if *chat != "" || !slices.Contains(guiPages, *page) {
++			fs.Usage()
++			return 2
++		}
++		// It goes the way of a chat, also to a window that is open already. The ids of
++		// chats have no colon.
++		*chat = "page:" + *page
++	}
+ 	silenceLogs()
+ 	return runGUI(*chat)
+ }
+diff --git a/frontend/lib/core/desktop_link.dart b/frontend/lib/core/desktop_link.dart
+index 887946db..726d94b9 100644
+--- a/frontend/lib/core/desktop_link.dart
++++ b/frontend/lib/core/desktop_link.dart
+@@ -27,6 +27,12 @@ String takeChatAtStart() {
+   return id;
+ }
+ 
++const _page = 'page:';
++
++/// The page that [id] names, null when it is a chat (`memo gui --page NAME`).
++String? desktopPage(String id) =>
++    id.startsWith(_page) ? id.substring(_page.length) : null;
++
+ /// [open] is called with every chat the desktop wants to see while the window is
+ /// open. Null when nobody listens any more.
+ void onChatFromDesktop(Future<void> Function(String id)? open) {
+diff --git a/frontend/lib/screens/app_shell.dart b/frontend/lib/screens/app_shell.dart
+index 956a631b..a0ed63ff 100644
+--- a/frontend/lib/screens/app_shell.dart
++++ b/frontend/lib/screens/app_shell.dart
+@@ -77,6 +77,7 @@ import '../widgets/mcp/mcp_approval_watcher.dart';
+ 
+ import '../core/desktop_link.dart';
+ import '../core/system_install.dart';
++import '../widgets/model_sources_card.dart';
+ 
+ /// Tracks which main tab is currently selected
+ /// (0=chat 1=agent 2=models 3=calendar 4=routines 5=developer 6=swarm).
+@@ -204,6 +205,8 @@ class _AppShellState extends ConsumerState<AppShell> {
+   /// Shows a chat the desktop asked for, where the person already wrote with Memo.
+   /// The first-run overview would cover it, so it is over.
+   Future<void> _openChat(String id) async {
++    final page = desktopPage(id);
++    if (page != null) return _openPage(page);
+     setState(() => _showLaunchpad = _showTour = false);
+     _handleTabChange(0);
+     if (!ref.read(launchpadSeenProvider)) {
+@@ -220,6 +223,22 @@ class _AppShellState extends ConsumerState<AppShell> {
+     }
+   }
+ 
++  /// Shows a page the desktop asked for. The first login leads there when somebody
++  /// chose a subscription in the setup of the system: closing it puts the sign-in off.
++  Future<void> _openPage(String page) async {
++    setState(() => _showLaunchpad = _showTour = false);
++    if (!ref.read(launchpadSeenProvider)) {
++      unawaited(ref.read(launchpadSeenProvider.notifier).markSeen());
++    }
++    if (page != 'subscriptions') return;
++    await showDialog<void>(
++      context: context,
++      builder: (_) => SettingsDialog(
++        initialTab: SettingsDialog.tabOf(ModelSource.subscription),
++      ),
++    );
++  }
++
+   /// Every cold start opens a brand-new, empty chat instead of silently
+   /// resuming whatever chat — possibly still in Claude Code CLI / Codex CLI
+   /// mode — was last active. Mirrors internal/replcli's Run(), which already
+diff --git a/frontend/lib/widgets/setup_wizard_view.dart b/frontend/lib/widgets/setup_wizard_view.dart
+index 8ed2486e..c23a23d1 100644
+--- a/frontend/lib/widgets/setup_wizard_view.dart
++++ b/frontend/lib/widgets/setup_wizard_view.dart
+@@ -539,14 +539,22 @@ class _SetupWizardScreenState extends ConsumerState<_SetupWizardScreen> {
+   /// account is connected.
+   List<SetupStepId> _stepsFor(SetupSnapshot s) => [
+     for (final id in visibleSteps(s))
+-      if (_implemented.contains(id)) id,
++      if (_implemented.contains(id) && id != _asked) id,
+   ];
+ 
++  /// The page whose questions the setup of the system has already asked.
++  final SetupStepId? _asked = partOfSystem
++      ? SetupStepId.languageTheme
++      : null;
++  late final SetupStepId _first = _asked == null
++      ? SetupStepId.languageTheme
++      : SetupStepId.model;
++
+   /// Steps the user has opened.
+-  final Set<SetupStepId> _visited = {SetupStepId.languageTheme};
++  late final Set<SetupStepId> _visited = {_first};
+ 
+   /// The open step. Not a page number: pages come and go with a mail account.
+-  SetupStepId _step = SetupStepId.languageTheme;
++  late SetupStepId _step = _first;
+ 
+   /// The way to a model the person picked, see [_connectionFor].
+   String? _pickedConnection;
+diff --git a/internal/app/app.go b/internal/app/app.go
+index dcec9578..4ca16618 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -850,6 +850,7 @@ func (a *App) Startup(ctx context.Context) {
+ 	// bundled CLIProxyAPI sidecar up in the background and (re)register its
+ 	// provider with the sidecar's current port/key. Never blocks startup.
+ 	goRecover("startSubscriptions", a.startSubscriptions)
++	goRecover("leadToSignIn", a.leadToSignIn)
+ 	tools.Configurator = a
+ 	tools.Routines = routineToolAdapter{a}
+ 	tools.FileSender = fileToolAdapter{a}
+diff --git a/internal/app/first_setup.go b/internal/app/first_setup.go
+index 722e69a7..ae0128b9 100644
+--- a/internal/app/first_setup.go
++++ b/internal/app/first_setup.go
+@@ -13,20 +13,27 @@ import (
+ 	"strings"
+ 	"sync"
+ 
++	"memo/internal/cliproxy"
+ 	"memo/internal/config"
+ 	"memo/internal/llama"
+ 	"memo/internal/provider"
++	"memo/internal/signin"
+ 	"memo/internal/webserver"
+ )
+ 
+ // SetupChoice is what a person answered in the setup of an operating system that
+ // brings Memo: how Memo should think. It arrives before Memo's first start.
+ type SetupChoice struct {
+-	Mode     string `json:"mode"`     // free, key, local or later
++	Mode     string `json:"mode"`     // free, key, subscription, local, agents or later
+ 	Provider string `json:"provider"` // key: which vendor; "" = told by the key
+ 	APIKey   string `json:"api_key"`
+ 	Model    string `json:"model"`    // key: a model of the vendor; local: an id in the catalogue; "" = Memo picks one
++	Service  string `json:"service"`  // subscription: which one, an id in the catalogue
+ 	Language string `json:"language"` // tr or en; "" = that of the system
++	// Agents of other makers to have beside Memo, whatever the mode.
++	Agents []string `json:"agents"`
++	// State is what `setup login` left when the person signed in while installing.
++	State *signin.State `json:"state"`
+ }
+ 
+ // SetupResult is the answer to SetUp and CheckSetup. It never holds the key.
+@@ -37,6 +44,7 @@ type SetupResult struct {
+ 	Provider   string        `json:"provider,omitempty"`
+ 	Model      string        `json:"model,omitempty"`
+ 	KeyChecked bool          `json:"key_checked"`
++	Pending    string        `json:"pending,omitempty"` // "sign_in": after the first login
+ 	Problem    *SetupProblem `json:"problem,omitempty"`
+ }
+ 
+@@ -65,7 +73,23 @@ type SetupCatalogue struct {
+ 		KeyPrefixes []string              `json:"key_prefixes"`
+ 		Model       string                `json:"model"` // to start with, while the vendor has it
+ 	} `json:"providers"`
+-	Models []SetupModel `json:"models"`
++	Models   []SetupModel `json:"models"`
++	Services []struct {
++		ID    string `json:"id"`
++		Agent string `json:"agent"` // the maker's own program, where the subscription works in no other
++		// DuringInstall: the service can be signed in to with a second device.
++		DuringInstall bool `json:"during_install"`
++	} `json:"services"`
++	Agents []SetupAgent `json:"agents"`
++}
++
++// SetupAgent is an agent of another maker that the person can have fetched.
++type SetupAgent struct {
++	ID     string `json:"id"`
++	Name   string `json:"name"`
++	Source string `json:"source"` // the maker's own installer
++	// Command starts it in a terminal.
++	Command string `json:"command"`
+ }
+ 
+ // SetupModel is a model that can run on this computer.
+@@ -95,6 +119,9 @@ type firstSetup struct {
+ 	res      SetupResult
+ 	provider *provider.ProviderConfig
+ 	model    *chosenModel
++	service  *chosenService
++	signedIn *signin.State
++	agents   []string
+ }
+ 
+ // CheckSetup tries a choice without saving anything.
+@@ -106,10 +133,14 @@ func CheckSetup(ctx context.Context, c SetupCatalogue, choice SetupChoice) Setup
+ // a running Memo keeps its own copy of the settings and would write them back.
+ func SetUp(ctx context.Context, c SetupCatalogue, choice SetupChoice) SetupResult {
+ 	s := prepareSetup(ctx, c, choice)
+-	if !s.res.OK || s.res.Mode == "later" {
++	if !s.res.OK {
+ 		return s.res
+ 	}
+-	if err := s.save(setupLanguage(choice.Language)); err != nil {
++	err := s.saveAgents()
++	if err == nil && s.res.Mode != "later" {
++		err = s.save(setupLanguage(choice.Language))
++	}
++	if err != nil {
+ 		return SetupResult{Mode: s.res.Mode, Problem: &SetupProblem{Code: "not_saved",
+ 			TR: "Ayarlar kaydedilemedi: " + err.Error(), EN: "The settings could not be saved: " + err.Error()}}
+ 	}
+@@ -118,16 +149,23 @@ func SetUp(ctx context.Context, c SetupCatalogue, choice SetupChoice) SetupResul
+ 
+ func prepareSetup(ctx context.Context, c SetupCatalogue, choice SetupChoice) firstSetup {
+ 	s := firstSetup{res: SetupResult{OK: true, Mode: choice.Mode}}
+-	var err error
+-	switch choice.Mode {
+-	case "later":
++	err := s.prepareAgents(c, choice.Agents)
++	switch {
++	case err != nil:
++	case choice.Mode == "later":
+ 		return s
+-	case "free":
++	case choice.Mode == "free":
+ 		s.provider = &provider.ProviderConfig{Type: c.Free.Provider, Name: c.Free.Name, Model: c.Free.Model, ContextTokens: c.Free.ContextTokens}
+ 		err = s.provider.Validate()
+-	case "key":
++	case choice.Mode == "key":
+ 		err = s.prepareKey(ctx, c, choice)
+-	case "local":
++	case choice.Mode == "subscription":
++		err = s.prepareSubscription(c, choice.Service, choice.State)
++	case choice.Mode == "agents":
++		if len(s.agents) == 0 {
++			err = &SetupProblem{"agent_missing", "Memo'yu kullanacak aracı seç.", "Choose the agent that will use Memo."}
++		}
++	case choice.Mode == "local":
+ 		err = s.prepareLocal(c, choice.Model)
+ 	default:
+ 		err = &SetupProblem{"unknown_mode", "Bu seçenek tanınmadı.", "This choice is not known."}
+@@ -139,7 +177,7 @@ func prepareSetup(ctx context.Context, c SetupCatalogue, choice SetupChoice) fir
+ 		}
+ 		return s
+ 	}
+-	s.res.Configured = true
++	s.res.Configured = s.res.Mode != "agents" // Memo itself answers nothing then
+ 	if s.provider != nil {
+ 		s.res.Provider, s.res.Model = string(s.provider.Type), s.provider.Model
+ 	}
+@@ -261,6 +299,23 @@ func (s *firstSetup) save(language string) error {
+ 		// everything Memo has learned about the person does not go there by itself.
+ 		cfg.Memory.DreamEnabled = false
+ 	}
++	if s.service != nil {
++		if err := s.service.save(); err != nil {
++			return err
++		}
++		if s.signedIn != nil {
++			if err := cliproxy.New(config.DataPath("cliproxy")).AddCredential(s.signedIn.File, s.signedIn.Credential); err != nil {
++				return err
++			}
++		}
++		cfg.ActiveProvider = ""
++	}
++	if s.res.Mode == "agents" {
++		cfg.ActiveProvider, cfg.MCP.Enabled = "", true
++		if err := noteAgentsOnly(); err != nil {
++			return err
++		}
++	}
+ 	if s.model != nil {
+ 		if err := s.model.save(); err != nil {
+ 			return err
+@@ -280,6 +335,9 @@ func (s *firstSetup) save(language string) error {
+ 	return config.Save(cfg)
+ }
+ 
++// SystemLanguage is tr or en, "" when the system does not say.
++func SystemLanguage() string { return setupLanguage("") }
++
+ // setupLanguage is the language Memo starts in: the one asked for, or the
+ // system's.
+ func setupLanguage(asked string) string {
+@@ -336,6 +394,15 @@ func SetupStatus(c SetupCatalogue) SetupResult {
+ 	case len(enabled) > 0:
+ 		return res.with(c, enabled[0])
+ 	default:
++		if chosen, ok := readChosenService(); ok {
++			if !hasCredential(chosen.Service) {
++				res.Pending = pendingSignIn
++			}
++			return res.subscription(chosen.Service)
++		}
++		if isRegularFile(agentsOnlyFile()) {
++			res.Mode = "agents"
++		}
+ 		res.Configured = false
+ 	}
+ 	return res
+@@ -344,6 +411,9 @@ func SetupStatus(c SetupCatalogue) SetupResult {
+ // with fills in the provider that answers.
+ func (r SetupResult) with(c SetupCatalogue, p provider.ProviderConfig) SetupResult {
+ 	r.Mode, r.Provider, r.Model = "key", string(p.Type), p.Model
++	if service := serviceOf(p); service != "" {
++		return r.subscription(service)
++	}
+ 	if p.Type == c.Free.Provider && p.Model == c.Free.Model && p.APIKey == "" {
+ 		r.Mode = "free"
+ 	}
+diff --git a/internal/app/first_subscription.go b/internal/app/first_subscription.go
+new file mode 100644
+index 00000000..6f193836
+--- /dev/null
++++ b/internal/app/first_subscription.go
+@@ -0,0 +1,174 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"cmp"
++	"encoding/json"
++	"os"
++	"path/filepath"
++	"slices"
++
++	"memo/internal/bysystem"
++	"memo/internal/cliproxy"
++	"memo/internal/config"
++	"memo/internal/fileutil"
++	"memo/internal/logx"
++	"memo/internal/provider"
++	"memo/internal/signin"
++)
++
++// A person who chose a subscription in the setup of the system could not sign in
++// there: no browser runs while a system is installed. What they chose waits in a
++// file, and the first Memo that starts leads them to the page for it, once.
++
++// pendingSignIn is SetupResult.Pending while nobody has signed in yet.
++const pendingSignIn = "sign_in"
++
++type chosenService struct {
++	Service string `json:"service"`
++	// Shown is set when the page was opened. Closing it puts the sign-in off; from
++	// then on it waits in the settings and nothing opens by itself.
++	Shown bool `json:"shown"`
++}
++
++func chosenServiceFile() string { return filepath.Join(config.ConfigDir(), "sign-in.json") }
++
++func readChosenService() (c chosenService, ok bool) {
++	raw, err := os.ReadFile(chosenServiceFile())
++	return c, err == nil && json.Unmarshal(raw, &c) == nil && c.Service != ""
++}
++
++func (c chosenService) save() error {
++	raw, err := json.Marshal(c)
++	if err != nil {
++		return err
++	}
++	return fileutil.AtomicWrite(chosenServiceFile(), raw, 0o600)
++}
++
++func (s *firstSetup) prepareSubscription(c SetupCatalogue, id string, state *signin.State) error {
++	if id == "" {
++		return &SetupProblem{"service_missing", "Aboneliğinin hangi hizmette olduğunu seç.", "Choose the service your subscription is with."}
++	}
++	for _, service := range c.Services {
++		if service.ID != id {
++			continue
++		}
++		s.service = &chosenService{Service: id}
++		s.res.Provider, s.res.Pending = id, pendingSignIn
++		if state != nil {
++			// One that cannot be used is no reason to lose the choice: the page
++			// comes after the first login then.
++			if state.Check(id) == nil && service.DuringInstall {
++				s.signedIn, s.res.Pending = state, ""
++				s.service.Shown = true
++			}
++		}
++		if service.Agent != "" {
++			s.agents = append(s.agents, service.Agent) // the program that the sign-in happens in
++		}
++		return nil
++	}
++	return &SetupProblem{"unknown_service", "Bu hizmet listede yok.", "This service is not in the list."}
++}
++
++// prepareAgents checks the agents of other makers that the person wants beside Memo.
++func (s *firstSetup) prepareAgents(c SetupCatalogue, wanted []string) error {
++	for _, id := range wanted {
++		if !slices.ContainsFunc(c.Agents, func(a SetupAgent) bool { return a.ID == id }) {
++			return &SetupProblem{"unknown_agent", "Bu araç listede yok.", "This agent is not in the list."}
++		}
++	}
++	s.agents = append(s.agents, wanted...)
++	return nil
++}
++
++// AgentsToFetchPath is the list of agents that are still to be fetched, as the
++// person, after the first login (`memo mcp follow`).
++func AgentsToFetchPath() string { return filepath.Join(config.ConfigDir(), "agents-to-fetch.json") }
++
++func (s *firstSetup) saveAgents() error {
++	if len(s.agents) == 0 {
++		return nil
++	}
++	if err := os.MkdirAll(config.ConfigDir(), 0o700); err != nil {
++		return err
++	}
++	slices.Sort(s.agents)
++	raw, err := json.Marshal(slices.Compact(s.agents))
++	if err != nil {
++		return err
++	}
++	return fileutil.AtomicWrite(AgentsToFetchPath(), raw, 0o600)
++}
++
++// subscriptionStatus fills in a subscription that is used, or that waits for the
++// sign-in.
++func (r SetupResult) subscription(service string) SetupResult {
++	r.Configured, r.Mode, r.Provider = true, "subscription", service
++	return r
++}
++
++// agentsOnlyFile is there when Memo is wanted only for the agents of others. A model
++// that is set up later counts more than the file.
++func agentsOnlyFile() string { return filepath.Join(config.ConfigDir(), "agents-only") }
++
++func noteAgentsOnly() error { return fileutil.AtomicWrite(agentsOnlyFile(), nil, 0o600) }
++
++func hasCredential(service string) bool {
++	return slices.ContainsFunc(cliproxy.New(config.DataPath("cliproxy")).Accounts(), func(a cliproxy.Account) bool { return a.Provider == service })
++}
++
++// serviceOf is the service of the setup's list behind a provider, "" when the
++// provider is no subscription.
++func serviceOf(p provider.ProviderConfig) string {
++	switch {
++	case isSubsMarker(p):
++		if c, ok := readChosenService(); ok && c.Service != cliproxy.ProviderClaude {
++			return c.Service
++		}
++		return cliproxy.ProviderCodex
++	case p.Type == provider.ProviderClaudeCodeCLI:
++		return cliproxy.ProviderClaude
++	}
++	return ""
++}
++
++var openSignInPage = func() error { return bysystem.OpenWindow("", "--page", "subscriptions") }
++
++// leadToSignIn opens the sign-in page for a person who chose a subscription and has
++// not seen the page yet.
++func (a *App) leadToSignIn() {
++	if claudeCodeOnly() && a.claudeCode.account(a.lifecycle()).SignedIn {
++		if c, ok := readChosenService(); ok && c.Service == cliproxy.ProviderClaude {
++			a.useClaudeCode()
++		}
++	}
++	c, ok := readChosenService()
++	if !ok || c.Shown || !bysystem.Installed() || a.signedIn(c.Service) {
++		return
++	}
++	// Noted first: a page that opens at every login would be worse than one that
++	// never opens, because it can still be found in the settings.
++	c.Shown = true
++	if err := c.save(); err != nil {
++		logx.Printf("subs: %v", err)
++		return
++	}
++	if err := openSignInPage(); err != nil {
++		logx.Printf("subs: could not open the sign-in page: %v", err)
++	}
++}
++
++func (a *App) signedIn(service string) bool {
++	if service == cliproxy.ProviderClaude {
++		return a.claudeCode.account(a.lifecycle()).SignedIn
++	}
++	for _, ac := range a.subsManager().Accounts() {
++		if cmp.Or(ac.Provider, service) == service {
++			return true
++		}
++	}
++	return false
++}
+diff --git a/internal/bysystem/service.go b/internal/bysystem/service.go
+index 16469d03..e042b73e 100644
+--- a/internal/bysystem/service.go
++++ b/internal/bysystem/service.go
+@@ -114,8 +114,9 @@ const Service = "memo.service"
+ const Window = "com.memo.memo_flutter"
+ 
+ // OpenWindow shows the window. It becomes a program of its own like any other the
+-// person starts, so it stays when the service ends. token brings it to the front.
+-func OpenWindow(token string) error {
++// person starts, so it stays when the service ends. token brings it to the front, and
++// what says which part of it to show, in the words of `memo gui`.
++func OpenWindow(token string, what ...string) error {
+ 	exe, err := os.Executable()
+ 	if err != nil {
+ 		return err
+@@ -127,7 +128,8 @@ func OpenWindow(token string) error {
+ 	}
+ 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+ 	defer cancel()
+-	out, err := exec.CommandContext(ctx, "systemd-run", append(args, "--", exe, "gui")...).CombinedOutput()
++	args = append(append(args, "--", exe, "gui"), what...)
++	out, err := exec.CommandContext(ctx, "systemd-run", args...).CombinedOutput()
+ 	if err != nil {
+ 		return fmt.Errorf("systemd-run: %w %s", err, strings.TrimSpace(string(out)))
+ 	}

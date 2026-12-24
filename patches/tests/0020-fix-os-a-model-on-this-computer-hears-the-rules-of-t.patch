@@ -1,0 +1,141 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 08:11:51 +0300
+Subject: [PATCH] fix(os): a model on this computer hears the rules of the
+ system too
+
+The system prompt of a turn on Memo's own engine becomes a part of its first
+message. The rules for the turn were added to the system message only, so the
+engine never got them: the model asked for permission in the chat and explained
+what to type instead of calling the tool. They are now a part of that prompt from
+the start, where the space they take is counted. The WhatsApp assistant, which
+has rules and tools of its own, and turns without tools stay as they were.
+
+The rules now say it the other way round: call the tool, the approval follows.
+---
+ internal/app/local_model_test.go           | 67 ++++++++++++++++++++++
+ internal/app/testdata/llama-server/main.go | 12 +++-
+ 2 files changed, 78 insertions(+), 1 deletion(-)
+
+diff --git a/internal/app/local_model_test.go b/internal/app/local_model_test.go
+index 6e3b142d..5fcfaa46 100644
+--- a/internal/app/local_model_test.go
++++ b/internal/app/local_model_test.go
+@@ -18,6 +18,14 @@ import (
+ 	"memo/internal/provider"
+ )
+ 
++import (
++	"fmt"
++
++	"memo/internal/agent"
++	"memo/internal/identity"
++	"memo/internal/sessions"
++)
++
+ // newLocalModelApp is an App with a real child process in place of llama-server
+ // (testdata/llama-server) and an empty models folder.
+ func newLocalModelApp(t *testing.T) (a *App, modelsDir string) {
+@@ -372,6 +380,65 @@ func TestLocalModel_EffortReachesATurnWithTools(t *testing.T) {
+ 	}
+ }
+ 
++// A model on this computer hears the rules of the system as well. Its system prompt
++// is a part of the first message, and there the rules got lost: it asked for
++// permission in the chat instead of calling the tool.
++func TestLocalModel_OnHale_HearsTheRulesOfTheSystem(t *testing.T) {
++	const rules, coding = "This computer runs Hale", "Kodlama Ajanı"
++	for name, ctxSize := range map[string]int{"small window": 8192, "large window": 16384} {
++		t.Run(name, func(t *testing.T) {
++			t.Setenv("KORTEKS_OS_MODE", "1")
++			a, dir := newLocalModelApp(t)
++			sm, err := sessions.NewManager(t.TempDir())
++			if err != nil {
++				t.Fatal(err)
++			}
++			a.sessions, a.agentExecutor = sm, agent.NewExecutor(t.TempDir(), nil, nil, nil)
++			a.webSearchExecutor, a.events = agent.NewWebSearchExecutor(a.agentExecutor), &eventRing{}
++			drainBackground(t, a)
++			a.identity = identity.New("", "Memo", "casual", "", false)
++			model := addModel(t, dir, "chat.gguf")
++			if err := a.StartLocalModel(model, ctxSize, 0, -1); err != nil {
++				t.Fatal(err)
++			}
++			if err := a.SetAgentEnabled(true); err != nil {
++				t.Fatal(err)
++			}
++			for _, question := range []string{"Bluetooth hizmetini yeniden başlat", "Şimdi de sesi aç"} {
++				a.SendMessage(question)
++			}
++			raw, err := os.ReadFile(model + ".requests")
++			if err != nil {
++				t.Fatal(err)
++			}
++			asked := 0
++			for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
++				if !strings.Contains(line, `"tools"`) {
++					continue // a title for the chat
++				}
++				asked++
++				if n := strings.Count(line, rules); n != 1 || strings.Contains(line, coding) {
++					t.Errorf("request %d holds the rules of the system %d times, want once and not the general ones: %.300s", asked, n, line)
++				}
++			}
++			if asked < 2 {
++				t.Errorf("the engine was asked %d times with tools, want 2", asked)
++			}
++
++			chat := sm.GetActiveID()
++			if msgs := a.buildMessagesForSession(context.WithValue(t.Context(), ownRulesKey{}, true), chat, "Merhaba", nil, nil); strings.Contains(fmt.Sprint(msgs), rules) {
++				t.Error("the WhatsApp assistant has rules of its own")
++			}
++			if err := a.SetAgentEnabled(false); err != nil {
++				t.Fatal(err)
++			}
++			if msgs := a.buildMessagesForSession(t.Context(), chat, "Merhaba", nil, nil); strings.Contains(fmt.Sprint(msgs), rules) {
++				t.Error("rules for tools although there are none")
++			}
++		})
++	}
++}
++
+ func TestAutoStartLocalModel(t *testing.T) {
+ 	a, dir := newLocalModelApp(t)
+ 	chat := addModel(t, dir, "chat.gguf")
+diff --git a/internal/app/testdata/llama-server/main.go b/internal/app/testdata/llama-server/main.go
+index dacccc37..95c35982 100644
+--- a/internal/app/testdata/llama-server/main.go
++++ b/internal/app/testdata/llama-server/main.go
+@@ -4,6 +4,9 @@
+ //	*damaged*  prints llama.cpp's complaint about a cut-off file and exits
+ //	*slow*     is not ready until <model>.ready exists
+ //	anything else is ready at once
++//
++// It writes its starts to <model>.starts and the questions it is asked to
++// <model>.requests, one a line.
+ package main
+ 
+ import (
+@@ -15,6 +18,8 @@ import (
+ 	"strings"
+ )
+ 
++import "io"
++
+ func main() {
+ 	port, model := "", ""
+ 	for i, arg := range os.Args {
+@@ -56,7 +61,12 @@ func main() {
+ 		var req struct {
+ 			Stream bool `json:"stream"`
+ 		}
+-		_ = json.NewDecoder(r.Body).Decode(&req)
++		raw, _ := io.ReadAll(r.Body)
++		_ = json.Unmarshal(raw, &req)
++		if f, err := os.OpenFile(model+".requests", os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600); err == nil {
++			_, _ = f.Write(append(raw, '\n'))
++			f.Close()
++		}
+ 		text, _ := json.Marshal("answer from " + name)
+ 		if !req.Stream {
+ 			fmt.Fprintf(w, `{"choices":[{"message":{"role":"assistant","content":%s},"finish_reason":"stop"}]}`, text)

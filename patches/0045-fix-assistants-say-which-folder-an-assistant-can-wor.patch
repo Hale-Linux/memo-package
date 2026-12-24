@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 16:02:04 +0300
+Subject: [PATCH] fix(assistants): say which folder an assistant can work in
+
+---
+ internal/app/cli_stream.go | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/internal/app/cli_stream.go b/internal/app/cli_stream.go
+index 0acff3ed..46765acd 100644
+--- a/internal/app/cli_stream.go
++++ b/internal/app/cli_stream.go
+@@ -16,6 +16,8 @@ import (
+ )
+ 
+ import (
++	"errors"
++
+ 	"memo/internal/agent"
+ 	"memo/internal/confine"
+ )
+@@ -346,6 +348,10 @@ func (a *App) sendCLITurn(ctx context.Context, chatID, userMsg string, file *cli
+ 
+ 		ch, err := p.ChatCompletionStream(cliCtx, req)
+ 		if err != nil {
++			if errors.Is(err, confine.ErrFolder) {
++				err = errors.New(a.t("Bu yardımcı bu klasörde çalışamaz. Ev klasörünün içinde, tek bir işe ait bir klasör seç.",
++					"This assistant cannot work in this folder. Choose a folder inside your home folder that belongs to one piece of work."))
++			}
+ 			errMsg := "⚠️ " + err.Error()
+ 			sm.AddMessageToSession(chatID, "assistant", errMsg, "", "")
+ 			send(api.StreamChunk{Error: errMsg, Done: true})

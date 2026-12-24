@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 13:53:01 +0300
+Subject: [PATCH] feat(os): a person's own design by talking or from a picture
+
+What a model needs to know for it is long, so it is loaded only when it is
+needed. Some parts can be restyled and never removed, and the whole design is only
+reset after a yes in a message that follows the question.
+---
+ internal/agent/tools_os_design_test.go | 148 +++++++++++++++++++++++++
+ 1 file changed, 148 insertions(+)
+ create mode 100644 internal/agent/tools_os_design_test.go
+
+diff --git a/internal/agent/tools_os_design_test.go b/internal/agent/tools_os_design_test.go
+new file mode 100644
+index 00000000..e499fbc0
+--- /dev/null
++++ b/internal/agent/tools_os_design_test.go
+@@ -0,0 +1,148 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package agent
++
++import (
++	"context"
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"memo/internal/agent/tools"
++	"memo/internal/osbridge"
++)
++
++type noDirs struct{}
++
++func (noDirs) SetWorkingDir(string, string) error { return nil }
++
++func pretendHaleDesign(t *testing.T, script string) {
++	t.Helper()
++	dir := t.TempDir()
++	if err := os.WriteFile(filepath.Join(dir, "hale-design"), []byte("#!/bin/sh\n"+script), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	t.Setenv("PATH", dir)
++}
++
++func TestDesign_ArgumentsReachTheService(t *testing.T) {
++	reg, f := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK})
++	ctx := WithAskedFor(context.Background(), "çizgiyi üste al")
++	for _, c := range []struct{ in, key, want string }{
++		{`{"action":"design_apply","design":{"strip":{"position":"top"},"icons":null}}`, "design", `{"icons":null,"strip":{"position":"top"}}`},
++		{`{"action":"design_apply","design":"{ \"look\": \"night\" }"}`, "design", `{"look":"night"}`},
++		{`{"action":"design_reset","fields":["strip","colors.night"]}`, "fields", "strip colors.night"},
++	} {
++		callOSTool(t, reg, ctx, "sys_kde_control", c.in)
++		got := f.got[len(f.got)-1]
++		args, _ := got["args"].(map[string]any)
++		if args[c.key] != c.want || got["reason"] != "çizgiyi üste al" {
++			t.Errorf("%s: asked %v", c.in, got)
++		}
++	}
++	for _, bad := range []string{`{"action":"design_apply","design":"top"}`, `{"action":"design_apply","design":{}}`, `{"action":"design_apply","design":[1]}`,
++		`{"action":"design_reset","fields":[{"a":1}]}`, `{"action":"design_apply","design":{"name":"` + strings.Repeat("a", maxDesign) + `"}}`} {
++		before := len(f.got)
++		if _, err := reg.Execute(ctx, "sys_kde_control", json.RawMessage(bad), t.TempDir(), nil); err == nil || len(f.got) != before {
++			t.Errorf("%.60s was accepted (%v)", bad, err)
++		}
++	}
++}
++
++func TestDesign_HelpBringsGuideAndSchema(t *testing.T) {
++	reg, f := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK})
++	pretendHaleDesign(t, `[ "$1" = schema ] && echo '{"strip":{"position":["bottom","top"]}}'`)
++	help := func() (string, error) {
++		return reg.Execute(context.Background(), "sys_kde_control", json.RawMessage(`{"action":"design_help"}`), t.TempDir(), nil)
++	}
++	out, err := help()
++	if err != nil || len(f.got) != 0 {
++		t.Fatalf("%v, asked %v", err, f.got)
++	}
++	for _, want := range []string{`"position":["bottom","top"]`, "design_palette", "cannot see", "at most one question", "geri al", "never removed", "by editing files", "wait for a clear yes", "can be taken back too"} {
++		if !strings.Contains(out, want) {
++			t.Errorf("the help does not say %q", want)
++		}
++	}
++	for _, broken := range []string{"exit 1", "echo no json"} {
++		pretendHaleDesign(t, broken)
++		if out, err := help(); err == nil {
++			t.Errorf("%s: %s", broken, out)
++		}
++	}
++}
++
++// Memo has to know before it does anything that some parts stay, also as the helper
++// of another agent.
++func TestDesign_ProtectedPartsAreInTheDescription(t *testing.T) {
++	reg, _ := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK})
++	def, _ := reg.Get("sys_kde_control")
++	for _, want := range []string{"never removed", "the way to you", "the strip", "the way back to the default", "one friendly sentence", "compact, quieter, on top or floating", "Never get around this with a command"} {
++		if !strings.Contains(def.Description, want) {
++			t.Errorf("the description does not say %q", want)
++		}
++	}
++}
++
++func TestDesign_PaletteReadsTheAttachedPicture(t *testing.T) {
++	reg, f := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK})
++	cleaned := 0
++	find := func(chatID string, n int) (string, func(), error) {
++		if chatID != "chat-1" || n > 2 {
++			return "", nil, errors.New("no such picture")
++		}
++		return "/run/user/1000/memo/picture.png", func() { cleaned++ }, nil
++	}
++	AttachedPicture.Store(&find)
++	t.Cleanup(func() { AttachedPicture.Store(nil) })
++	ctx := tools.WithWorkingDirSetter(context.Background(), noDirs{}, "chat-1")
++	callOSTool(t, reg, ctx, "sys_kde_control", `{"action":"design_palette","picture":2}`)
++	args, _ := f.got[0]["args"].(map[string]any)
++	if args["file"] != "/run/user/1000/memo/picture.png" || args["picture"] != nil || cleaned != 1 {
++		t.Errorf("args %v, cleaned %d", args, cleaned)
++	}
++	callOSTool(t, reg, ctx, "sys_kde_control", `{"action":"design_palette","file":"/home/deniz/a.png"}`)
++	if args, _ := f.got[1]["args"].(map[string]any); args["file"] != "/home/deniz/a.png" {
++		t.Errorf("a named file: %v", args)
++	}
++	for _, bad := range []string{`{"action":"design_palette","picture":3}`, `{"action":"design_palette","picture":"x"}`} {
++		if _, err := reg.Execute(ctx, "sys_kde_control", json.RawMessage(bad), t.TempDir(), nil); err == nil {
++			t.Errorf("%s was accepted", bad)
++		}
++	}
++	if _, err := reg.Execute(context.Background(), "sys_kde_control", json.RawMessage(`{"action":"design_palette"}`), t.TempDir(), nil); !errors.Is(err, errNoPicture) || len(f.got) != 2 {
++		t.Errorf("without a chat: %v", err)
++	}
++}
++
++// Everything the person made would be gone: the yes has to come from them, in a
++// message after the question.
++func TestDesign_ResetOfEverythingWaitsForAYes(t *testing.T) {
++	reg, f := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK, UndoAvailable: true})
++	turn := func(said string) context.Context {
++		return WithAskedFor(tools.WithWorkingDirSetter(context.Background(), noDirs{}, "chat-1"), said)
++	}
++	first := turn("tasarımı sıfırla")
++	for _, args := range []string{`{"action":"design_reset","confirmed":true}`, `{"action":"design_reset"}`, `{"action":"design_reset","confirmed":true}`, `{"action":"design_reset","fields":[]}`} {
++		if res := callOSTool(t, reg, first, "sys_kde_control", args); res["status"] != "needs_yes" || len(f.got) != 0 {
++			t.Fatalf("%s: %v, asked %v", args, res, f.got)
++		}
++	}
++	callOSTool(t, reg, first, "sys_kde_control", `{"action":"design_reset","fields":["strip"]}`)
++	callOSTool(t, reg, first, "sys_kde_control", `{"action":"design_undo"}`)
++	if len(f.got) != 2 {
++		t.Fatalf("one field and the last change need no question: %v", f.got)
++	}
++	if res := callOSTool(t, reg, turn("evet"), "sys_kde_control", `{"action":"design_reset","confirmed":true}`); res["status"] != "ok" || len(f.got) != 3 {
++		t.Fatalf("after the yes: %v", res)
++	}
++	if args, _ := f.got[2]["args"].(map[string]any); len(args) != 1 || args["confirmed"] != "yes" {
++		t.Errorf("the service was sent %v", args)
++	}
++	if res := callOSTool(t, reg, turn("bir daha sıfırla"), "sys_kde_control", `{"action":"design_reset"}`); res["status"] != "needs_yes" {
++		t.Errorf("a yes counts once: %v", res)
++	}
++}

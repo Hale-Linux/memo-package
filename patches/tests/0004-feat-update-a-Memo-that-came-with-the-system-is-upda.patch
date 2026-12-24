@@ -1,0 +1,216 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:18:08 +0300
+Subject: [PATCH] feat(update): a Memo that came with the system is updated
+ with the system
+
+An operating system or a distribution that ships Memo puts an empty file
+named updated-by-system beside the program. Memo then
+
+- asks nobody for a newer version and says who updates it, in the window,
+  in the terminal and in `memo update`; engines that Memo downloaded for
+  the person are still checked and offered;
+- refuses to remove or reinstall the program or the `memo` command, which
+  belong to the system;
+- shows no tray icon, mascot or uninstall section, and lets the window
+  close: the backend is a service of the system there and goes on without
+  its window.
+---
+ .../test/widgets/settings_search_test.dart    | 12 +++
+ .../test/widgets/update_check_card_test.dart  |  9 ++
+ internal/app/update_system_test.go            | 98 +++++++++++++++++++
+ internal/updater/system_test.go               | 30 ++++++
+ 4 files changed, 149 insertions(+)
+ create mode 100644 internal/app/update_system_test.go
+ create mode 100644 internal/updater/system_test.go
+
+diff --git a/frontend/test/widgets/settings_search_test.dart b/frontend/test/widgets/settings_search_test.dart
+index d3489c56..c9157248 100644
+--- a/frontend/test/widgets/settings_search_test.dart
++++ b/frontend/test/widgets/settings_search_test.dart
+@@ -2,6 +2,8 @@ import 'package:flutter_test/flutter_test.dart';
+ import 'package:memo_flutter/core/l10n.dart';
+ import 'package:memo_flutter/widgets/settings/settings_search.dart';
+ 
++import 'package:memo_flutter/core/system_install.dart';
++
+ SettingsHit? _search(int tab, String titleKey, String query) => searchSettingsTab(
+       tab: tab,
+       title: L10n.t(titleKey),
+@@ -52,6 +54,16 @@ void main() {
+     }
+   });
+ 
++  test('a Memo of the system has no tray, mascot or uninstalling', () {
++    addTearDown(() => debugPartOfSystem = null);
++    expect(partOfSystem, isFalse);
++    expect(generalSectionAvailable(GeneralSection.desktop), isTrue);
++    debugPartOfSystem = true;
++    expect(generalSectionAvailable(GeneralSection.desktop), isFalse);
++    expect(generalSectionAvailable(GeneralSection.cli), isFalse);
++    expect(generalSectionAvailable(GeneralSection.basics), isTrue);
++  });
++
+   test('a hit says why, unless the name of the page says it already', () {
+     L10n.setLocale(MemoLocale.tr);
+     expect(_search(3, 'memory', 'bellek')!.reason, isNotNull);
+diff --git a/frontend/test/widgets/update_check_card_test.dart b/frontend/test/widgets/update_check_card_test.dart
+index 26cfd164..9509c59b 100644
+--- a/frontend/test/widgets/update_check_card_test.dart
++++ b/frontend/test/widgets/update_check_card_test.dart
+@@ -65,6 +65,15 @@ void main() {
+     return backend;
+   }
+ 
++  testWidgets('a Memo of the system says who updates it and asks nobody',
++      (tester) async {
++    final backend = await pump(tester,
++        atStart: const AppUpdateInfo(current: 'V5.3.0', latest: 'V5.3.0', mode: 'system'));
++    expect(find.text(L10n.t('about_update_by_system')), findsOneWidget);
++    expect(find.text(L10n.t('about_update_check')), findsNothing);
++    expect(backend.requests, isEmpty);
++  });
++
+   testWidgets('says that Memo is up to date, and asks the server afresh',
+       (tester) async {
+     final backend = await pump(tester);
+diff --git a/internal/app/update_system_test.go b/internal/app/update_system_test.go
+new file mode 100644
+index 00000000..df68bcde
+--- /dev/null
++++ b/internal/app/update_system_test.go
+@@ -0,0 +1,98 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"context"
++	"errors"
++	"os"
++	"path/filepath"
++	"testing"
++
++	"memo/internal/updater"
++)
++
++func systemFacts() *installFacts {
++	f := facts("linux", "amd64", "/usr/lib/memo/memo-backend", nil,
++		"/usr/lib/memo/memo-backend", "/usr/lib/memo/run_memo.sh", "/usr/lib/memo/"+updater.SystemMarker)
++	return &f
++}
++
++func TestClassifyInstall_TheSystemComesFirst(t *testing.T) {
++	if mode, dir, launcher := classifyInstall(*systemFacts()); mode != updater.ModeSystem || dir != "" || launcher != "" {
++		t.Errorf("got (%s, %q, %q)", mode, dir, launcher)
++	}
++	arm := *systemFacts()
++	arm.GOARCH = "arm64" // no published build, but the marker still decides
++	if mode, _, _ := classifyInstall(arm); mode != updater.ModeSystem {
++		t.Errorf("arm64: %s", mode)
++	}
++}
++
++func TestCheckForUpdate_TheSystemUpdatesMemo(t *testing.T) {
++	cleanOverride(t)
++	t.Chdir(t.TempDir())
++	t.Setenv("PATH", t.TempDir()) // no engine of the computer either
++	t.Setenv("HOME", t.TempDir())
++	s := newSite(t)
++	s.beacon("V9.9.9", map[string]any{"required_update": true, "components": map[string]string{"llama": "b99999"}})
++	a := updApp(t, s, "V5.3.0", systemFacts())
++
++	info, err := a.CheckForUpdate(context.Background(), true)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if info.Available || info.Required || info.Mode != updater.ModeSystem || info.Latest != "V5.3.0" || info.DownloadURL != "" || info.Error != "" {
++		t.Errorf("info = %+v", info)
++	}
++	if v, err := a.CheckLatestVersion(); v != "" || err != nil {
++		t.Errorf("CheckLatestVersion = %q, %v", v, err)
++	}
++	if n := s.hits.Load(); n != 0 {
++		t.Errorf("%d requests left the computer, want none", n)
++	}
++	if err := a.runAppUpdate(context.Background()); err == nil {
++		t.Error("an update was started")
++	}
++}
++
++func TestCheckForUpdate_EnginesMemoFetchedStayItsJob(t *testing.T) {
++	cleanOverride(t)
++	engineTree(t, "b9441")
++	s := newSite(t)
++	s.beacon("V9.9.9", map[string]any{"components": map[string]string{"llama": "b11456"}})
++	s.componentManifest("llama", "b11456", "5.3.0", llamaFile("https://data.memocpp.com/x.tar.gz"))
++	a := compApp(t, s, "V5.3.0")
++	a.update.facts = systemFacts()
++
++	info, _ := a.CheckForUpdate(context.Background(), true)
++	if info.Available || info.Latest != "V5.3.0" {
++		t.Errorf("Memo itself was offered: %+v", info)
++	}
++	if c := findComp(info, "llama"); c == nil || !c.Available || c.Latest != "b11456" {
++		t.Errorf("llama = %+v", c)
++	}
++}
++
++func TestTheProgramOfTheSystemIsLeftAlone(t *testing.T) {
++	home := t.TempDir()
++	t.Setenv("HOME", home)
++	mine := filepath.Join(home, ".memo", "bin", "memo")
++	writeTestFile(t, mine, "x")
++	a := &App{}
++	a.update.facts = systemFacts()
++
++	_, uninstall := a.UninstallMemo(false)
++	for name, err := range map[string]error{"reinstall": a.ReinstallCLI(), "remove": a.RemoveCLI(), "uninstall": uninstall} {
++		var worded *WordedError
++		if !errors.As(err, &worded) || worded.ErrorCode() != "updated_by_system" {
++			t.Errorf("%s: %v", name, err)
++		}
++	}
++	if _, err := os.Stat(mine); err != nil {
++		t.Errorf("something was removed: %v", err)
++	}
++	if _, err := os.Stat(filepath.Join(home, ".local")); err == nil {
++		t.Error("a second memo command was written")
++	}
++}
+diff --git a/internal/updater/system_test.go b/internal/updater/system_test.go
+new file mode 100644
+index 00000000..b3f56177
+--- /dev/null
++++ b/internal/updater/system_test.go
+@@ -0,0 +1,30 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package updater
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++)
++
++func TestBySystem(t *testing.T) {
++	exe, err := os.Executable() // the test binary, in a folder of its own
++	if err != nil {
++		t.Skip(err)
++	}
++	if real, err := filepath.EvalSymlinks(exe); err == nil {
++		exe = real
++	}
++	if BySystem() {
++		t.Fatal("no marker, yet the system is said to update Memo")
++	}
++	marker := filepath.Join(filepath.Dir(exe), SystemMarker)
++	if err := os.WriteFile(marker, nil, 0o644); err != nil {
++		t.Skip(err)
++	}
++	defer os.Remove(marker)
++	if !BySystem() {
++		t.Error("the marker beside the program was not seen")
++	}
++}

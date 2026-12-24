@@ -1,0 +1,400 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 14:11:20 +0300
+Subject: [PATCH] feat(engine): fetch the engine by itself, or before the first
+ start
+
+A Memo of an operating system comes without an engine for models on this
+computer, and nobody told the person where to get one. Now it is fetched in
+the background, signed and going on where it stopped: at once when a model on
+this computer was chosen, otherwise later, not over a metered connection and
+not onto a nearly full disk. The installer can fetch it with setup engine for
+everybody who uses the computer.
+
+Whoever follows the activity also hears now that a chat was deleted or got
+another name.
+---
+ internal/app/activity_test.go            |  35 +++++
+ internal/app/bring_engine_test.go        |  99 +++++++++++++
+ internal/app/engine_install_test.go      |   2 +-
+ internal/enginesetup/enginesetup_test.go | 181 +++++++++++++++++++++++
+ internal/netcost/netcost_test.go         |  20 +++
+ 5 files changed, 336 insertions(+), 1 deletion(-)
+ create mode 100644 internal/app/bring_engine_test.go
+ create mode 100644 internal/enginesetup/enginesetup_test.go
+ create mode 100644 internal/netcost/netcost_test.go
+
+diff --git a/internal/app/activity_test.go b/internal/app/activity_test.go
+index cf22112c..a6d3d615 100644
+--- a/internal/app/activity_test.go
++++ b/internal/app/activity_test.go
+@@ -304,3 +304,38 @@ func TestWatchActivity_WakesOnChange(t *testing.T) {
+ 		t.Fatal("a change went unnoticed")
+ 	}
+ }
++
++// Who shows a list of the chats hears that one was deleted or renamed, also while
++// nothing else goes on.
++func TestActivity_SaysThatTheChatsChanged(t *testing.T) {
++	a := resetActivity(t)
++	_, sm, id := chatAppOn(t, "http://127.0.0.1:1")
++	a.sessions = sm
++	before, changed := a.WatchActivity()
++	if err := a.RenameChat(id, "Plans"); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-changed:
++	default:
++		t.Fatal("nobody was told of the new name")
++	}
++	renamed, changed := a.WatchActivity()
++	if renamed.Chats == before.Chats || renamed.State != before.State {
++		t.Errorf("%+v after %+v", renamed, before)
++	}
++	if err := a.DeleteChat(id); err != nil {
++		t.Fatal(err)
++	}
++	select {
++	case <-changed:
++	default:
++		t.Fatal("nobody was told that it is gone")
++	}
++	if gone, _ := a.WatchActivity(); gone.Chats == renamed.Chats {
++		t.Errorf("%+v", gone)
++	}
++	if a.DeleteChat("nobody") == nil {
++		t.Error("deleted a chat that is not there")
++	}
++}
+diff --git a/internal/app/bring_engine_test.go b/internal/app/bring_engine_test.go
+new file mode 100644
+index 00000000..56684cc7
+--- /dev/null
++++ b/internal/app/bring_engine_test.go
+@@ -0,0 +1,99 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"context"
++	"errors"
++	"runtime"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"memo/internal/components"
++	"memo/internal/config"
++)
++
++// systemEngine is an App of a system without an engine, with short waits.
++func systemEngine(t *testing.T, s *site) (a *App, metered *atomic.Bool) {
++	t.Helper()
++	if runtime.GOOS != "linux" || runtime.GOARCH != "amd64" {
++		t.Skip("the engine of the test is a shell script, published for amd64")
++	}
++	a = newEngineApp(t, s)
++	if a.CheckLlamaInstallation() {
++		t.Skip("this computer has a llama-server of its own")
++	}
++	metered = &atomic.Bool{}
++	delay, again, bySystem, asks, free := engineDelay, engineLookAgain, engineBySystem, engineMetered, engineFree
++	t.Cleanup(func() {
++		engineDelay, engineLookAgain, engineBySystem, engineMetered, engineFree = delay, again, bySystem, asks, free
++	})
++	engineDelay, engineLookAgain = 20*time.Millisecond, 20*time.Millisecond
++	engineBySystem = func() bool { return true }
++	engineMetered = func(context.Context) bool { return metered.Load() }
++	engineFree = func() (uint64, error) { return 1 << 40, nil }
++	ctx, cancel := context.WithCancel(context.Background())
++	t.Cleanup(cancel)
++	a.lifecycleCtx = ctx
++	return a, metered
++}
++
++func TestBringEngine_WaitsForACheapConnection(t *testing.T) {
++	s := newSite(t)
++	publishLlama(t, s, engineArchive(t, "11456", "b11456"), "b11456")
++	a, metered := systemEngine(t, s)
++	metered.Store(true)
++	done := make(chan struct{})
++	go func() { a.bringEngine(); close(done) }()
++	time.Sleep(150 * time.Millisecond)
++	if a.CheckLlamaInstallation() || a.LlamaInstallStatus().Running {
++		t.Fatal("fetched over a connection that costs money")
++	}
++	metered.Store(false)
++	select {
++	case <-done:
++	case <-time.After(20 * time.Second):
++		t.Fatal("never fetched")
++	}
++	inst := components.Detect(components.Llama, runtime.GOOS, "cpu", components.OverrideRoot(config.DataDir()), nil)
++	if inst.Version != "b11456" || a.LlamaInstallStatus().Error != "" {
++		t.Errorf("installed %+v, %+v", inst, a.LlamaInstallStatus())
++	}
++}
++
++func TestBringEngine_RoomAndNeed(t *testing.T) {
++	a, metered := systemEngine(t, newSite(t))
++	if why := a.engineCanWait(context.Background(), false); why != "" {
++		t.Errorf("waits because %s", why)
++	}
++	engineFree = func() (uint64, error) { return engineRoom - 1, nil }
++	if a.engineCanWait(context.Background(), false) == "" {
++		t.Error("fills the disk by itself")
++	}
++	metered.Store(true)
++	if why := a.engineCanWait(context.Background(), true); why != "" {
++		t.Errorf("a chosen model waits because %s", why)
++	}
++	engineFree = func() (uint64, error) { return 0, errors.New("nobody knows") }
++	metered.Store(false)
++	if why := a.engineCanWait(context.Background(), false); why != "" {
++		t.Errorf("waits because %s", why)
++	}
++}
++
++func TestBringEngine_GivesUpAndSaysSo(t *testing.T) {
++	s := newSite(t)
++	publishLlama(t, s, engineArchive(t, "99", "b11456"), "b11456") // does not work
++	a, _ := systemEngine(t, s)
++	done := make(chan struct{})
++	go func() { a.bringEngine(); close(done) }()
++	select {
++	case <-done:
++	case <-time.After(20 * time.Second):
++		t.Fatal("tries for ever")
++	}
++	if st := a.LlamaInstallStatus(); st.Running || st.Error == "" {
++		t.Errorf("status %+v", st)
++	}
++}
+diff --git a/internal/app/engine_install_test.go b/internal/app/engine_install_test.go
+index 19c2a2e9..fc6655da 100644
+--- a/internal/app/engine_install_test.go
++++ b/internal/app/engine_install_test.go
+@@ -162,7 +162,7 @@ func TestPackageKey(t *testing.T) {
+ 		{"darwin", "arm64", "cpu", "darwin/cpu"},
+ 		{"windows", "amd64", "nvidia", "windows/nvidia"},
+ 	} {
+-		if got := packageKey(tc[0], tc[1], tc[2]); got != tc[3] {
++		if got := updater.PackageKey(tc[0], tc[1], tc[2]); got != tc[3] {
+ 			t.Errorf("packageKey(%s, %s, %s) = %s, want %s", tc[0], tc[1], tc[2], got, tc[3])
+ 		}
+ 	}
+diff --git a/internal/enginesetup/enginesetup_test.go b/internal/enginesetup/enginesetup_test.go
+new file mode 100644
+index 00000000..bfe4ced7
+--- /dev/null
++++ b/internal/enginesetup/enginesetup_test.go
+@@ -0,0 +1,181 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package enginesetup
++
++import (
++	"archive/tar"
++	"bytes"
++	"compress/gzip"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"io/fs"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"memo/internal/updater"
++)
++
++type site struct {
++	*httptest.Server
++	client  *updater.Client
++	archive []byte
++	cut     atomic.Bool  // end the next download in the middle
++	from    atomic.Value // the Range of the last download
++	loads   atomic.Int32
++}
++
++// newSite publishes an engine of about a megabyte, signed as the real ones are.
++func newSite(t *testing.T, damage bool) *site {
++	t.Helper()
++	if runtime.GOOS != "linux" {
++		t.Skip("for a system with Linux")
++	}
++	var buf bytes.Buffer
++	zip := gzip.NewWriter(&buf)
++	w := tar.NewWriter(zip)
++	noise := make([]byte, 1<<20)
++	for i := range noise {
++		noise[i] = byte(i * i >> 3)
++	}
++	for name, content := range map[string][]byte{"llama-server": []byte("#!/bin/sh\n"), "whisper-server": []byte("#!/bin/sh\n"), "LLAMA_VERSION": []byte("b12359\n"), "libggml.so": noise} {
++		if err := w.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: int64(len(content))}); err != nil {
++			t.Fatal(err)
++		}
++		_, _ = w.Write(content)
++	}
++	_ = w.Close()
++	_ = zip.Close()
++	s := &site{archive: buf.Bytes()}
++	sum := sha256.Sum256(s.archive)
++	pub, priv, err := updater.GenerateKey()
++	if err != nil {
++		t.Fatal(err)
++	}
++	mux := http.NewServeMux()
++	s.Server = httptest.NewServer(mux)
++	t.Cleanup(s.Close)
++	s.client = updater.NewClient(pub)
++	s.client.BeaconURL, s.client.BaseURL = s.URL+"/version.json", s.URL
++	signed := func(path string, v any) {
++		raw, _ := json.Marshal(v)
++		sig, err := updater.Sign(priv, raw)
++		if err != nil {
++			t.Fatal(err)
++		}
++		mux.HandleFunc(path, func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write(raw) })
++		mux.HandleFunc(path+".sig", func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(sig)) })
++	}
++	signed("/version.json", map[string]any{"version": "V5.3.0", "components": map[string]string{"llama": "b12359"}})
++	manifest, err := s.client.ComponentManifestURL("llama", "b12359")
++	if err != nil {
++		t.Fatal(err)
++	}
++	file := updater.File{URL: s.URL + "/engine.tar.gz", SHA256: hex.EncodeToString(sum[:]), Size: int64(len(s.archive)), Format: "tar.gz"}
++	signed(strings.TrimPrefix(manifest, s.URL), map[string]any{"schema": 1, "type": "component", "component": "llama", "version": "b12359", "files": map[string]updater.File{updater.PackageKey("linux", runtime.GOARCH, "cpu"): file}})
++	if damage {
++		s.archive = bytes.Clone(s.archive)
++		s.archive[len(s.archive)/2] ^= 1
++	}
++	mux.HandleFunc("/engine.tar.gz", func(w http.ResponseWriter, r *http.Request) {
++		s.loads.Add(1)
++		s.from.Store(r.Header.Get("Range"))
++		if s.cut.CompareAndSwap(true, false) {
++			w.Header().Set("Content-Length", "")
++			w.Header()["Content-Length"] = nil
++			w.WriteHeader(http.StatusOK)
++			_, _ = w.Write(s.archive[:len(s.archive)/2])
++			w.(http.Flusher).Flush()
++			panic(http.ErrAbortHandler)
++		}
++		http.ServeContent(w, r, "", time.Time{}, bytes.NewReader(s.archive))
++	})
++	return s
++}
++
++func run(t *testing.T, s *site, dir string) (int, []event) {
++	t.Helper()
++	var out bytes.Buffer
++	code := Main([]string{"--data", dir}, s.client, &out)
++	var events []event
++	for d := json.NewDecoder(&out); d.More(); {
++		var e event
++		if err := d.Decode(&e); err != nil {
++			t.Fatal(err)
++		}
++		events = append(events, e)
++	}
++	if len(events) == 0 {
++		t.Fatal("said nothing")
++	}
++	return code, events
++}
++
++func TestEngine_FetchedForEverybody(t *testing.T) {
++	s, dir := newSite(t, false), t.TempDir()
++	s.cut.Store(true)
++	code, events := run(t, s, dir)
++	last := events[len(events)-1]
++	if code != 1 || last.Event != "failed" || last.Code != "offline" || last.Text == nil || last.Text.TR == "" || last.Text.EN == "" {
++		t.Fatalf("a broken connection: %d %+v", code, last)
++	}
++	code, events = run(t, s, dir)
++	last = events[len(events)-1]
++	if code != 0 || last.Event != "done" || last.Version != "b12359" || last.Already {
++		t.Fatalf("%d %+v", code, last)
++	}
++	if from, _ := s.from.Load().(string); !strings.HasPrefix(from, "bytes=") || from == "bytes=0-" {
++		t.Errorf("began anew: %q", from)
++	}
++	if first := events[0]; first.Event != "progress" || first.Step != "downloading" || first.Percent == nil || first.Total != int64(len(s.archive)) {
++		t.Errorf("progress: %+v", first)
++	}
++	_ = filepath.WalkDir(dir, func(path string, d fs.DirEntry, _ error) error {
++		info, _ := d.Info()
++		if mode := info.Mode().Perm(); mode&0o004 == 0 || d.IsDir() && mode != 0o755 || mode&0o022 != 0 {
++			t.Errorf("%s has the mode %o", path, mode)
++		}
++		return nil
++	})
++	if info, err := os.Stat(filepath.Join(dir, "components/binaries/linux/cpu/llama-server")); err != nil || info.Mode().Perm() != 0o755 {
++		t.Errorf("the program: %v %v", info, err)
++	}
++	loads := s.loads.Load()
++	if code, events = run(t, s, dir); code != 0 || !events[len(events)-1].Already || s.loads.Load() != loads {
++		t.Errorf("a second time: %d %+v", code, events)
++	}
++}
++
++func TestEngine_NothingUnprovenIsInstalled(t *testing.T) {
++	s, dir := newSite(t, true), t.TempDir()
++	if code, events := run(t, s, dir); code != 1 || events[len(events)-1].Code != "failed" {
++		t.Errorf("a changed package: %d %+v", code, events)
++	}
++	other, _, _ := updater.GenerateKey()
++	s.client.Pub = other
++	if code, events := run(t, s, dir); code != 1 || events[len(events)-1].Code != "failed" {
++		t.Errorf("another signature: %d %+v", code, events)
++	}
++	if left, _ := filepath.Glob(filepath.Join(dir, "components/binaries/linux/*")); len(left) != 0 {
++		t.Errorf("installed %v", left)
++	}
++	s.Close()
++	if code, events := run(t, s, dir); code != 1 || events[len(events)-1].Code != "offline" {
++		t.Errorf("without internet: %d %+v", code, events)
++	}
++}
++
++func TestEngine_WrongCommand(t *testing.T) {
++	for _, args := range [][]string{{}, {"--data", "here"}, {"--data", "/x", "more"}, {"--what"}} {
++		if code := Main(args, nil, &bytes.Buffer{}); code != 2 {
++			t.Errorf("%v: %d", args, code)
++		}
++	}
++}
+diff --git a/internal/netcost/netcost_test.go b/internal/netcost/netcost_test.go
+new file mode 100644
+index 00000000..791c2c2d
+--- /dev/null
++++ b/internal/netcost/netcost_test.go
+@@ -0,0 +1,20 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package netcost
++
++import (
++	"context"
++	"testing"
++)
++
++func TestMetered(t *testing.T) {
++	for value, want := range map[any]bool{uint32(0): false, uint32(1): true, uint32(2): false, uint32(3): true, uint32(4): false, "1": false, nil: false} {
++		if got := metered(value); got != want {
++			t.Errorf("%v: %v", value, got)
++		}
++	}
++	t.Setenv("DBUS_SYSTEM_BUS_ADDRESS", "unix:path="+t.TempDir()+"/nobody")
++	if Metered(context.Background()) {
++		t.Error("without a system bus nobody knows, and the download goes on")
++	}
++}

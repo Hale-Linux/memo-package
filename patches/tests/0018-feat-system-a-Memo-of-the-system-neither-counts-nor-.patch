@@ -1,0 +1,95 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 04:53:16 +0300
+Subject: [PATCH] feat(system): a Memo of the system neither counts nor sends
+ how it is used
+
+The daily summary is off in a build like this one until somebody turns it on,
+but it still made a random id and offered the switch in the first steps and in
+the settings. An operating system that promises to report nothing cannot have
+that in one of its parts: no id, no switch, and `memo telemetry` says so.
+---
+ frontend/test/widgets/privacy_tab_test.dart | 20 +++++++++++++++++
+ internal/app/telemetry_test.go              | 24 +++++++++++++++++++++
+ 2 files changed, 44 insertions(+)
+
+diff --git a/frontend/test/widgets/privacy_tab_test.dart b/frontend/test/widgets/privacy_tab_test.dart
+index 0c1d434e..788c6aa4 100644
+--- a/frontend/test/widgets/privacy_tab_test.dart
++++ b/frontend/test/widgets/privacy_tab_test.dart
+@@ -15,6 +15,8 @@ import 'package:memo_flutter/providers/settings_provider.dart';
+ import 'package:memo_flutter/widgets/settings/tabs/privacy_tab.dart';
+ import 'package:memo_flutter/widgets/setup_wizard_view.dart';
+ 
++import 'package:memo_flutter/core/system_install.dart';
++
+ /// A tiny fake backend: remembers the consent it was told and records every
+ /// request, so a test can say both what the screen showed and what it sent.
+ class _FakeTelemetryBackend implements HttpClientAdapter {
+@@ -220,6 +222,24 @@ void main() {
+     expect(find.text(L10n.t('privacy_status_unknown')), findsNothing);
+   });
+ 
++  testWidgets('A Memo of the operating system neither asks nor offers to share', (
++    tester,
++  ) async {
++    debugPartOfSystem = true;
++    addTearDown(() => debugPartOfSystem = null);
++    final backend = _FakeTelemetryBackend();
++    await pumpApp(
++      tester,
++      backend,
++      const Column(children: [SetupTelemetryToggle(), Expanded(child: PrivacyTab())]),
++    );
++    expect(find.text(L10n.t('tab_privacy')), findsOneWidget);
++    expect(find.byKey(const Key('telemetrySharingToggle')), findsNothing);
++    expect(find.text(L10n.t('setup_pref_telemetry_title')), findsNothing);
++    expect(find.text(L10n.t('telemetry_env_off')), findsNothing);
++    expect(backend.requests.where((r) => r.contains('/telemetry/')), isEmpty);
++  });
++
+   testWidgets('Privacy tab: a source build starts with the switch off', (
+     tester,
+   ) async {
+diff --git a/internal/app/telemetry_test.go b/internal/app/telemetry_test.go
+index a6af280f..6a2c610f 100644
+--- a/internal/app/telemetry_test.go
++++ b/internal/app/telemetry_test.go
+@@ -23,6 +23,12 @@ import (
+ 	"memo/internal/updater"
+ )
+ 
++import (
++	"os"
++
++	"memo/internal/bysystem"
++)
++
+ func newTelemetryApp(t *testing.T) *App {
+ 	t.Helper()
+ 	st, err := stats.NewStore(t.TempDir())
+@@ -42,6 +48,24 @@ func newTelemetryApp(t *testing.T) *App {
+ 	return &App{statsStore: st, providerCfgMgr: cfgMgr, cfg: cfg, identity: identity.New("Test", "Memo", "casual", "", false), version: "5.0.0"}
+ }
+ 
++// Nothing about the use of a computer whose system brought Memo is counted, kept
++// or sent, and nobody can switch it on.
++func TestTelemetry_NoneInAMemoOfTheSystem(t *testing.T) {
++	installed := bysystem.Installed
++	t.Cleanup(func() { bysystem.Installed = installed })
++	bysystem.Installed = func() bool { return true }
++	t.Setenv("MEMO_DATA_DIR", t.TempDir())
++
++	a := newTelemetryApp(t)
++	a.initTelemetry()
++	if a.telemetry != nil || a.TelemetryStatus().Enabled || a.SetTelemetryConsent(true) == nil {
++		t.Errorf("the summary can be used: %+v", a.TelemetryStatus())
++	}
++	if _, err := os.Stat(config.DataPath("telemetry_state.json")); !errors.Is(err, os.ErrNotExist) {
++		t.Errorf("a random id was made: %v", err)
++	}
++}
++
+ func TestTelemetrySources_ProviderOfSendsTheTypeNeverThePersonsName(t *testing.T) {
+ 	a := newTelemetryApp(t)
+ 	s := &telemetrySources{a: a}

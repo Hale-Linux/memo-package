@@ -1,0 +1,96 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:22:14 +0300
+Subject: [PATCH] feat(os): the window has words for the tools of the system
+
+The six tools that change a Hale computer were shown under their internal
+names, in the steps, in the history and in the question for permission.
+The steps now also name what is changed (the service, the app) and never
+the name of the action.
+---
+ frontend/test/models/agent_timeline_test.dart | 15 +++++++++++++-
+ .../chat_message_list_tool_timeline_test.dart | 20 +++++++++++++++++++
+ .../communication_tool_names_test.dart        |  6 ++++++
+ 3 files changed, 40 insertions(+), 1 deletion(-)
+
+diff --git a/frontend/test/models/agent_timeline_test.dart b/frontend/test/models/agent_timeline_test.dart
+index 0ccf637c..76c9ea75 100644
+--- a/frontend/test/models/agent_timeline_test.dart
++++ b/frontend/test/models/agent_timeline_test.dart
+@@ -2,6 +2,8 @@ import 'package:flutter_test/flutter_test.dart';
+ import 'package:memo_flutter/models/agent.dart';
+ import 'package:memo_flutter/models/agent_timeline.dart';
+ 
++import 'package:memo_flutter/widgets/stream_progress.dart';
++
+ void main() {
+   group('buildTimeline', () {
+     test('pairs the stored executing+result shape and the streamed result-only shape alike', () {
+@@ -120,7 +122,18 @@ void main() {
+       expect(live.single.type, 'skill_skipped');
+     });
+ 
+-    test('a use_skill call reads as the skill name', () {
++    test('a system tool shows what it works on, never the name of its action', () {
++    expect(
++        toolArgSummary('sys_systemd_manage',
++            {'action': 'restart', 'unit': 'cups.service'}),
++        'cups.service');
++    expect(toolArgSummary('sys_kde_control', '{"action":"theme_apply","scheme":"HaleNight"}'), '');
++    for (final name in ['sys_kde_control', 'load_tools']) {
++      expect(toolLabel(name), isNot(contains('_')));
++    }
++  });
++
++  test('a use_skill call reads as the skill name', () {
+       expect(toolArgSummary('use_skill', {'name': 'pair-programming'}), 'pair-programming');
+     });
+   });
+diff --git a/frontend/test/widgets/chat_message_list_tool_timeline_test.dart b/frontend/test/widgets/chat_message_list_tool_timeline_test.dart
+index 1c83b083..5a31054b 100644
+--- a/frontend/test/widgets/chat_message_list_tool_timeline_test.dart
++++ b/frontend/test/widgets/chat_message_list_tool_timeline_test.dart
+@@ -51,6 +51,26 @@ void main() {
+     expect(find.byIcon(Icons.check_circle_outline), findsOneWidget);
+   });
+ 
++  testWidgets('a step of the system says what it was about and is no command', (tester) async {
++    AgentEvent step(String type, String unit) =>
++        AgentEvent(type: type, toolName: 'sys_systemd_manage', args: {'action': 'restart', 'unit': unit});
++    await tester.pumpWidget(harness([
++      step('tool_executing', 'cups.service'),
++      step('tool_result', 'cups.service'),
++    ]));
++    await tester.pumpAndSettle();
++    expect(header('${L10n.t('tool_sys_systemd_manage')} · cups.service'), findsOneWidget);
++
++    await tester.pumpWidget(harness([
++      for (final unit in ['cups.service', 'bluetooth.service']) ...[
++        step('tool_executing', unit),
++        step('tool_result', unit),
++      ],
++    ]));
++    await tester.pumpAndSettle();
++    expect(header(L10n.t('agent_system_many', {'n': '2'})), findsOneWidget);
++  });
++
+   testWidgets('two paired, both-erroring calls are two rows (not four) and both read as errors',
+       (tester) async {
+     await tester.pumpWidget(harness(const [
+diff --git a/frontend/test/widgets/communication_tool_names_test.dart b/frontend/test/widgets/communication_tool_names_test.dart
+index 80403d39..732124b6 100644
+--- a/frontend/test/widgets/communication_tool_names_test.dart
++++ b/frontend/test/widgets/communication_tool_names_test.dart
+@@ -43,6 +43,12 @@ void main() {
+         'twin_pending_actions',
+         'dev_status',
+         'telegram_send',
++        'sys_btrfs_snapshot',
++        'sys_systemd_manage',
++        'sys_package_env',
++        'sys_kde_control',
++        'sys_gpu_model_orchestrator',
++        'sys_network_security',
+       ]) {
+         expect(ToolNames.displayName(name), isNot(name));
+         expect(ToolNames.displayName(name), isNot('tool_$name'));

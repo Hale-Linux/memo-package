@@ -1,0 +1,924 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 13:56:16 +0300
+Subject: [PATCH] feat(subscriptions): the window opens the sign-in page and
+ says what it waits for
+
+The address stays visible with copy and open again, a computer without a browser
+is named as such, and a program that is still being fetched is waited for.
+---
+ frontend/lib/core/api_client.dart             |  15 +-
+ frontend/lib/core/l10n_system.dart            |  16 +
+ frontend/lib/core/open_page.dart              |  20 ++
+ frontend/lib/models/subscriptions.dart        |   5 +
+ .../settings/tabs/subscriptions_tab.dart      | 309 ++----------------
+ .../lib/widgets/subscriptions/sign_in.dart    | 166 ++++++++++
+ .../subscriptions/sign_in_progress.dart       | 212 ++++++++++++
+ 7 files changed, 455 insertions(+), 288 deletions(-)
+ create mode 100644 frontend/lib/core/open_page.dart
+ create mode 100644 frontend/lib/widgets/subscriptions/sign_in.dart
+ create mode 100644 frontend/lib/widgets/subscriptions/sign_in_progress.dart
+
+diff --git a/frontend/lib/core/api_client.dart b/frontend/lib/core/api_client.dart
+index 75b51caf..6602b66e 100644
+--- a/frontend/lib/core/api_client.dart
++++ b/frontend/lib/core/api_client.dart
+@@ -2679,11 +2679,16 @@ class MemoApiClient {
+   }
+ 
+   /// Begins a browser sign-in for [provider] (antigravity | claude | codex) and
+-  /// returns the vendor URL. The sidecar opens the browser itself; the URL is
+-  /// the copyable fallback. Poll [getSubscriptions] until the account appears.
+-  Future<String> startSubscriptionLogin(String provider) async {
+-    final res = await _dio.post('/api/subscriptions', data: {'action': 'login', 'provider': provider});
+-    return _guard<Map<String, dynamic>>(res.data)['auth_url'] as String? ?? '';
++  /// returns the page. With [window] the caller opens it, otherwise Memo does.
++  /// `preparing` says that the program for it is still being fetched: ask again in a
++  /// few seconds. Poll [getSubscriptions] until the account appears.
++  Future<({String url, String preparing})> beginSubscriptionLogin(String provider, {bool window = false}) async {
++    final res = await _dio.post('/api/subscriptions',
++        data: {'action': 'login', 'provider': provider, if (window) 'window': true},
++        // The first start of the program behind it takes a while on a slow computer.
++        options: Options(receiveTimeout: const Duration(seconds: 75)));
++    final answer = _guard<Map<String, dynamic>>(res.data);
++    return (url: answer['auth_url'] as String? ?? '', preparing: answer['preparing'] as String? ?? '');
+   }
+ 
+   /// Hands the sidecar the OAuth callback URL a browser on another machine
+diff --git a/frontend/lib/core/l10n_system.dart b/frontend/lib/core/l10n_system.dart
+index 2c3080e3..173889d6 100644
+--- a/frontend/lib/core/l10n_system.dart
++++ b/frontend/lib/core/l10n_system.dart
+@@ -14,6 +14,14 @@ const systemTr = <String, String>{
+   'subs_unverified': 'Aboneliklerle çalışan program değişmiş ya da bozulmuş; bu yüzden başlatılmadı.',
+   'subs_own_program': "Claude Code ile çalışır: Anthropic'in kendi programına giriş yaparsın, yanıtları da o verir.",
+   'subs_own_program_ready': 'Başka bir model seçmediysen yeni sohbetleri Claude Code yanıtlar. Var olan bir sohbette model seçiciden seçebilirsin.',
++  'subs_link_hint': 'Sayfa açılmadıysa yeniden aç ya da adresi kopyala:',
++  'subs_open_again': 'Yeniden aç',
++  'subs_page_coming': 'Giriş sayfası hazırlanıyor…',
++  'subs_program_coming': 'Bu giriş için gereken program indiriliyor. Hazır olunca sayfa kendiliğinden açılır, burada bekleyebilirsin.',
++  'subs_no_browser': 'Sayfayı açacak bir tarayıcı bulunamadı. Uygulama mağazasından bir tarayıcı kur (örneğin Firefox), sonra yeniden aç. Adresi kopyalayıp başka bir yerde de açabilirsin:',
++  'subs_code_title': 'Sayfadaki kodu buraya yapıştır',
++  'subs_code_body': 'Girişi bitirince sayfa sana bir kod gösterir. Onu kopyalayıp buraya yapıştır.',
++  'subs_code_field': 'Sayfanın gösterdiği kod',
+   'about_update_by_system': 'Memo sistemle birlikte güncellenir.',
+   'memo_stopped_title': 'Memo şu an yanıt vermiyor',
+   'memo_stopped_desc':
+@@ -71,6 +79,14 @@ const systemEn = <String, String>{
+   'subs_unverified': 'The program that works with subscriptions was changed or damaged, so it was not started.',
+   'subs_own_program': "Works with Claude Code: you sign in to Anthropic's own program, and it gives the answers.",
+   'subs_own_program_ready': 'Claude Code answers new chats unless you chose another model. In an existing chat you can pick it in the model selector.',
++  'subs_link_hint': 'If the page did not open, open it again or copy the address:',
++  'subs_open_again': 'Open again',
++  'subs_page_coming': 'Preparing the sign-in page…',
++  'subs_program_coming': 'The program for this sign-in is being downloaded. The page opens by itself when it is ready, you can wait here.',
++  'subs_no_browser': 'There is no browser to open the page with. Install one from the app store (Firefox, for example) and open it again. You can also copy the address and open it somewhere else:',
++  'subs_code_title': 'Paste the code from the page here',
++  'subs_code_body': 'When you have signed in, the page shows you a code. Copy it and paste it here.',
++  'subs_code_field': 'The code that the page shows',
+   'about_update_by_system': 'Memo is updated together with the system.',
+   'memo_stopped_title': 'Memo is not responding right now',
+   'memo_stopped_desc':
+diff --git a/frontend/lib/core/open_page.dart b/frontend/lib/core/open_page.dart
+new file mode 100644
+index 00000000..9ab57cef
+--- /dev/null
++++ b/frontend/lib/core/open_page.dart
+@@ -0,0 +1,20 @@
++import 'package:flutter/foundation.dart';
++import 'package:url_launcher/url_launcher.dart';
++
++@visibleForTesting
++Future<bool> Function(Uri page)? debugOpenPage;
++
++/// Opens [url] in the person's browser. False means that nothing opened, for example
++/// because there is no browser on this computer: say so and show the address.
++Future<bool> openInBrowser(String url) async {
++  final page = Uri.tryParse(url);
++  if (page == null || (page.scheme != 'https' && page.scheme != 'http')) return false;
++  try {
++    if (debugOpenPage != null) return await debugOpenPage!(page);
++    if (!await canLaunchUrl(page)) return false;
++    return await launchUrl(page, mode: LaunchMode.externalApplication);
++  } catch (e) {
++    debugPrint('open_page: nothing opened the page: $e');
++    return false;
++  }
++}
+diff --git a/frontend/lib/models/subscriptions.dart b/frontend/lib/models/subscriptions.dart
+index 8d3c02e0..14e0b139 100644
+--- a/frontend/lib/models/subscriptions.dart
++++ b/frontend/lib/models/subscriptions.dart
+@@ -40,6 +40,9 @@ class SubscriptionLogin {
+   /// itself; the user copies it off the (empty) localhost page instead.
+   final bool needsPaste;
+ 
++  /// What is handed over is the code that the page shows, not an address.
++  final bool pasteCode;
++
+   const SubscriptionLogin({
+     this.provider = '',
+     this.running = false,
+@@ -47,6 +50,7 @@ class SubscriptionLogin {
+     this.done = false,
+     this.error = '',
+     this.needsPaste = false,
++    this.pasteCode = false,
+   });
+ 
+   factory SubscriptionLogin.fromJson(Map<String, dynamic> json) => SubscriptionLogin(
+@@ -56,6 +60,7 @@ class SubscriptionLogin {
+         done: json['done'] as bool? ?? false,
+         error: json['error'] as String? ?? '',
+         needsPaste: json['needs_paste'] as bool? ?? false,
++        pasteCode: json['paste_code'] as bool? ?? false,
+       );
+ }
+ 
+diff --git a/frontend/lib/widgets/settings/tabs/subscriptions_tab.dart b/frontend/lib/widgets/settings/tabs/subscriptions_tab.dart
+index 8b19320f..91820727 100644
+--- a/frontend/lib/widgets/settings/tabs/subscriptions_tab.dart
++++ b/frontend/lib/widgets/settings/tabs/subscriptions_tab.dart
+@@ -3,7 +3,6 @@ import 'dart:async';
+ import 'package:flutter/material.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
+-import '../../../core/clipboard_copy.dart';
+ import '../../../core/friendly_error.dart';
+ import '../../../core/l10n.dart';
+ import '../../../core/theme.dart';
+@@ -16,6 +15,8 @@ import '../../../providers/provider_provider.dart';
+ import '../../../providers/settings_provider.dart';
+ 
+ import '../../../core/system_install.dart';
++import '../../subscriptions/sign_in.dart';
++import '../../subscriptions/sign_in_progress.dart';
+ 
+ /// Settings → Subscriptions. Sign in with an Antigravity, Claude or Codex
+ /// account and use its models in Memo chat, the terminal and the local /v1
+@@ -37,19 +38,24 @@ class SubscriptionsTab extends ConsumerStatefulWidget {
+ }
+ 
+ class _SubscriptionsTabState extends ConsumerState<SubscriptionsTab> {
+-  Timer? _poll;
++  late final SubscriptionSignIn _signIn = SubscriptionSignIn(
++    api: () => ref.read(apiClientProvider),
++    reload: () async {
++      await ref.read(subscriptionsProvider.notifier).reload();
++      return ref.read(subscriptionsProvider).valueOrNull;
++    },
++    cancelLogin: () => ref.read(subscriptionsProvider.notifier).cancelLogin(),
++    onSignedIn: (_) => _refreshModelSelectors(),
++    onFailed: (e) => _toast(L10n.t('subs_login_failed', {'e': e})),
++  );
+   Timer? _modelsPoll; // waits for the sidecar's model list after a sign-in
+   Timer? _quotaTimer; // keeps the remaining-allowance figures current
+-  String _loginFor = ''; // provider whose sign-in this tab is waiting on
+-  String _authUrl = '';
+-  bool _starting = false;
+   String _rechecking = '';
+-  bool _pasteSent =
+-      false; // the callback URL was handed over; wait for the login
+ 
+   @override
+   void initState() {
+     super.initState();
++    _signIn.addListener(_signInChanged);
+     // The allowance left changes as it is used: re-read every 50 seconds while
+     // this tab is open (the backend waits briefly for fresh figures on this call).
+     _quotaTimer = Timer.periodic(const Duration(seconds: 50), (_) async {
+@@ -63,9 +69,13 @@ class _SubscriptionsTabState extends ConsumerState<SubscriptionsTab> {
+     });
+   }
+ 
++  void _signInChanged() {
++    if (mounted) setState(() {});
++  }
++
+   @override
+   void dispose() {
+-    _poll?.cancel();
++    _signIn.dispose();
+     _modelsPoll?.cancel();
+     _quotaTimer?.cancel();
+     super.dispose();
+@@ -114,97 +124,6 @@ class _SubscriptionsTabState extends ConsumerState<SubscriptionsTab> {
+     ref.invalidate(gatewayModelsProvider);
+   }
+ 
+-  Future<void> _signIn(String provider) async {
+-    setState(() {
+-      _starting = true;
+-      _loginFor = provider;
+-      _authUrl = '';
+-      _pasteSent = false;
+-    });
+-    try {
+-      final url = await ref
+-          .read(apiClientProvider)
+-          .startSubscriptionLogin(provider);
+-      if (!mounted) return;
+-      setState(() {
+-        _starting = false;
+-        _authUrl = url;
+-      });
+-      _watchLogin(provider);
+-    } catch (e) {
+-      if (!mounted) return;
+-      setState(() {
+-        _starting = false;
+-        _loginFor = '';
+-      });
+-      _toast(
+-        L10n.t('subs_login_failed', {'e': FriendlyError.describeGeneric(e)}),
+-      );
+-    }
+-  }
+-
+-  /// Polls until the sidecar's login process ends. Success shows up as a new
+-  /// account; failure as an error on the login. Gives up after ~6 minutes (the
+-  /// backend's own limit).
+-  void _watchLogin(String provider) {
+-    _poll?.cancel();
+-    var ticks = 0;
+-    _poll = Timer.periodic(const Duration(seconds: 2), (t) async {
+-      ticks++;
+-      try {
+-        await ref.read(subscriptionsProvider.notifier).reload();
+-      } catch (e) {
+-        debugPrint('subscriptions_tab: poll failed, will retry: $e');
+-      }
+-      final st = ref.read(subscriptionsProvider).valueOrNull;
+-      final done = st != null && st.login.provider == provider && st.login.done;
+-      if (done || ticks > 180) {
+-        t.cancel();
+-        if (!mounted) return;
+-        final failed = st?.login.error ?? '';
+-        setState(() {
+-          _loginFor = '';
+-          _authUrl = '';
+-        });
+-        if (failed.isNotEmpty) {
+-          _toast(L10n.t('subs_login_failed', {'e': failed}));
+-        } else {
+-          _refreshModelSelectors();
+-        }
+-      }
+-    });
+-  }
+-
+-  Future<void> _cancel() async {
+-    _poll?.cancel();
+-    setState(() {
+-      _loginFor = '';
+-      _authUrl = '';
+-      _pasteSent = false;
+-    });
+-    try {
+-      await ref.read(subscriptionsProvider.notifier).cancelLogin();
+-    } catch (e) {
+-      debugPrint('subscriptions_tab: cancel failed: $e');
+-    }
+-  }
+-
+-  /// Hands the sidecar the callback URL copied off the browser's localhost
+-  /// page. The box then disappears and the ordinary poll takes over, so the
+-  /// account shows up the same way a desktop sign-in does.
+-  Future<void> _submitCallback(String callbackUrl) async {
+-    try {
+-      await ref.read(apiClientProvider).submitSubscriptionCallback(callbackUrl);
+-      if (!mounted) return;
+-      setState(() => _pasteSent = true);
+-    } catch (e) {
+-      if (!mounted) return;
+-      _toast(
+-        L10n.t('subs_login_failed', {'e': FriendlyError.describeGeneric(e)}),
+-      );
+-    }
+-  }
+-
+   Future<void> _signOut(String provider) async {
+     try {
+       await ref.read(subscriptionsProvider.notifier).logout(provider);
+@@ -356,7 +275,9 @@ class _SubscriptionsTabState extends ConsumerState<SubscriptionsTab> {
+     return Column(
+       crossAxisAlignment: CrossAxisAlignment.start,
+       children: [
+-        if (!widget.embedded)
++        // Which program does it, and whether it runs, says nothing to a person whose
++        // system looks after Memo; it only runs while an account needs it.
++        if (!widget.embedded && !partOfSystem)
+           Text(
+             '${L10n.t('subs_sidecar_version', {'version': st.version.isEmpty ? '?' : st.version})} · '
+             '${st.running ? L10n.t('subs_running') : L10n.t('subs_stopped')}',
+@@ -380,7 +301,7 @@ class _SubscriptionsTabState extends ConsumerState<SubscriptionsTab> {
+   ) {
+     final theme = MemoTheme.of(context);
+     final accounts = st.accountsFor(provider);
+-    final waiting = _loginFor == provider;
++    final waiting = _signIn.provider == provider;
+     final signedIn = accounts.isNotEmpty;
+     final ended =
+         signedIn && accounts.every((a) => a.entitlementEnded || a.disabled);
+@@ -451,7 +372,7 @@ class _SubscriptionsTabState extends ConsumerState<SubscriptionsTab> {
+               const SizedBox(width: 12),
+               if (waiting)
+                 OutlinedButton(
+-                  onPressed: _cancel,
++                  onPressed: _signIn.cancel,
+                   child: Text(L10n.t('cancel')),
+                 )
+               else if (signedIn)
+@@ -462,9 +383,9 @@ class _SubscriptionsTabState extends ConsumerState<SubscriptionsTab> {
+                 )
+               else
+                 FilledButton.icon(
+-                  onPressed: (_starting || _loginFor.isNotEmpty)
++                  onPressed: _signIn.busy
+                       ? null
+-                      : () => _signIn(provider),
++                      : () => _signIn.start(provider),
+                   icon: const Icon(Icons.link_rounded, size: 16),
+                   label: Text(L10n.t('subs_sign_in')),
+                 ),
+@@ -499,39 +420,7 @@ class _SubscriptionsTabState extends ConsumerState<SubscriptionsTab> {
+           ],
+           if (waiting) ...[
+             const SizedBox(height: 12),
+-            Row(
+-              children: [
+-                const SizedBox(
+-                  width: 14,
+-                  height: 14,
+-                  child: CircularProgressIndicator(strokeWidth: 2),
+-                ),
+-                const SizedBox(width: 10),
+-                Expanded(
+-                  child: Text(
+-                    L10n.t('subs_waiting'),
+-                    style: TextStyle(fontSize: 12, color: theme.textDim),
+-                  ),
+-                ),
+-              ],
+-            ),
+-            if (_authUrl.isNotEmpty) ...[
+-              const SizedBox(height: 10),
+-              Text(
+-                L10n.t('subs_link_hint'),
+-                style: TextStyle(fontSize: 11, color: theme.textDim),
+-              ),
+-              const SizedBox(height: 4),
+-              _CopyableLink(url: _authUrl),
+-            ],
+-            // The vendor sends the code to this server's own localhost, which
+-            // the browser is not on, so the sidecar gives up waiting and asks
+-            // for the callback URL to be handed back. Only then is a sign-in
+-            // started here finishable.
+-            if (st.login.needsPaste && !_pasteSent) ...[
+-              const SizedBox(height: 12),
+-              _PasteCallbackBox(onSubmit: _submitCallback),
+-            ],
++            SignInProgress(signIn: _signIn, login: st.login),
+           ],
+         ],
+       ),
+@@ -660,149 +549,3 @@ class _Panel extends StatelessWidget {
+     );
+   }
+ }
+-
+-class _CopyableLink extends StatelessWidget {
+-  final String url;
+-  const _CopyableLink({required this.url});
+-
+-  @override
+-  Widget build(BuildContext context) {
+-    final theme = MemoTheme.of(context);
+-    return Container(
+-      padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
+-      decoration: BoxDecoration(
+-        color: theme.bgHover,
+-        borderRadius: BorderRadius.circular(8),
+-        border: Border.all(color: theme.borderSoft),
+-      ),
+-      child: Row(
+-        children: [
+-          Expanded(
+-            child: SelectableText(
+-              url,
+-              maxLines: 2,
+-              style: TextStyle(
+-                fontFamily: MemoTheme.monoFont,
+-                fontSize: 11,
+-                color: theme.textDim,
+-              ),
+-            ),
+-          ),
+-          IconButton(
+-            tooltip: L10n.t('copy'),
+-            icon: const Icon(Icons.copy_rounded, size: 15),
+-            onPressed: () async {
+-              final ok = await copyToClipboard(url);
+-              if (!context.mounted) return;
+-              ScaffoldMessenger.of(context).showSnackBar(
+-                SnackBar(
+-                  content: Text(L10n.t(ok ? 'copied' : 'copy_failed')),
+-                  duration: const Duration(seconds: 1),
+-                ),
+-              );
+-            },
+-          ),
+-        ],
+-      ),
+-    );
+-  }
+-}
+-
+-/// What a sign-in started away from the browser needs: the OAuth callback URL
+-/// copied off the (empty) localhost page the vendor redirected to, pasted back
+-/// so the sidecar can finish exchanging the code.
+-///
+-/// Every vendor registers a loopback `redirect_uri` and refuses any other —
+-/// Google's authorize endpoint answers `redirect_uri_mismatch` for a public
+-/// host and "device_id and device_name are required for private IP" for a LAN
+-/// one (both verified live against the pinned binary's client id) — so the
+-/// code can only ever arrive on the machine running the sidecar. The sidecar
+-/// says as much itself: "To authenticate from a remote machine, an SSH tunnel
+-/// may be required", then asks for the URL on stdin.
+-class _PasteCallbackBox extends StatefulWidget {
+-  final Future<void> Function(String callbackUrl) onSubmit;
+-  const _PasteCallbackBox({required this.onSubmit});
+-
+-  @override
+-  State<_PasteCallbackBox> createState() => _PasteCallbackBoxState();
+-}
+-
+-class _PasteCallbackBoxState extends State<_PasteCallbackBox> {
+-  final _ctrl = TextEditingController();
+-  bool _busy = false;
+-
+-  @override
+-  void dispose() {
+-    _ctrl.dispose();
+-    super.dispose();
+-  }
+-
+-  Future<void> _send() async {
+-    final value = _ctrl.text.trim();
+-    if (value.isEmpty || _busy) return;
+-    setState(() => _busy = true);
+-    await widget.onSubmit(value);
+-    if (mounted) setState(() => _busy = false);
+-  }
+-
+-  @override
+-  Widget build(BuildContext context) {
+-    final theme = MemoTheme.of(context);
+-    return Container(
+-      width: double.infinity,
+-      padding: const EdgeInsets.all(12),
+-      decoration: BoxDecoration(
+-        color: theme.bgHover,
+-        borderRadius: BorderRadius.circular(8),
+-        border: Border.all(color: MemoTheme.accent.withValues(alpha: 0.5)),
+-      ),
+-      child: Column(
+-        crossAxisAlignment: CrossAxisAlignment.start,
+-        children: [
+-          Text(
+-            L10n.t('subs_paste_title'),
+-            style: TextStyle(
+-              fontSize: 12,
+-              fontWeight: FontWeight.w600,
+-              color: theme.textMain,
+-            ),
+-          ),
+-          const SizedBox(height: 6),
+-          Text(
+-            L10n.t('subs_paste_body'),
+-            style: TextStyle(fontSize: 11, color: theme.textDim, height: 1.4),
+-          ),
+-          const SizedBox(height: 8),
+-          TextField(
+-            controller: _ctrl,
+-            enabled: !_busy,
+-            minLines: 1,
+-            maxLines: 3,
+-            style: const TextStyle(fontFamily: MemoTheme.monoFont, fontSize: 11),
+-            decoration: InputDecoration(
+-              isDense: true,
+-              hintText: L10n.t('subs_paste_field'),
+-              hintStyle: TextStyle(fontSize: 11, color: theme.textDim),
+-              border: const OutlineInputBorder(),
+-            ),
+-            onSubmitted: (_) => _send(),
+-          ),
+-          const SizedBox(height: 8),
+-          // Wrap, not Row: Turkish runs longer than English and this button
+-          // overflows the panel in one language but not the other.
+-          Wrap(
+-            spacing: 8,
+-            runSpacing: 8,
+-            children: [
+-              FilledButton.icon(
+-                onPressed: _busy ? null : _send,
+-                icon: const Icon(Icons.login_rounded, size: 16),
+-                label: Text(L10n.t('subs_paste_send')),
+-              ),
+-            ],
+-          ),
+-        ],
+-      ),
+-    );
+-  }
+-}
+diff --git a/frontend/lib/widgets/subscriptions/sign_in.dart b/frontend/lib/widgets/subscriptions/sign_in.dart
+new file mode 100644
+index 00000000..265237ee
+--- /dev/null
++++ b/frontend/lib/widgets/subscriptions/sign_in.dart
+@@ -0,0 +1,166 @@
++import 'dart:async';
++
++import 'package:flutter/foundation.dart';
++
++import '../../core/api_client.dart';
++import '../../core/friendly_error.dart';
++import '../../core/open_page.dart';
++import '../../core/platform_capabilities.dart';
++import '../../models/subscriptions.dart';
++
++/// One sign-in with a subscription, from the button to the account: it asks Memo for
++/// the page, opens it and waits. Settings and the welcome both use it.
++class SubscriptionSignIn extends ChangeNotifier {
++  SubscriptionSignIn({
++    required this.api,
++    required this.reload,
++    required this.cancelLogin,
++    required this.onSignedIn,
++    required this.onFailed,
++  });
++
++  final MemoApiClient Function() api;
++
++  /// Reads the state again and returns it.
++  final Future<SubscriptionsState?> Function() reload;
++  final Future<void> Function() cancelLogin;
++  final void Function(String provider) onSignedIn;
++  final void Function(String error) onFailed;
++
++  /// The provider of the sign-in that is going on, empty without one.
++  String provider = '';
++
++  /// The page, empty while Memo still prepares it.
++  String page = '';
++
++  /// What Memo says while the program for this sign-in is being fetched.
++  String preparing = '';
++
++  /// Nothing opened the page.
++  bool noBrowser = false;
++
++  /// What the page asked to bring back was handed over.
++  bool pasteSent = false;
++
++  bool get busy => provider.isNotEmpty;
++
++  Timer? _next;
++  int _round = 0; // answers that belong to an earlier attempt are dropped
++  bool _disposed = false;
++
++  /// A phone or a web page may not open one after waiting, and Memo's own computer
++  /// is where the page has to come up then.
++  static bool get _windowOpens => !kIsWeb && !isMobilePlatform;
++
++  static const _retryPreparing = Duration(seconds: 5);
++  static const _longestPreparing = 180; // times, a quarter of an hour
++
++  Future<void> start(String provider) async {
++    _next?.cancel();
++    final round = ++_round;
++    this.provider = provider;
++    page = '';
++    preparing = '';
++    noBrowser = false;
++    pasteSent = false;
++    notifyListeners();
++    await _ask(round, 0);
++  }
++
++  bool _over(int round) => _disposed || round != _round;
++
++  Future<void> _ask(int round, int times) async {
++    try {
++      final answer = await api().beginSubscriptionLogin(provider, window: _windowOpens);
++      if (_over(round)) return;
++      if (answer.preparing.isNotEmpty) {
++        if (times >= _longestPreparing) return _fail(answer.preparing);
++        preparing = answer.preparing;
++        notifyListeners();
++        _next = Timer(_retryPreparing, () => _ask(round, times + 1));
++        return;
++      }
++      preparing = '';
++      page = answer.url;
++      notifyListeners();
++      _watch(round, 0);
++      if (_windowOpens && page.isNotEmpty) await openAgain();
++    } catch (e) {
++      if (!_over(round)) _fail(FriendlyError.describeGeneric(e));
++    }
++  }
++
++  Future<void> openAgain() async {
++    final round = _round;
++    final opened = await openInBrowser(page);
++    if (_over(round)) return;
++    noBrowser = !opened;
++    notifyListeners();
++  }
++
++  /// Asks until the sign-in ends. Gives up after about six minutes, Memo's own limit.
++  void _watch(int round, int ticks) {
++    _next = Timer(const Duration(seconds: 2), () async {
++      SubscriptionsState? st;
++      try {
++        st = await reload();
++      } catch (e) {
++        debugPrint('sign_in: asking again: $e');
++      }
++      if (_over(round)) return;
++      final login = st?.login;
++      if (login != null && login.provider == provider && login.done) {
++        if (login.error.isNotEmpty) return _fail(login.error);
++        final who = provider;
++        _reset();
++        onSignedIn(who);
++      } else if (ticks > 180) {
++        _reset();
++      } else {
++        _watch(round, ticks + 1);
++      }
++    });
++  }
++
++  /// Hands over what the page ended with: an address or a code.
++  Future<void> submit(String value) async {
++    final round = _round;
++    try {
++      await api().submitSubscriptionCallback(value);
++      if (_over(round)) return;
++      pasteSent = true;
++      notifyListeners();
++    } catch (e) {
++      if (!_over(round)) onFailed(FriendlyError.describeGeneric(e));
++    }
++  }
++
++  Future<void> cancel() async {
++    _reset();
++    try {
++      await cancelLogin();
++    } catch (e) {
++      debugPrint('sign_in: cancel failed: $e');
++    }
++  }
++
++  void _fail(String error) {
++    _reset();
++    onFailed(error);
++  }
++
++  void _reset() {
++    _next?.cancel();
++    _round++;
++    provider = page = preparing = '';
++    noBrowser = pasteSent = false;
++    if (!_disposed) notifyListeners();
++  }
++
++  @override
++  void dispose() {
++    _disposed = true;
++    _next?.cancel();
++    super.dispose();
++  }
++}
+diff --git a/frontend/lib/widgets/subscriptions/sign_in_progress.dart b/frontend/lib/widgets/subscriptions/sign_in_progress.dart
+new file mode 100644
+index 00000000..9ee35234
+--- /dev/null
++++ b/frontend/lib/widgets/subscriptions/sign_in_progress.dart
+@@ -0,0 +1,212 @@
++import 'package:flutter/material.dart';
++
++import '../../core/clipboard_copy.dart';
++import '../../core/l10n.dart';
++import '../../core/theme.dart';
++import '../../models/subscriptions.dart';
++import 'sign_in.dart';
++
++/// What a person sees while a sign-in goes on: what is being waited for, the address
++/// of the page, and the field for what the page asked to bring back.
++class SignInProgress extends StatelessWidget {
++  final SubscriptionSignIn signIn;
++  final SubscriptionLogin login;
++  const SignInProgress({super.key, required this.signIn, required this.login});
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = MemoTheme.of(context);
++    final small = TextStyle(fontSize: 12, height: 1.4, color: theme.textDim);
++    final page = signIn.page;
++    final bringBack = login.needsPaste && !signIn.pasteSent;
++    final waitsFor = signIn.pasteSent
++        ? L10n.t('subs_paste_sent')
++        : signIn.preparing.isNotEmpty
++            ? L10n.t('subs_program_coming')
++            : L10n.t(page.isEmpty ? 'subs_page_coming' : 'subs_waiting');
++    return Column(
++      crossAxisAlignment: CrossAxisAlignment.start,
++      children: [
++        Row(
++          children: [
++            const SizedBox(width: 14, height: 14, child: CircularProgressIndicator(strokeWidth: 2)),
++            const SizedBox(width: 10),
++            Expanded(child: Text(waitsFor, style: small)),
++          ],
++        ),
++        if (page.isNotEmpty) ...[
++          const SizedBox(height: 10),
++          Text(
++            L10n.t(signIn.noBrowser ? 'subs_no_browser' : 'subs_link_hint'),
++            style: signIn.noBrowser ? small.copyWith(color: MemoTheme.warningOrange) : small.copyWith(fontSize: 11),
++          ),
++          const SizedBox(height: 4),
++          _PageAddress(url: page, onOpen: signIn.openAgain),
++        ],
++        // The vendor sends the code to the computer that Memo runs on. When the
++        // browser is on another one, or the page only shows a code, the person
++        // brings it back.
++        if (bringBack) ...[
++          const SizedBox(height: 12),
++          _BringBackBox(onSubmit: signIn.submit, code: login.pasteCode),
++        ],
++      ],
++    );
++  }
++}
++
++/// The address of the page, with a button to take it along and one to open it again.
++class _PageAddress extends StatelessWidget {
++  final String url;
++  final VoidCallback onOpen;
++  const _PageAddress({required this.url, required this.onOpen});
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = MemoTheme.of(context);
++    return Container(
++      padding: const EdgeInsets.fromLTRB(12, 8, 6, 8),
++      decoration: BoxDecoration(
++        color: theme.bgHover,
++        borderRadius: BorderRadius.circular(8),
++        border: Border.all(color: theme.borderSoft),
++      ),
++      child: Row(
++        children: [
++          Expanded(
++            child: SelectableText(
++              url,
++              maxLines: 2,
++              style: TextStyle(
++                fontFamily: MemoTheme.monoFont,
++                fontSize: 11,
++                color: theme.textDim,
++              ),
++            ),
++          ),
++          IconButton(
++            tooltip: L10n.t('copy'),
++            icon: const Icon(Icons.copy_rounded, size: 15),
++            onPressed: () async {
++              final ok = await copyToClipboard(url);
++              if (!context.mounted) return;
++              ScaffoldMessenger.of(context).showSnackBar(
++                SnackBar(
++                  content: Text(L10n.t(ok ? 'copied' : 'copy_failed')),
++                  duration: const Duration(seconds: 1),
++                ),
++              );
++            },
++          ),
++          IconButton(
++            tooltip: L10n.t('subs_open_again'),
++            icon: const Icon(Icons.open_in_new_rounded, size: 15),
++            onPressed: onOpen,
++          ),
++        ],
++      ),
++    );
++  }
++}
++
++/// What a sign-in started away from the browser needs: the OAuth callback URL
++/// copied off the (empty) localhost page the vendor redirected to, pasted back
++/// so the sidecar can finish exchanging the code.
++///
++/// Every vendor registers a loopback `redirect_uri` and refuses any other —
++/// Google's authorize endpoint answers `redirect_uri_mismatch` for a public
++/// host and "device_id and device_name are required for private IP" for a LAN
++/// one (both verified live against the pinned binary's client id) — so the
++/// code can only ever arrive on the machine running the sidecar. The sidecar
++/// says as much itself: "To authenticate from a remote machine, an SSH tunnel
++/// may be required", then asks for the URL on stdin.
++class _BringBackBox extends StatefulWidget {
++  final Future<void> Function(String value) onSubmit;
++
++  /// The page ended with a code instead of an address.
++  final bool code;
++  const _BringBackBox({required this.onSubmit, this.code = false});
++
++  @override
++  State<_BringBackBox> createState() => _BringBackBoxState();
++}
++
++class _BringBackBoxState extends State<_BringBackBox> {
++  final _ctrl = TextEditingController();
++  bool _busy = false;
++
++  @override
++  void dispose() {
++    _ctrl.dispose();
++    super.dispose();
++  }
++
++  Future<void> _send() async {
++    final value = _ctrl.text.trim();
++    if (value.isEmpty || _busy) return;
++    setState(() => _busy = true);
++    await widget.onSubmit(value);
++    if (mounted) setState(() => _busy = false);
++  }
++
++  @override
++  Widget build(BuildContext context) {
++    final theme = MemoTheme.of(context);
++    return Container(
++      width: double.infinity,
++      padding: const EdgeInsets.all(12),
++      decoration: BoxDecoration(
++        color: theme.bgHover,
++        borderRadius: BorderRadius.circular(8),
++        border: Border.all(color: MemoTheme.accent.withValues(alpha: 0.5)),
++      ),
++      child: Column(
++        crossAxisAlignment: CrossAxisAlignment.start,
++        children: [
++          Text(
++            L10n.t(widget.code ? 'subs_code_title' : 'subs_paste_title'),
++            style: TextStyle(
++              fontSize: 12,
++              fontWeight: FontWeight.w600,
++              color: theme.textMain,
++            ),
++          ),
++          const SizedBox(height: 6),
++          Text(
++            L10n.t(widget.code ? 'subs_code_body' : 'subs_paste_body'),
++            style: TextStyle(fontSize: 11, color: theme.textDim, height: 1.4),
++          ),
++          const SizedBox(height: 8),
++          TextField(
++            controller: _ctrl,
++            enabled: !_busy,
++            minLines: 1,
++            maxLines: 3,
++            style: const TextStyle(fontFamily: MemoTheme.monoFont, fontSize: 11),
++            decoration: InputDecoration(
++              isDense: true,
++              hintText: L10n.t(widget.code ? 'subs_code_field' : 'subs_paste_field'),
++              hintStyle: TextStyle(fontSize: 11, color: theme.textDim),
++              border: const OutlineInputBorder(),
++            ),
++            onSubmitted: (_) => _send(),
++          ),
++          const SizedBox(height: 8),
++          // Wrap, not Row: Turkish runs longer than English and this button
++          // overflows the panel in one language but not the other.
++          Wrap(
++            spacing: 8,
++            runSpacing: 8,
++            children: [
++              FilledButton.icon(
++                onPressed: _busy ? null : _send,
++                icon: const Icon(Icons.login_rounded, size: 16),
++                label: Text(L10n.t('subs_paste_send')),
++              ),
++            ],
++          ),
++        ],
++      ),
++    );
++  }
++}

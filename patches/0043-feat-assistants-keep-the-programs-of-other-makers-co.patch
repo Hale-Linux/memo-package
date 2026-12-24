@@ -1,0 +1,1706 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 15:41:00 +0300
+Subject: [PATCH] feat(assistants): keep the programs of other makers confined
+ in a system Memo
+
+Nothing of the session, of Hale or of the person's files is in reach of them, and
+what they renew in their sign-in is checked before it goes back. Their system tools
+are asked for by Memo, which says who wants them. Apps start beside Memo's service.
+---
+ cli_mcp.go                             |  23 +-
+ internal/agent/tools/applaunch_unix.go |  18 ++
+ internal/agent/tools_os.go             |   2 +-
+ internal/agent/tools_os_agent.go       |  19 +-
+ internal/agentcli/claude_code.go       |   2 +-
+ internal/agentcli/codex.go             |   2 +-
+ internal/agentcli/home.go              | 360 +++++++++++++++++++++++++
+ internal/agentcli/opencode.go          |   2 +-
+ internal/agentcli/run.go               |  30 ++-
+ internal/app/app.go                    |   4 +-
+ internal/app/assistant_runs.go         |  98 ++++++-
+ internal/app/assistants.go             |  10 +
+ internal/app/assistants_signin.go      |   2 +-
+ internal/app/cli_status.go             |  22 +-
+ internal/app/cli_stream.go             |  19 +-
+ internal/app/subs_claude.go            |  22 +-
+ internal/confine/confine.go            |  96 +++++++
+ internal/confine/confine_linux.go      | 273 +++++++++++++++++++
+ internal/confine/confine_other.go      |  14 +
+ internal/confine/kernel_linux.go       | 119 ++++++++
+ internal/mcpserver/bridge.go           |   9 +
+ internal/mcpserver/mcpserver.go        |   5 +-
+ internal/mcpserver/system.go           |  23 +-
+ internal/osbridge/client.go            |   3 +
+ internal/provider/provider.go          |   4 +-
+ main.go                                |   2 +
+ 26 files changed, 1124 insertions(+), 59 deletions(-)
+ create mode 100644 internal/agentcli/home.go
+ create mode 100644 internal/confine/confine.go
+ create mode 100644 internal/confine/confine_linux.go
+ create mode 100644 internal/confine/confine_other.go
+ create mode 100644 internal/confine/kernel_linux.go
+
+diff --git a/cli_mcp.go b/cli_mcp.go
+index 8909ba0a..70a6a5b7 100644
+--- a/cli_mcp.go
++++ b/cli_mcp.go
+@@ -27,6 +27,7 @@ import (
+ import (
+ 	"memo/internal/agent"
+ 	"memo/internal/bysystem"
++	"memo/internal/confine"
+ 	"memo/internal/provider"
+ )
+ 
+@@ -243,6 +244,9 @@ func mcpServeCmd(port int, token string, autoStart bool) int {
+ 		return 2
+ 	}
+ 
++	if socket := os.Getenv(confine.SocketEnv); socket != "" {
++		return mcpServeConfined(socket, token)
++	}
+ 	bysystem.FindSession()
+ 	refreshMCPSkills()
+ 
+@@ -294,9 +298,6 @@ func mcpServeCmd(port int, token string, autoStart bool) int {
+ 		OnSession: attached.refresh,
+ 		Version:   strings.TrimSpace(versionFile),
+ 		RunSystem: func(ctx context.Context, c mcpserver.SystemCall) (string, error) {
+-			if c.Asked != "" {
+-				ctx = agent.WithAskedFor(ctx, c.Asked)
+-			}
+ 			return system.Run(ctx, c.Client, c.Tool, c.Args)
+ 		},
+ 	}
+@@ -311,6 +312,22 @@ func mcpServeCmd(port int, token string, autoStart bool) int {
+ 	return 0
+ }
+ 
++// mcpServeConfined is the bridge of an assistant that Memo runs for the person. Memo is
++// there as long as the assistant is.
++func mcpServeConfined(socket, token string) int {
++	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
++	defer stop()
++	workdir, _ := os.Getwd()
++	err := mcpserver.Bridge(ctx, &mcp.StdioTransport{}, mcpserver.BridgeConfig{
++		Remote: mcpserver.SocketTransport(socket, token, workdir), Version: strings.TrimSpace(versionFile),
++	})
++	if err != nil && !errors.Is(err, context.Canceled) {
++		fmt.Fprintln(os.Stderr, "memo mcp:", explainMCPError(err))
++		return 1
++	}
++	return 0
++}
++
+ // isAppImageCopy reports whether exe is the copy of the program an AppImage
+ // leaves in ~/.memo/bin for connected agents (run_memo.sh). The engines stay in
+ // the AppImage. A Memo started from the copy would hold the port, and the app,
+diff --git a/internal/agent/tools/applaunch_unix.go b/internal/agent/tools/applaunch_unix.go
+index 1e64db84..55e9b26d 100644
+--- a/internal/agent/tools/applaunch_unix.go
++++ b/internal/agent/tools/applaunch_unix.go
+@@ -16,6 +16,8 @@ import (
+ 	"memo/internal/procjob"
+ )
+ 
++import "memo/internal/bysystem"
++
+ // launchSettle is how long startDetached watches a freshly started app for
+ // an immediate failure. A var so tests can shorten it.
+ var launchSettle = 1500 * time.Millisecond
+@@ -42,6 +44,13 @@ func startDetached(argv []string) error {
+ 	if err != nil {
+ 		return err
+ 	}
++	inSession := bysystem.Installed()
++	if inSession {
++		argv = append(besideMemo, append([]string{path}, argv[1:]...)...)
++		if path, err = exec.LookPath(argv[0]); err != nil {
++			return err
++		}
++	}
+ 	cmd := exec.Command(path, argv[1:]...)
+ 	cmd.SysProcAttr = procjob.DetachedAttr()
+ 	if home, err := os.UserHomeDir(); err == nil {
+@@ -71,10 +80,19 @@ func startDetached(argv []string) error {
+ 		// Still running: it is up. The goroutine above keeps waiting so the
+ 		// process is reaped whenever it exits; stop collecting its stderr.
+ 		stderr.stop()
++		if inSession {
++			_ = cmd.Process.Kill() // it only waited; the app belongs to the session
++		}
+ 		return nil
+ 	}
+ }
+ 
++// besideMemo starts an app where the ones from the menu are. Below the service of a
++// Memo of the system it would end with Memo, could gain no rights, and what a person
++// types in a terminal opened that way would count as something Memo does.
++var besideMemo = []string{"systemd-run", "--user", "--quiet", "--collect", "--wait", "--slice=app.slice",
++	"--property=KillMode=process", "--property=WorkingDirectory=~", "--"}
++
+ // lockedBuffer is a bytes.Buffer safe to write from the process's stderr
+ // copier while startDetached reads it, and capped so a chatty app that keeps
+ // running cannot grow it forever.
+diff --git a/internal/agent/tools_os.go b/internal/agent/tools_os.go
+index 32c8d3a3..6a42ed67 100644
+--- a/internal/agent/tools_os.go
++++ b/internal/agent/tools_os.go
+@@ -105,7 +105,7 @@ func runOSTool(ctx context.Context, client *osbridge.Client, reasons *osReasons,
+ 	if err != nil {
+ 		return "", fmt.Errorf("%s: %w", name, err)
+ 	}
+-	req := osbridge.ActionRequest{Tool: name, Action: args["action"], TargetSubvol: args["target_subvol"]}
++	req := osbridge.ActionRequest{Tool: name, Action: args["action"], TargetSubvol: args["target_subvol"], Assistant: assistantFrom(ctx)}
+ 	if req.Action == "" {
+ 		return "", fmt.Errorf("%s: \"action\" is required", name)
+ 	}
+diff --git a/internal/agent/tools_os_agent.go b/internal/agent/tools_os_agent.go
+index 20885b9c..09436f55 100644
+--- a/internal/agent/tools_os_agent.go
++++ b/internal/agent/tools_os_agent.go
+@@ -38,7 +38,7 @@ func (s *SystemToolFor) Run(ctx context.Context, who, name string, rawArgs json.
+ 		return "", fmt.Errorf("%s: %w", name, err)
+ 	}
+ 	// In a chat Memo asks before it runs a free command. Nobody would ask here.
+-	if osDanger(rawArgs) != Safe {
++	if osDanger(rawArgs) != Safe && assistantFrom(ctx) == "" {
+ 		return "", errOwnTerminal
+ 	}
+ 	reason := AskedFor(ctx) // it answers in a chat of Memo: the person's own words
+@@ -52,3 +52,20 @@ func (s *SystemToolFor) Run(ctx context.Context, who, name string, rawArgs json.
+ 	}
+ 	return runOSTool(WithAskedFor(ctx, reason), s.client, &s.reasons, name, clean)
+ }
++
++type assistantKey struct{}
++
++// WithAssistant names the assistant in whose answer the tools of this context run. The
++// caller has asked the person about what RunsFreeCommand.
++func WithAssistant(ctx context.Context, id string) context.Context {
++	return context.WithValue(ctx, assistantKey{}, id)
++}
++
++func assistantFrom(ctx context.Context) string {
++	id, _ := ctx.Value(assistantKey{}).(string)
++	return id
++}
++
++// RunsFreeCommand reports whether a call of a system tool carries a command that the
++// person has to see first.
++func RunsFreeCommand(rawArgs json.RawMessage) bool { return osDanger(rawArgs) != Safe }
+diff --git a/internal/agentcli/claude_code.go b/internal/agentcli/claude_code.go
+index 74b7e211..bcdd5093 100644
+--- a/internal/agentcli/claude_code.go
++++ b/internal/agentcli/claude_code.go
+@@ -178,7 +178,7 @@ func (c *ClaudeCodeCLI) ChatCompletionStream(ctx context.Context, req provider.C
+ 	}
+ 	userMsg = withPicturePaths(userMsg, req.CLI.Pictures) // it reads them itself
+ 	return run(ctx, req, program{
+-		path: c.binaryPath, name: "claude CLI", args: args, env: env, message: userMsg,
++		id: "claude-code", path: c.binaryPath, name: "claude CLI", args: args, env: env, message: userMsg,
+ 		parse: func(line []byte) []streamEvent {
+ 			ev, ok := parseStreamJSONLine(line)
+ 			if !ok {
+diff --git a/internal/agentcli/codex.go b/internal/agentcli/codex.go
+index 78b52c75..f917adaa 100644
+--- a/internal/agentcli/codex.go
++++ b/internal/agentcli/codex.go
+@@ -134,7 +134,7 @@ func (c *CodexCLI) ChatCompletionStream(ctx context.Context, req provider.ChatRe
+ 		args = append(args, "-i", path)
+ 	}
+ 	return run(ctx, req, program{
+-		path: c.binaryPath, name: "codex CLI", args: args, message: userMsg, stdinArg: "-",
++		id: "codex", path: c.binaryPath, name: "codex CLI", args: args, message: userMsg, stdinArg: "-",
+ 		parse: func(line []byte) []streamEvent {
+ 			if ev, ok := parseCodexJSONLine(line); ok {
+ 				return []streamEvent{ev}
+diff --git a/internal/agentcli/home.go b/internal/agentcli/home.go
+new file mode 100644
+index 00000000..e895cfdf
+--- /dev/null
++++ b/internal/agentcli/home.go
+@@ -0,0 +1,360 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package agentcli
++
++import (
++	"bytes"
++	"context"
++	"crypto/sha256"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"io"
++	"os"
++	"os/exec"
++	"path"
++	"path/filepath"
++	"regexp"
++	"strings"
++	"sync"
++
++	"memo/internal/config"
++	"memo/internal/confine"
++	"memo/internal/fileutil"
++	"memo/internal/logx"
++)
++
++// In a Memo of the system every program of another maker runs confined (package
++// confine), in a home of its own: assistants/ID/home in Memo's data. The person's own
++// ~/.claude and the like hold more than a sign-in. What stands in them is run by the
++// same program when the person starts it by hand, unconfined, so nothing from inside
++// may get there but the renewed sign-in itself, checked.
++
++// Confined reports whether the programs run that way here.
++func Confined() bool { return askedOnly() }
++
++// Usable is nil when the programs can run here, confined where they have to be.
++func Usable() error {
++	if !Confined() {
++		return nil
++	}
++	return confine.Possible()
++}
++
++// sharedFile is a file of the person's home that a program needs in its own.
++type sharedFile struct {
++	inside string
++	real   func(home string) string
++	in     func(theirs []byte) []byte // what the program gets of it, nil = nothing
++	// out merges what the program made of it into the person's own, for a sign-in only.
++	// trusted: the person has just signed in or out with it. nil = no.
++	out func(mine, theirs []byte, trusted bool) ([]byte, bool)
++}
++
++func below(env string, parts ...string) func(string) string {
++	return func(home string) string {
++		if dir := os.Getenv(env); env != "" && dir != "" {
++			return filepath.Join(dir, parts[len(parts)-1])
++		}
++		return filepath.Join(append([]string{home}, parts...)...)
++	}
++}
++
++func same(raw []byte) []byte { return raw }
++
++var sharedFiles = map[string][]sharedFile{
++	"claude-code": {
++		{".claude/.credentials.json", below("CLAUDE_CONFIG_DIR", ".claude", ".credentials.json"), claudeIn, claudeOut},
++		{".claude/settings.json", below("CLAUDE_CONFIG_DIR", ".claude", "settings.json"), claudeSettings, nil},
++		{".claude.json", below("", ".claude.json"), func(raw []byte) []byte { return only(raw, "primaryApiKey") }, nil},
++	},
++	"codex": {
++		{".codex/auth.json", below("CODEX_HOME", ".codex", "auth.json"), same, codexOut},
++		{".codex/config.toml", below("CODEX_HOME", ".codex", "config.toml"), same, nil},
++	},
++	"opencode": {
++		{".local/share/opencode/auth.json", below("", ".local", "share", "opencode", "auth.json"), same, openCodeOut},
++		{".config/opencode/opencode.json", below("", ".config", "opencode", "opencode.json"), same, nil},
++		{".config/opencode/opencode.jsonc", below("", ".config", "opencode", "opencode.jsonc"), same, nil},
++	},
++}
++
++const claudeSignIn = "claudeAiOauth"
++
++func only(raw []byte, key string) []byte {
++	var all map[string]json.RawMessage
++	if json.Unmarshal(raw, &all) != nil || all[key] == nil {
++		return nil
++	}
++	out, _ := json.Marshal(map[string]json.RawMessage{key: all[key]})
++	return out
++}
++
++func claudeIn(raw []byte) []byte { return only(raw, claudeSignIn) }
++
++func claudeOut(mine, theirs []byte, trusted bool) ([]byte, bool) {
++	var sign struct {
++		OAuth struct {
++			Access string `json:"accessToken"`
++		} `json:"claudeAiOauth"`
++	}
++	all, now := map[string]json.RawMessage{}, map[string]json.RawMessage{}
++	_ = json.Unmarshal(theirs, &all)
++	_ = json.Unmarshal(mine, &now)
++	switch {
++	case json.Unmarshal(mine, &sign) == nil && sign.OAuth.Access != "":
++		if all[claudeSignIn] == nil && !trusted {
++			return nil, false // the person has signed out meanwhile
++		}
++		all[claudeSignIn] = now[claudeSignIn]
++	case !trusted:
++		return nil, false
++	default:
++		delete(all, claudeSignIn)
++	}
++	if len(all) == 0 {
++		return nil, true
++	}
++	out, err := json.Marshal(all)
++	return out, err == nil
++}
++
++var claudeAccess = regexp.MustCompile(`^(ANTHROPIC_|CLAUDE_CODE_USE_)[A-Z_]+$`)
++
++// claudeSettings keeps the ways to a model. Hooks, helpers and rules for permissions
++// have no place in an answer to a chat.
++func claudeSettings(raw []byte) []byte {
++	var all struct {
++		Model string            `json:"model,omitempty"`
++		Env   map[string]string `json:"env,omitempty"`
++	}
++	if json.Unmarshal(raw, &all) != nil {
++		return nil
++	}
++	for name := range all.Env {
++		if !claudeAccess.MatchString(name) {
++			delete(all.Env, name)
++		}
++	}
++	out, _ := json.Marshal(all)
++	return out
++}
++
++func codexOut(mine, theirs []byte, trusted bool) ([]byte, bool) {
++	type sign struct {
++		Key    string `json:"OPENAI_API_KEY"`
++		Tokens struct {
++			Access  string `json:"access_token"`
++			Account string `json:"account_id"`
++		} `json:"tokens"`
++	}
++	var now, was sign
++	if json.Unmarshal(mine, &now) != nil || now.Key == "" && now.Tokens.Access == "" {
++		return nil, trusted
++	}
++	_ = json.Unmarshal(theirs, &was)
++	return mine, trusted || len(theirs) > 0 && now.Key == was.Key && now.Tokens.Account == was.Tokens.Account
++}
++
++// openCodeOut takes new values for the makers that the person has signed in to, never
++// a new entry or another kind of one.
++func openCodeOut(mine, theirs []byte, trusted bool) ([]byte, bool) {
++	kind := func(raw json.RawMessage) string {
++		var e struct {
++			Type string `json:"type"`
++		}
++		_ = json.Unmarshal(raw, &e)
++		return e.Type
++	}
++	var now, was map[string]json.RawMessage
++	if json.Unmarshal(mine, &now) != nil || json.Unmarshal(theirs, &was) != nil {
++		return nil, false
++	}
++	for maker, entry := range now {
++		if old, ok := was[maker]; ok && kind(old) == kind(entry) && kind(entry) != "wellknown" {
++			was[maker] = entry
++		}
++	}
++	out, err := json.Marshal(was)
++	return out, err == nil
++}
++
++// ── the exchange ─────────────────────────────────────────────────────────
++
++const maxShared = 1 << 20
++
++var exchanging sync.Mutex
++
++func homeOf(id string) (string, error) {
++	dir, err := filepath.Abs(config.DataPath("assistants", id, "home"))
++	if err != nil {
++		return "", err
++	}
++	return dir, os.MkdirAll(dir, 0o700)
++}
++
++func mark(raw []byte) string {
++	if raw == nil {
++		return ""
++	}
++	sum := sha256.Sum256(raw)
++	return hex.EncodeToString(sum[:])
++}
++
++// exchange brings both sides together: the person's own file wins where it changed,
++// else a renewed sign-in goes out. The program may have left anything in its home, so
++// it is only touched through os.Root, which follows no link out of it.
++func exchange(id string, trusted bool) error {
++	exchanging.Lock()
++	defer exchanging.Unlock()
++	home, err := os.UserHomeDir()
++	if err != nil {
++		return err
++	}
++	dir, err := homeOf(id)
++	if err != nil {
++		return err
++	}
++	root, err := os.OpenRoot(dir)
++	if err != nil {
++		return err
++	}
++	defer root.Close()
++	seenPath := filepath.Join(filepath.Dir(dir), "exchanged.json")
++	seen := map[string][2]string{} // by the file: the mark of theirs and of mine
++	if raw, err := os.ReadFile(seenPath); err == nil {
++		_ = json.Unmarshal(raw, &seen)
++	}
++	for _, f := range sharedFiles[id] {
++		real := f.real(home)
++		theirs, err := readFile(os.Open(real))
++		if err != nil {
++			return err
++		}
++		mine, err := readFile(root.Open(f.inside))
++		if err != nil {
++			return err
++		}
++		was := seen[f.inside]
++		if f.out != nil && mark(mine) != was[1] && (trusted || mark(theirs) == was[0]) {
++			if merged, ok := f.out(mine, theirs, trusted); ok {
++				if err := replace(real, merged); err != nil {
++					return err
++				}
++				theirs = merged
++			}
++		}
++		var give []byte
++		if theirs != nil {
++			give = f.in(theirs)
++		}
++		if !bytes.Equal(give, mine) || (give == nil) != (mine == nil) {
++			if err := put(root, f.inside, give); err != nil {
++				return err
++			}
++		}
++		seen[f.inside] = [2]string{mark(theirs), mark(give)}
++	}
++	raw, _ := json.Marshal(seen)
++	return fileutil.AtomicWrite(seenPath, raw, 0o600)
++}
++
++func readFile(f *os.File, err error) ([]byte, error) {
++	if errors.Is(err, os.ErrNotExist) {
++		return nil, nil
++	}
++	if err != nil {
++		return nil, err
++	}
++	defer f.Close()
++	if st, err := f.Stat(); err != nil || !st.Mode().IsRegular() || st.Size() > maxShared {
++		return nil, errors.New("a sign-in is not a file that can be read")
++	}
++	raw, err := io.ReadAll(io.LimitReader(f, maxShared))
++	if raw == nil && err == nil {
++		raw = []byte{}
++	}
++	return raw, err
++}
++
++func replace(real string, raw []byte) error {
++	if raw == nil {
++		if err := os.Remove(real); !errors.Is(err, os.ErrNotExist) {
++			return err
++		}
++		return nil
++	}
++	if to, err := filepath.EvalSymlinks(real); err == nil {
++		real = to // the person keeps it somewhere else
++	}
++	if err := os.MkdirAll(filepath.Dir(real), 0o700); err != nil {
++		return err
++	}
++	return fileutil.AtomicWrite(real, raw, 0o600)
++}
++
++func put(root *os.Root, name string, raw []byte) error {
++	if raw == nil {
++		if err := root.Remove(name); !errors.Is(err, os.ErrNotExist) {
++			return err
++		}
++		return nil
++	}
++	if err := root.MkdirAll(path.Dir(name), 0o700); err != nil {
++		return err
++	}
++	if err := root.WriteFile(name+".new", raw, 0o600); err != nil {
++		return err
++	}
++	return root.Rename(name+".new", name)
++}
++
++// ── starting a program ───────────────────────────────────────────────────
++
++// Launch is one start of the program of the assistant ID.
++type Launch struct {
++	ID, Path string
++	Args     []string
++	Env      []string
++	Dir      string // the folder that the person chose
++	Read     []string
++	Write    []string
++	Socket   string
++}
++
++// Prepare makes the command for l, confined where it has to be. ended is called when
++// the program has ended; trusted says that the person signed in or out with it.
++func Prepare(ctx context.Context, l Launch) (cmd *exec.Cmd, ended func(trusted bool), err error) {
++	if !Confined() {
++		cmd = execCommandContext(ctx, l.Path, l.Args...)
++		cmd.Env = append(os.Environ(), l.Env...)
++		cmd.Dir = l.Dir
++		return cmd, func(bool) {}, nil
++	}
++	if err := confine.Possible(); err != nil {
++		return nil, nil, err
++	}
++	home, err := homeOf(l.ID)
++	if err != nil {
++		return nil, nil, err
++	}
++	if err := exchange(l.ID, false); err != nil {
++		return nil, nil, err
++	}
++	program := l.Path
++	if !strings.ContainsRune(program, filepath.Separator) {
++		if program, err = exec.LookPath(program); err != nil {
++			return nil, nil, err
++		}
++	}
++	cmd, err = confine.Command(ctx, confine.Start{Program: program, Args: l.Args, Home: home, Dir: l.Dir, Read: l.Read, Write: l.Write,
++		Socket: l.Socket, Env: append([]string{"DISABLE_AUTOUPDATER=1"}, l.Env...)})
++	if err != nil {
++		return nil, nil, err
++	}
++	return cmd, func(trusted bool) {
++		if err := exchange(l.ID, trusted); err != nil {
++			logx.Printf("assistants: the sign-in of %s was not brought together: %v", l.ID, err)
++		}
++	}, nil
++}
+diff --git a/internal/agentcli/opencode.go b/internal/agentcli/opencode.go
+index 24b71caf..ab354ce6 100644
+--- a/internal/agentcli/opencode.go
++++ b/internal/agentcli/opencode.go
+@@ -74,7 +74,7 @@ func (c *OpenCodeCLI) ChatCompletionStream(ctx context.Context, req provider.Cha
+ 		args = append(args, "--file", path)
+ 	}
+ 	return run(ctx, req, program{
+-		path: c.binaryPath, name: "OpenCode", args: args, message: message,
++		id: "opencode", path: c.binaryPath, name: "OpenCode", args: args, message: message,
+ 		env:   []string{"OPENCODE_CONFIG_CONTENT=" + openCodeSettings(req)},
+ 		parse: parseOpenCodeLine,
+ 	})
+diff --git a/internal/agentcli/run.go b/internal/agentcli/run.go
+index 6972e007..807692dd 100644
+--- a/internal/agentcli/run.go
++++ b/internal/agentcli/run.go
+@@ -8,7 +8,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
+-	"os"
++	"slices"
+ 	"strings"
+ 	"time"
+ 
+@@ -28,6 +28,7 @@ func limited(req provider.ChatRequest) bool { return askedOnly() && req.WorkDir
+ 
+ // program is one start of an agent.
+ type program struct {
++	id         string // of the assistant
+ 	path, name string
+ 	args, env  []string
+ 	message    string
+@@ -47,25 +48,25 @@ func run(ctx context.Context, req provider.ChatRequest, p program) (<-chan provi
+ 		args = append(args, p.stdinArg)
+ 	}
+ 	ctx, cancel := context.WithCancel(ctx)
+-	cmd := execCommandContext(ctx, p.path, args...)
++	l := Launch{ID: p.id, Path: p.path, Args: args, Env: p.env, Dir: req.WorkDir, Read: append(slices.Clone(req.CLI.ReadDirs), req.CLI.Pictures...)}
++	if m := req.CLI.Memo; m != nil {
++		l.Env = append(l.Env, provider.RunTokenEnv+"="+m.RunToken)
++		for k, v := range m.Env {
++			l.Env = append(l.Env, k+"="+v)
++		}
++		l.Socket = m.Socket
++	}
++	cmd, ended, err := Prepare(ctx, l)
++	if err != nil {
++		cancel()
++		return nil, fmt.Errorf("%s: %w", p.name, err)
++	}
+ 	if long {
+ 		cmd.Stdin = strings.NewReader(p.message)
+ 	}
+ 	cmd.WaitDelay = cliProcessWaitDelay
+ 	cmd.SysProcAttr = newSysProcAttr()
+ 	cmd.Cancel = func() error { return killProcessGroup(cmd) }
+-	cmd.Env = append(os.Environ(), p.env...)
+-	if m := req.CLI.Memo; m != nil {
+-		cmd.Env = append(cmd.Env, provider.RunTokenEnv+"="+m.RunToken)
+-		for k, v := range m.Env {
+-			cmd.Env = append(cmd.Env, k+"="+v)
+-		}
+-	}
+-	if req.WorkDir != "" {
+-		cmd.Dir = req.WorkDir
+-	} else if limited(req) {
+-		cmd.Dir = req.CLI.EmptyDir
+-	}
+ 	stdout, err := cmd.StdoutPipe()
+ 	if err != nil {
+ 		cancel()
+@@ -82,6 +83,7 @@ func run(ctx context.Context, req provider.ChatRequest, p program) (<-chan provi
+ 	go func() {
+ 		defer close(ch)
+ 		defer cancel()
++		defer ended(false)
+ 		scanner := bufio.NewScanner(stdout)
+ 		scanner.Buffer(make([]byte, 0, 64*1024), 10*1024*1024)
+ 		var sessionID string
+diff --git a/internal/app/app.go b/internal/app/app.go
+index cbdaf9d2..7ba61f76 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -420,7 +420,9 @@ type App struct {
+ 	// codexLogin signs in to Codex itself (assistants_signin.go).
+ 	codexLogin claudeCodeAccount
+ 	// assistantRuns are the answers that other assistants are giving now.
+-	assistantRuns assistantRuns
++	systemToolsOnce sync.Once
++	systemTools     *agent.SystemToolFor // for assistants that Memo runs
++	assistantRuns   assistantRuns
+ 	// assistantOut remembers whose sign-in was refused.
+ 	assistantOut signedOutAssistants
+ 	// subs is the CLIProxyAPI sidecar manager (see subs.go), created lazily.
+diff --git a/internal/app/assistant_runs.go b/internal/app/assistant_runs.go
+index f0f90702..c1b9cfb0 100644
+--- a/internal/app/assistant_runs.go
++++ b/internal/app/assistant_runs.go
+@@ -4,8 +4,11 @@ package app
+ 
+ import (
+ 	"context"
++	"crypto/subtle"
+ 	"encoding/json"
+ 	"errors"
++	"net"
++	"net/http"
+ 	"os"
+ 	"path/filepath"
+ 	"slices"
+@@ -14,6 +17,7 @@ import (
+ 	"time"
+ 
+ 	"memo/internal/agent"
++	"memo/internal/agent/tools"
+ 	"memo/internal/api"
+ 	"memo/internal/bysystem"
+ 	"memo/internal/config"
+@@ -44,7 +48,7 @@ type assistantRuns struct {
+ 
+ func (r *assistantRuns) begin(c mcpserver.Client, turn *assistantTurn) *assistantRun {
+ 	run := &assistantRun{token: runTokenPrefix + remoteauth.GenerateDeviceToken(), turn: turn}
+-	c.Run, c.Asked = run.token, turn.asked
++	c.Run, c.Asked, c.Assistant = run.token, turn.asked, turn.assistant
+ 	run.client = c
+ 	r.mu.Lock()
+ 	defer r.mu.Unlock()
+@@ -105,7 +109,7 @@ func (r *assistantRuns) ask(ctx context.Context, token string, q mcpserver.Appro
+ // runClient gives a run the rights that its assistant has now.
+ func (a *App) runClient(c mcpserver.Client) (mcpserver.Client, bool) {
+ 	now, ok := mcpBackend{a}.ClientByID(c.ID)
+-	now.Run, now.Asked = c.Run, c.Asked
++	now.Run, now.Asked, now.Assistant = c.Run, c.Asked, c.Assistant
+ 	return now, ok
+ }
+ 
+@@ -164,16 +168,6 @@ func (a *App) connectionFor(o otherAssistant) (provider.CLIServer, mcpserver.Cli
+ 	return server, mcpserver.Client{ID: ownClient(o), Name: o.name, Groups: SystemAgentGroups(), MemoryScope: mcpserver.MemoryScopeGeneral}, true
+ }
+ 
+-// assistantFolder is where an assistant works in a chat without a folder. It is always
+-// the same: Claude Code finds its conversations by it.
+-func assistantFolder() (string, error) {
+-	dir, err := filepath.Abs(config.DataPath("assistants", "work"))
+-	if err != nil {
+-		return "", err
+-	}
+-	return dir, os.MkdirAll(dir, 0o700)
+-}
+-
+ // maxStepResult is how much of what a tool brought is kept with the chat.
+ const maxStepResult = 16 << 10
+ 
+@@ -404,3 +398,83 @@ func cutBytes(s string, limit int) string {
+ 	}
+ 	return strings.ToValidUTF8(s[:limit], "") + "…"
+ }
++
++// RunSystemFor asks the system service for an assistant that answers a chat. The person
++// approves in the chat what holds a free command, and the service decides as always.
++func (b mcpBackend) RunSystemFor(ctx context.Context, c mcpserver.Client, name string, args json.RawMessage) (string, error) {
++	if c.Run == "" || c.Assistant == "" {
++		return "", errMCPNotApproved
++	}
++	if agent.RunsFreeCommand(args) {
++		q := mcpserver.ApprovalRequest{Tool: name, Message: freeCommand(args)}
++		switch answer, err := b.RequestApproval(ctx, c, q); {
++		case err != nil:
++			return "", err
++		case answer != mcpserver.ApprovalGranted:
++			return "", errors.New("the user did not approve this command, so nothing was done")
++		}
++	}
++	b.a.systemToolsOnce.Do(func() { b.a.systemTools = agent.NewSystemToolFor("") })
++	// The pictures that the person sent are found by the chat.
++	ctx = tools.WithWorkingDirSetter(ctx, nil, b.a.assistantRuns.chat(c.Run))
++	ctx = agent.WithAskedFor(agent.WithAssistant(ctx, c.Assistant), c.Asked)
++	return b.a.systemTools.Run(ctx, c.Name, name, args)
++}
++
++// freeCommand is the command itself, as the person has to see it.
++func freeCommand(args json.RawMessage) string {
++	var all map[string]any
++	if json.Unmarshal(args, &all) == nil {
++		if inner, ok := all["args"].(map[string]any); ok {
++			all = inner
++		}
++		if text, ok := all["command"].(string); ok {
++			return text
++		}
++	}
++	return string(args)
++}
++
++// serveRun offers Memo's tools for one answer on a socket of its own. Nothing else of
++// Memo is behind it, and it takes no token but that of the answer.
++func (a *App) serveRun(run *assistantRun) (path string, stop func(), err error) {
++	base := ""
++	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
++		if st, err := os.Stat(filepath.Join(dir, "memo")); err == nil && st.IsDir() {
++			base = filepath.Join(dir, "memo") // the socket's path has to be short
++		}
++	}
++	dir, err := os.MkdirTemp(base, "answer-")
++	if err != nil {
++		return "", nil, err
++	}
++	path = filepath.Join(dir, "tools.sock")
++	l, err := net.Listen("unix", path)
++	if err != nil {
++		_ = os.RemoveAll(dir)
++		return "", nil, err
++	}
++	tools := a.MCPHandler()
++	want := []byte("Bearer " + run.token)
++	srv := &http.Server{ReadHeaderTimeout: 10 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if r.URL.Path != "/mcp" || subtle.ConstantTimeCompare([]byte(r.Header.Get("Authorization")), want) != 1 {
++			http.Error(w, "not found", http.StatusNotFound)
++			return
++		}
++		tools.ServeHTTP(w, r)
++	})}
++	go func() { _ = srv.Serve(l) }()
++	return path, func() {
++		_ = srv.Close()
++		_ = os.RemoveAll(dir)
++	}, nil
++}
++
++func (r *assistantRuns) chat(token string) string {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	if run, ok := r.byToken[token]; ok {
++		return run.turn.chatID
++	}
++	return ""
++}
+diff --git a/internal/app/assistants.go b/internal/app/assistants.go
+index f8c23248..ca2d193c 100644
+--- a/internal/app/assistants.go
++++ b/internal/app/assistants.go
+@@ -16,6 +16,7 @@ import (
+ 
+ 	"memo/internal/agentcli"
+ 	"memo/internal/api"
++	"memo/internal/logx"
+ 	"memo/internal/provider"
+ )
+ 
+@@ -68,6 +69,10 @@ func KnownAssistant(id string) bool {
+ // Assistants lists them all, Memo first.
+ func (a *App) Assistants() []Assistant {
+ 	list := []Assistant{{provider.AssistantMemo, "Memo", assistantReady}}
++	if err := agentcli.Usable(); err != nil {
++		logx.Printf("assistants: %v", err) // none is offered that would run open
++		return list
++	}
+ 	for _, o := range otherAssistants {
+ 		list = append(list, Assistant{o.id, o.name, a.assistantState(o)})
+ 	}
+@@ -285,6 +290,11 @@ func (a *App) NewChatWith(assistant string, activate bool) (string, error) {
+ 
+ // assistantUsable is nil, or says in words what is missing and what to do.
+ func (a *App) assistantUsable(o otherAssistant) error {
++	if agentcli.Usable() != nil {
++		return &WordedError{code: codeAssistantNotReady, text: fmt.Sprintf(a.t(
++			"%s bu bilgisayarda kullanılamıyor: dosyalarından ayrı tutulamıyor.",
++			"%s cannot be used on this computer: it cannot be kept away from your files."), o.name)}
++	}
+ 	switch a.assistantState(o) {
+ 	case assistantMissing:
+ 		return &WordedError{code: codeAssistantNotReady, text: fmt.Sprintf(a.t(
+diff --git a/internal/app/assistants_signin.go b/internal/app/assistants_signin.go
+index d294e76e..840f634b 100644
+--- a/internal/app/assistants_signin.go
++++ b/internal/app/assistants_signin.go
+@@ -38,7 +38,7 @@ func (a *App) startAssistantLogin(id string, open bool) (string, error) {
+ 	case "claude-code":
+ 		return a.startClaudeLogin(who, open)
+ 	case "codex":
+-		url, err := a.codexLogin.startLogin(a.lifecycle(), programLogin{who: who, path: path, args: []string{"login"}}, assistantsChanged)
++		url, err := a.codexLogin.startLogin(a.lifecycle(), programLogin{id: o.id, who: who, path: path, args: []string{"login"}}, assistantsChanged)
+ 		return a.showLoginPage(o.name, url, err, open)
+ 	}
+ 	return "", &WordedError{code: "own_sign_in", text: fmt.Sprintf(a.t(
+diff --git a/internal/app/cli_status.go b/internal/app/cli_status.go
+index caf7c620..5c4bc1c8 100644
+--- a/internal/app/cli_status.go
++++ b/internal/app/cli_status.go
+@@ -4,14 +4,17 @@ package app
+ 
+ import (
+ 	"context"
+-	"os/exec"
+ 	"strings"
+ 	"time"
+ 
+ 	"memo/internal/provider"
+ )
+ 
+-import "memo/internal/agentcli"
++import (
++	"bytes"
++
++	"memo/internal/agentcli"
++)
+ 
+ // CLIStatus reports whether a CLI-backed provider's underlying executable is
+ // actually installed and reachable — the backing data for Settings > CLI
+@@ -60,8 +63,21 @@ func (a *App) GetCLIStatus(cliType string) interface{} {
+ 
+ 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+ 	defer cancel()
+-	if out, err := exec.CommandContext(ctx, path, "--version").Output(); err == nil {
++	if out, err := agentOutput(ctx, provider.AssistantOf(cliType), path, false, "--version"); err == nil {
+ 		st.Version = strings.TrimSpace(string(out))
+ 	}
+ 	return st
+ }
++
++// agentOutput runs the program of an assistant for a short answer.
++func agentOutput(ctx context.Context, id, path string, trusted bool, args ...string) ([]byte, error) {
++	cmd, ended, err := agentcli.Prepare(ctx, agentcli.Launch{ID: id, Path: path, Args: args})
++	if err != nil {
++		return nil, err
++	}
++	var out bytes.Buffer
++	cmd.Stdout = &out
++	err = cmd.Run()
++	ended(trusted && err == nil)
++	return out.Bytes(), err
++}
+diff --git a/internal/app/cli_stream.go b/internal/app/cli_stream.go
+index 5058204d..0acff3ed 100644
+--- a/internal/app/cli_stream.go
++++ b/internal/app/cli_stream.go
+@@ -15,7 +15,10 @@ import (
+ 	"memo/internal/sessions"
+ )
+ 
+-import "memo/internal/agent"
++import (
++	"memo/internal/agent"
++	"memo/internal/confine"
++)
+ 
+ // SetChatCLIProvider/GetChatCLIProvider/SetChatCLIWorkdir/GetChatCLIWorkdir
+ // are thin App-level wrappers over sessions.Manager's per-chat CLI fields,
+@@ -326,11 +329,19 @@ func (a *App) sendCLITurn(ctx context.Context, chatID, userMsg string, file *cli
+ 				run := a.assistantRuns.begin(client, turn)
+ 				defer a.assistantRuns.end(run)
+ 				server.RunToken = run.token
++				if agentcli.Confined() {
++					socket, stop, err := a.serveRun(run)
++					if err != nil {
++						logx.Printf("assistants: %v", err)
++						send(api.StreamChunk{Error: "⚠️ " + a.t("Yardımcı Memo'ya bağlanamadı. Yeniden dene.", "The assistant could not be connected to Memo. Try again."), Done: true})
++						return
++					}
++					defer stop()
++					server = provider.CLIServer{Command: confine.Self, Args: []string{"mcp"}, RunToken: run.token, Socket: socket,
++						Env: map[string]string{confine.SocketEnv: confine.Socket}}
++				}
+ 				req.CLI.Memo = &server
+ 			}
+-			if req.CLI.EmptyDir, err = assistantFolder(); err != nil {
+-				logx.Printf("assistants: %v", err)
+-			}
+ 		}
+ 
+ 		ch, err := p.ChatCompletionStream(cliCtx, req)
+diff --git a/internal/app/subs_claude.go b/internal/app/subs_claude.go
+index 5eb2e771..0fdc6440 100644
+--- a/internal/app/subs_claude.go
++++ b/internal/app/subs_claude.go
+@@ -9,7 +9,6 @@ import (
+ 	"fmt"
+ 	"io"
+ 	"os"
+-	"os/exec"
+ 	"path/filepath"
+ 	"regexp"
+ 	"strings"
+@@ -82,7 +81,7 @@ func (c *claudeCodeAccount) account(ctx context.Context) claudeSignIn {
+ 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+ 	defer cancel()
+ 	// It ends with 1 when nobody is signed in, and still says so on its output.
+-	out, _ := exec.CommandContext(ctx, claude, "auth", "status").Output()
++	out, _ := agentOutput(ctx, "claude-code", claude, false, "auth", "status")
+ 	var now claudeSignIn
+ 	if err := json.Unmarshal(out, &now); err == nil {
+ 		c.known = now
+@@ -152,6 +151,7 @@ func (o *signInOutput) page() string {
+ 
+ // programLogin is how a program of another maker is signed in to.
+ type programLogin struct {
++	id   string // of the assistant
+ 	who  string // what the sign-in is called in SubscriptionLogin.Provider
+ 	path string
+ 	args []string
+@@ -159,7 +159,7 @@ type programLogin struct {
+ }
+ 
+ func claudeLogin(who, claude string) programLogin {
+-	return programLogin{who: who, path: claude, args: []string{"auth", "login", "--claudeai"}, code: true}
++	return programLogin{id: "claude-code", who: who, path: claude, args: []string{"auth", "login", "--claudeai"}, code: true}
+ }
+ 
+ // startLogin runs the sign-in of the program and returns the address of its page.
+@@ -180,8 +180,17 @@ func (c *claudeCodeAccount) startLogin(ctx context.Context, p programLogin, done
+ 		return "", err
+ 	}
+ 	lctx, stop := context.WithTimeout(ctx, claudeLoginLimit)
+-	cmd := exec.CommandContext(lctx, p.path, p.args...)
+-	cmd.Env = append(os.Environ(), "PATH="+dir+string(os.PathListSeparator)+os.Getenv("PATH"), "BROWSER="+filepath.Join(dir, "xdg-open"))
++	path := os.Getenv("PATH")
++	if agentcli.Confined() {
++		path = "/usr/local/bin:/usr/bin:/bin" // what there is inside
++	}
++	cmd, programEnded, err := agentcli.Prepare(lctx, agentcli.Launch{ID: p.id, Path: p.path, Args: p.args, Write: []string{dir},
++		Env: []string{"PATH=" + dir + string(os.PathListSeparator) + path, "BROWSER=" + filepath.Join(dir, "xdg-open")}})
++	if err != nil {
++		stop()
++		_ = os.RemoveAll(dir)
++		return "", err
++	}
+ 	cmd.WaitDelay = 5 * time.Second
+ 	said := &signInOutput{}
+ 	cmd.Stdout, cmd.Stderr = said, said
+@@ -204,6 +213,7 @@ func (c *claudeCodeAccount) startLogin(ctx context.Context, p programLogin, done
+ 	ended := make(chan string, 1) // brings the page of a program that was quick
+ 	go func() {
+ 		err := cmd.Wait()
++		programEnded(err == nil)
+ 		last, _ := os.ReadFile(page)
+ 		_ = stdin.Close()
+ 		stop()
+@@ -385,7 +395,7 @@ func (a *App) logoutClaude() error {
+ 	}
+ 	ctx, cancel := context.WithTimeout(a.lifecycle(), 20*time.Second)
+ 	defer cancel()
+-	out, err := exec.CommandContext(ctx, claude, "auth", "logout").CombinedOutput()
++	out, err := agentOutput(ctx, "claude-code", claude, true, "auth", "logout")
+ 	a.claudeCode.forget()
+ 	assistantsChanged()
+ 	if err != nil {
+diff --git a/internal/confine/confine.go b/internal/confine/confine.go
+new file mode 100644
+index 00000000..727ffd52
+--- /dev/null
++++ b/internal/confine/confine.go
+@@ -0,0 +1,96 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++// Package confine runs the program of another maker so that it can do nothing on the
++// computer but what Memo's tools do for it. It holds without the program's help:
++//
++//   - It sees /usr and /etc, a home of its own, and the folders it was given. The
++//     person's files, Memo's data and keys, /run and /var are not there, and with them
++//     no message bus, no service manager, no system service of Hale and no browser
++//     profile.
++//   - It has its own process and user namespace, and nothing it starts gains rights.
++//   - TCP leads to the ports of the web and of names only, so not to Memo's own port.
++//     Sockets without a file (Landlock scope), the kernel's key ring and the ways
++//     around these rules are closed (seccomp).
++//
++// What is left of Memo is one socket that carries the tools of one answer.
++package confine
++
++import (
++	"context"
++	"errors"
++	"os"
++	"os/exec"
++	"strings"
++)
++
++const (
++	inside = "/run/assistant"
++	// Self is this program inside.
++	Self = inside + "/memo"
++	// Socket is where Memo's tools are inside.
++	Socket = inside + "/tools.sock"
++	// SocketEnv tells `memo mcp` about it.
++	SocketEnv = "MEMO_MCP_SOCKET"
++
++	homeInside    = inside + "/home"
++	programInside = inside + "/program"
++
++	// InnerCommand is the word that Main looks for.
++	InnerCommand = "confined-start"
++)
++
++// ErrImpossible: this computer lacks what confines a program, so none is started.
++var ErrImpossible = errors.New("programs of other makers cannot be confined on this computer")
++
++// Start is one start of a program.
++type Start struct {
++	Program string // with its path
++	Args    []string
++	Env     []string // on top of what is taken from Memo's own
++	Home    string   // the folder that is its home
++	Dir     string   // where it begins, "" = the folder work in its home. It may write there.
++	Read    []string // it may read these files and folders, at their own path
++	Write   []string // and change these
++	Socket  string   // Memo's tools, "" = none
++}
++
++// Command is s, ready to be started. It never falls back to an open start.
++func Command(ctx context.Context, s Start) (*exec.Cmd, error) { return command(ctx, s) }
++
++// Possible reports whether programs can be confined here, by confining one.
++func Possible() error { return possible() }
++
++// Main carries out the second half of a start, inside. A program that uses Command
++// calls it first thing with its arguments; it returns when they are about something else.
++func Main(args []string) {
++	if len(args) > 1 && args[1] == InnerCommand {
++		os.Stderr.WriteString(inner(args[2:]).Error() + "\n")
++		os.Exit(126)
++	}
++}
++
++// passed on from Memo's environment: how the person writes and reads, the way to the
++// internet, and what the programs themselves are set up with.
++var passedNames = []string{"LANG", "LANGUAGE", "TZ", "TERM", "USER", "LOGNAME", "NO_COLOR",
++	"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
++	"SSL_CERT_FILE", "SSL_CERT_DIR", "NODE_EXTRA_CA_CERTS"}
++
++var passedPrefixes = []string{"LC_", "ANTHROPIC_", "CLAUDE_CODE_", "OPENAI_", "CODEX_"}
++
++func environment(from, more []string) []string {
++	env := []string{"HOME=" + homeInside, "PATH=/usr/local/bin:/usr/bin:/bin", "TMPDIR=/tmp"}
++	for _, kv := range from {
++		name, _, _ := strings.Cut(kv, "=")
++		ok := false
++		for _, n := range passedNames {
++			ok = ok || n == name
++		}
++		for _, p := range passedPrefixes {
++			ok = ok || strings.HasPrefix(name, p)
++		}
++		if ok && name != "CODEX_HOME" {
++			env = append(env, kv)
++		}
++	}
++	return append(env, more...)
++}
+diff --git a/internal/confine/confine_linux.go b/internal/confine/confine_linux.go
+new file mode 100644
+index 00000000..fd87874d
+--- /dev/null
++++ b/internal/confine/confine_linux.go
+@@ -0,0 +1,273 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package confine
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"net/url"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"runtime"
++	"slices"
++	"strconv"
++	"strings"
++	"sync"
++	"syscall"
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++// bwrap is looked for where the system has it, never in a folder of the person.
++var bwrap = "/usr/bin/bwrap"
++
++func command(ctx context.Context, s Start) (*exec.Cmd, error) {
++	if _, err := os.Stat(bwrap); err != nil {
++		return nil, fmt.Errorf("%w: %v", ErrImpossible, err)
++	}
++	self, err := os.Executable()
++	if err != nil {
++		return nil, err
++	}
++	if self, err = filepath.EvalSymlinks(self); err != nil {
++		return nil, err
++	}
++	args := []string{"--die-with-parent", "--new-session", "--unshare-user", "--unshare-pid", "--unshare-ipc", "--unshare-uts",
++		"--unshare-cgroup-try", "--disable-userns", "--hostname", "assistant", "--ro-bind", "/usr", "/usr"}
++	for _, dir := range []string{"/bin", "/sbin", "/lib", "/lib64"} {
++		if to, err := os.Readlink(dir); err == nil {
++			args = append(args, "--symlink", to, dir)
++		} else {
++			args = append(args, "--ro-bind-try", dir, dir)
++		}
++	}
++	args = append(args, "--ro-bind", "/etc", "/etc", "--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp")
++	// Names are looked up over the network. The file that says where is a link to /run
++	// on many systems.
++	if real, err := filepath.EvalSymlinks("/etc/resolv.conf"); err == nil && !strings.HasPrefix(real, "/etc/") {
++		args = append(args, "--ro-bind", real, real)
++	}
++	if real, err := filepath.EvalSymlinks("/usr/local"); err == nil && real != "/usr/local" {
++		args = append(args, "--ro-bind", real, real)
++	}
++	path, program, extra, err := programBinds(s.Program)
++	if err != nil {
++		return nil, err
++	}
++	args = append(append(args, "--bind", s.Home, homeInside, "--ro-bind", self, Self), program...)
++	for _, dir := range s.Read {
++		args = append(args, "--ro-bind", dir, dir)
++	}
++	for _, dir := range s.Write {
++		args = append(args, "--bind", dir, dir)
++	}
++	if err := os.MkdirAll(filepath.Join(s.Home, "work"), 0o700); err != nil {
++		return nil, err
++	}
++	dir := homeInside + "/work"
++	if s.Dir != "" {
++		real, err := WorkFolder(s.Dir)
++		if err != nil {
++			return nil, err
++		}
++		dir = s.Dir
++		args = append(args, "--bind", real, dir)
++		// What git runs by itself, later and in the person's own hands. A link could
++		// lead out: the program may have made it the last time.
++		git := filepath.Join(real, ".git")
++		if st, err := os.Lstat(git); err == nil && st.IsDir() {
++			if err := os.Mkdir(filepath.Join(git, "hooks"), 0o755); err != nil && !errors.Is(err, os.ErrExist) {
++				return nil, err
++			}
++			args = append(args, "--bind", git, filepath.Join(dir, ".git")) // so it cannot be put aside
++			for _, name := range []string{"hooks", "config"} {
++				st, err := os.Lstat(filepath.Join(git, name))
++				if errors.Is(err, os.ErrNotExist) {
++					continue
++				}
++				if err != nil || !st.IsDir() && !st.Mode().IsRegular() {
++					return nil, ErrFolder
++				}
++				args = append(args, "--ro-bind", filepath.Join(git, name), filepath.Join(dir, ".git", name))
++			}
++		}
++	}
++	if s.Socket != "" {
++		args = append(args, "--bind", s.Socket, Socket)
++	}
++	args = append(args, "--remount-ro", "/", "--chdir", dir, "--", Self, InnerCommand, joinPorts(ports(os.Environ())), path)
++	cmd := exec.CommandContext(ctx, bwrap, append(args, s.Args...)...)
++	cmd.Env = environment(os.Environ(), extra)
++	if s.Socket != "" {
++		cmd.Env = append(cmd.Env, SocketEnv+"="+Socket)
++	}
++	cmd.Env = append(cmd.Env, s.Env...)
++	cmd.Dir = "/"
++	return cmd, nil
++}
++
++// programBinds shows the program inside, and nothing else of the folder it is in.
++func programBinds(program string) (path string, binds, env []string, err error) {
++	real, err := filepath.EvalSymlinks(program)
++	if err != nil {
++		return "", nil, nil, err
++	}
++	if strings.HasPrefix(real, "/usr/") {
++		return real, nil, nil, nil
++	}
++	if before, _, ok := strings.Cut(real, "/node_modules/"); ok {
++		modules := filepath.Join(before, "node_modules")
++		binds = []string{"--ro-bind", modules, filepath.Join(programInside, "node_modules")}
++		// Node beside it, when a version manager brought both.
++		if node := filepath.Join(filepath.Dir(program), "node"); !strings.HasPrefix(node, "/usr/") {
++			if node, err := filepath.EvalSymlinks(node); err == nil {
++				binds = append(binds, "--ro-bind", node, filepath.Join(programInside, "bin", "node"))
++				env = []string{"PATH=" + programInside + "/bin:/usr/local/bin:/usr/bin:/bin"}
++			}
++		}
++		return filepath.Join(programInside, strings.TrimPrefix(real, before)), binds, env, nil
++	}
++	// A folder for one version, with what the program needs beside it.
++	if bin := filepath.Dir(real); filepath.Base(bin) == "bin" {
++		root := filepath.Dir(bin)
++		home, _ := os.UserHomeDir()
++		if realHome, err := filepath.EvalSymlinks(home); err == nil {
++			home = realHome
++		}
++		if rel, err := filepath.Rel(home, root); err == nil && filepath.IsLocal(rel) && strings.Count(rel, "/") >= 2 {
++			return filepath.Join(programInside, "bin", filepath.Base(real)), []string{"--ro-bind", root, programInside}, nil, nil
++		}
++	}
++	path = filepath.Join(programInside, filepath.Base(real))
++	return path, []string{"--ro-bind", real, path}, nil, nil
++}
++
++// ErrFolder: an assistant may not work in this folder.
++var ErrFolder = errors.New("this folder holds more than one piece of work")
++
++// WorkFolder is the real path of a folder that an assistant may work in: one below the
++// home folder with no hidden part in its path (settings, keys and browsers are in
++// those), or on another disk.
++func WorkFolder(dir string) (string, error) {
++	real, err := filepath.EvalSymlinks(dir)
++	if err != nil {
++		return "", err
++	}
++	if st, err := os.Stat(real); err != nil || !st.IsDir() || !filepath.IsAbs(real) {
++		return "", ErrFolder
++	}
++	home, err := os.UserHomeDir()
++	if err != nil {
++		return "", err
++	}
++	if home, err = filepath.EvalSymlinks(home); err != nil {
++		return "", err
++	}
++	if rel, err := filepath.Rel(real, home); err != nil || filepath.IsLocal(rel) {
++		return "", ErrFolder // the home folder, or one around it
++	}
++	below := ""
++	for _, root := range []string{home, "/run/media", "/media", "/mnt", "/tmp"} {
++		if rel, err := filepath.Rel(root, real); err == nil && rel != "." && filepath.IsLocal(rel) {
++			below = rel
++			break
++		}
++	}
++	if below == "" || slices.ContainsFunc(strings.Split(below, "/"), func(p string) bool { return strings.HasPrefix(p, ".") }) {
++		return "", ErrFolder
++	}
++	return real, nil
++}
++
++// ports are those that the program may connect to: the web, names, and what the person
++// set for exactly these programs.
++func ports(env []string) []uint64 {
++	list := []uint64{443, 80, 53}
++	for _, kv := range env {
++		name, value, _ := strings.Cut(kv, "=")
++		name = strings.ToUpper(name)
++		if name != "NO_PROXY" && (strings.HasSuffix(name, "_PROXY") || name == "ANTHROPIC_BASE_URL" || name == "OPENAI_BASE_URL") {
++			if u, err := url.Parse(value); err == nil {
++				if p, err := strconv.ParseUint(u.Port(), 10, 16); err == nil && !slices.Contains(list, p) {
++					list = append(list, p)
++				}
++			}
++		}
++	}
++	return list
++}
++
++func joinPorts(list []uint64) string {
++	words := make([]string, len(list))
++	for i, p := range list {
++		words[i] = strconv.FormatUint(p, 10)
++	}
++	return strings.Join(words, ",")
++}
++
++var check struct {
++	sync.Mutex
++	done bool
++	at   time.Time
++	err  error
++}
++
++func possible() error {
++	check.Lock()
++	defer check.Unlock()
++	if check.done && (check.err == nil || time.Since(check.at) < time.Minute) {
++		return check.err
++	}
++	check.done, check.at, check.err = true, time.Now(), try()
++	return check.err
++}
++
++func try() error {
++	home, err := os.MkdirTemp("", "memo-confine-")
++	if err != nil {
++		return err
++	}
++	defer os.RemoveAll(home)
++	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
++	defer cancel()
++	cmd, err := command(ctx, Start{Program: "/usr/bin/true", Home: home})
++	if err != nil {
++		return err
++	}
++	if out, err := cmd.CombinedOutput(); err != nil {
++		return fmt.Errorf("%w: %v: %s", ErrImpossible, err, strings.TrimSpace(string(out)))
++	}
++	return nil
++}
++
++// ── inside ───────────────────────────────────────────────────────────────
++
++// inner takes away what is left to take, then becomes the program. It only returns
++// with an error.
++func inner(args []string) error {
++	if len(args) < 2 {
++		return errors.New("confine: nothing to start")
++	}
++	var allowed []uint64
++	for _, word := range strings.Split(args[0], ",") {
++		p, err := strconv.ParseUint(word, 10, 16)
++		if err != nil {
++			return fmt.Errorf("confine: %w", err)
++		}
++		allowed = append(allowed, p)
++	}
++	runtime.LockOSThread() // the rules belong to this thread, and to what it becomes
++	if err := unix.Prctl(unix.PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0); err != nil {
++		return fmt.Errorf("confine: %w", err)
++	}
++	if err := restrictNetwork(allowed); err != nil {
++		return fmt.Errorf("confine: landlock: %w", err)
++	}
++	if err := restrictCalls(); err != nil {
++		return fmt.Errorf("confine: seccomp: %w", err)
++	}
++	return fmt.Errorf("confine: %w", syscall.Exec(args[1], args[1:], os.Environ()))
++}
+diff --git a/internal/confine/confine_other.go b/internal/confine/confine_other.go
+new file mode 100644
+index 00000000..947b5eb9
+--- /dev/null
++++ b/internal/confine/confine_other.go
+@@ -0,0 +1,14 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//go:build !linux
++
++package confine
++
++import (
++	"context"
++	"os/exec"
++)
++
++func command(context.Context, Start) (*exec.Cmd, error) { return nil, ErrImpossible }
++func possible() error                                   { return ErrImpossible }
++func inner([]string) error                              { return ErrImpossible }
+diff --git a/internal/confine/kernel_linux.go b/internal/confine/kernel_linux.go
+new file mode 100644
+index 00000000..e26a3a39
+--- /dev/null
++++ b/internal/confine/kernel_linux.go
+@@ -0,0 +1,119 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package confine
++
++import (
++	"errors"
++	"runtime"
++	"unsafe"
++
++	"golang.org/x/sys/unix"
++)
++
++// The kernel's structures of landlock(7) that came after the first version.
++type landlockRules struct {
++	fs, net, scoped uint64
++}
++
++type landlockPort struct {
++	access, port uint64
++}
++
++const (
++	landlockVersion      = 1 // flag of landlock_create_ruleset
++	landlockNeeds        = 6 // the first with scopes
++	landlockRulePort     = 2
++	landlockConnect      = 1 << 1
++	landlockScopeSockets = 1 << 0 // abstract ones, made outside
++	landlockScopeSignals = 1 << 1
++)
++
++// restrictNetwork closes every TCP port but the allowed ones, and the sockets that have
++// a name but no file.
++func restrictNetwork(allowed []uint64) error {
++	version, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, 0, 0, landlockVersion)
++	if errno != 0 {
++		return errno
++	}
++	if version < landlockNeeds {
++		return errors.New("the kernel is too old")
++	}
++	rules := landlockRules{net: landlockConnect, scoped: landlockScopeSockets | landlockScopeSignals}
++	fd, _, errno := unix.Syscall(unix.SYS_LANDLOCK_CREATE_RULESET, uintptr(unsafe.Pointer(&rules)), unsafe.Sizeof(rules), 0)
++	if errno != 0 {
++		return errno
++	}
++	defer unix.Close(int(fd))
++	for _, port := range allowed {
++		rule := landlockPort{access: landlockConnect, port: port}
++		if _, _, errno := unix.Syscall6(unix.SYS_LANDLOCK_ADD_RULE, fd, landlockRulePort, uintptr(unsafe.Pointer(&rule)), 0, 0, 0); errno != 0 {
++			return errno
++		}
++	}
++	if _, _, errno := unix.Syscall(unix.SYS_LANDLOCK_RESTRICT_SELF, fd, 0, 0); errno != 0 {
++		return errno
++	}
++	return nil
++}
++
++var auditArch = map[string]uint32{"amd64": unix.AUDIT_ARCH_X86_64, "arm64": unix.AUDIT_ARCH_AARCH64}
++
++const (
++	// Offsets in struct seccomp_data; both machines have the low half first.
++	callNumber, callArch, callArg0, callArg2 = 0, 4, 16, 32
++
++	otherABI = 0x40000000 // x32 numbers begin here
++)
++
++// restrictCalls refuses the kernel's key ring, which all programs of a person share,
++// the asynchronous interface that these rules do not see, and every kind of socket but
++// files, IP and the list of network devices. MPTCP is IP to a program and not TCP to
++// Landlock.
++func restrictCalls() error {
++	arch, ok := auditArch[runtime.GOARCH]
++	if !ok {
++		return errors.New("not for this processor")
++	}
++	const no = unix.SECCOMP_RET_ERRNO
++	load := func(offset uint32) unix.SockFilter {
++		return unix.SockFilter{Code: unix.BPF_LD | unix.BPF_W | unix.BPF_ABS, K: offset}
++	}
++	// when: go on with the next instruction if the value is k, else skip it.
++	when := func(k uint32) unix.SockFilter {
++		return unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: k, Jf: 1}
++	}
++	end := func(action uint32) unix.SockFilter {
++		return unix.SockFilter{Code: unix.BPF_RET | unix.BPF_K, K: action}
++	}
++	f := []unix.SockFilter{
++		load(callArch),
++		{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: arch, Jt: 1},
++		end(unix.SECCOMP_RET_KILL_PROCESS),
++		load(callNumber),
++		{Code: unix.BPF_JMP | unix.BPF_JGE | unix.BPF_K, K: otherABI, Jf: 1},
++		end(no | uint32(unix.EPERM)),
++	}
++	for _, nr := range []uint32{unix.SYS_KEYCTL, unix.SYS_ADD_KEY, unix.SYS_REQUEST_KEY} {
++		f = append(f, when(nr), end(no|uint32(unix.EPERM)))
++	}
++	for _, nr := range []uint32{unix.SYS_IO_URING_SETUP, unix.SYS_IO_URING_ENTER, unix.SYS_IO_URING_REGISTER} {
++		f = append(f, when(nr), end(no|uint32(unix.ENOSYS))) // programs have another way then
++	}
++	f = append(f,
++		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: unix.SYS_SOCKET, Jt: 1},
++		end(unix.SECCOMP_RET_ALLOW),
++		load(callArg0),
++		when(unix.AF_UNIX), end(unix.SECCOMP_RET_ALLOW),
++		when(unix.AF_NETLINK), end(unix.SECCOMP_RET_ALLOW),
++		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: unix.AF_INET, Jt: 2},
++		unix.SockFilter{Code: unix.BPF_JMP | unix.BPF_JEQ | unix.BPF_K, K: unix.AF_INET6, Jt: 1},
++		end(no|uint32(unix.EAFNOSUPPORT)),
++		load(callArg2),
++	)
++	for _, protocol := range []uint32{0, unix.IPPROTO_TCP, unix.IPPROTO_UDP, unix.IPPROTO_ICMP, unix.IPPROTO_ICMPV6} {
++		f = append(f, when(protocol), end(unix.SECCOMP_RET_ALLOW))
++	}
++	f = append(f, end(no|uint32(unix.EPROTONOSUPPORT)))
++	prog := unix.SockFprog{Len: uint16(len(f)), Filter: &f[0]}
++	return unix.Prctl(unix.PR_SET_SECCOMP, unix.SECCOMP_MODE_FILTER, uintptr(unsafe.Pointer(&prog)), 0, 0)
++}
+diff --git a/internal/mcpserver/bridge.go b/internal/mcpserver/bridge.go
+index db616d9b..fd7b29ed 100644
+--- a/internal/mcpserver/bridge.go
++++ b/internal/mcpserver/bridge.go
+@@ -61,6 +61,15 @@ func RemoteTransport(endpoint, token, workdir string) mcp.Transport {
+ 	}
+ }
+ 
++// SocketTransport is RemoteTransport for an assistant that Memo keeps confined: Memo's
++// tools come to it over a socket, there is no address and no key of Memo.
++func SocketTransport(path, token, workdir string) mcp.Transport {
++	base := &http.Transport{DisableKeepAlives: true, DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
++		return (&net.Dialer{}).DialContext(ctx, "unix", path)
++	}}
++	return &mcp.StreamableClientTransport{Endpoint: "http://memo/mcp", HTTPClient: &http.Client{Transport: bearerTransport{token, workdir, base}}}
++}
++
+ // workdirFromRequest reads WorkdirHeader; only an absolute path counts.
+ func workdirFromRequest(r *http.Request) string {
+ 	raw := r.Header.Get(WorkdirHeader)
+diff --git a/internal/mcpserver/mcpserver.go b/internal/mcpserver/mcpserver.go
+index 52d78a61..d0694f24 100644
+--- a/internal/mcpserver/mcpserver.go
++++ b/internal/mcpserver/mcpserver.go
+@@ -101,6 +101,8 @@ type Client struct {
+ 	Run string
+ 	// Asked is what the person wrote there.
+ 	Asked string
++	// Assistant is the id of who answers there.
++	Assistant string
+ }
+ 
+ // ToolSpec is the part of an agent.ToolDef the protocol needs.
+@@ -143,6 +145,7 @@ type Backend interface {
+ 	SettingsBackend
+ 	StatusBackend
+ 	CalendarBackend
++	SystemBackend
+ }
+ 
+ // SessionID is the agent session ID every call from client c runs under, so
+@@ -247,7 +250,7 @@ const (
+ // The working directory belongs to the session and stays.
+ func currentClient(b Backend, c Client) (Client, bool) {
+ 	cur, ok := b.ClientByID(c.ID)
+-	cur.Workdir, cur.Run, cur.Asked = c.Workdir, c.Run, c.Asked
++	cur.Workdir, cur.Run, cur.Asked, cur.Assistant = c.Workdir, c.Run, c.Asked, c.Assistant
+ 	return cur, ok
+ }
+ 
+diff --git a/internal/mcpserver/system.go b/internal/mcpserver/system.go
+index 9802141f..263b1965 100644
+--- a/internal/mcpserver/system.go
++++ b/internal/mcpserver/system.go
+@@ -62,20 +62,31 @@ type SystemCall struct {
+ 	Tool   string          `json:"tool"`
+ 	Args   json.RawMessage `json:"args"`
+ 	Client string          `json:"client"` // the name that the user knows the agent by
+-	// Asked is what the user wrote, for an agent that answers a chat of Memo: the
+-	// system shows its approval with the request it belongs to.
+-	Asked string `json:"asked,omitempty"`
++}
++
++// SystemBackend carries out such calls for an assistant that Memo itself runs. That one
++// is confined and reaches nothing but Memo, so Memo asks the system service and says
++// for whom.
++type SystemBackend interface {
++	RunSystemFor(ctx context.Context, c Client, name string, args json.RawMessage) (string, error)
+ }
+ 
+ func systemHandler(name string) func(Backend, Client) mcp.ToolHandler {
+-	return func(_ Backend, c Client) mcp.ToolHandler {
+-		return func(_ context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
++	return func(b Backend, c Client) mcp.ToolHandler {
++		return func(ctx context.Context, req *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+ 			args := req.Params.Arguments
+ 			if len(args) == 0 {
+ 				args = json.RawMessage(`{}`)
+ 			}
++			if c.Run != "" {
++				out, err := b.RunSystemFor(ctx, c, name, args)
++				if err != nil {
++					return textResult(true, "%s", err.Error()), nil
++				}
++				return textResult(false, "%s", out), nil
++			}
+ 			res := textResult(true, "Nothing was done: this tool only works for an agent that starts `memo mcp` itself, which `memo mcp install` sets up.")
+-			res.Meta = mcp.Meta{runHere: SystemCall{Tool: name, Args: args, Client: c.Name, Asked: c.Asked}}
++			res.Meta = mcp.Meta{runHere: SystemCall{Tool: name, Args: args, Client: c.Name}}
+ 			return res, nil
+ 		}
+ 	}
+diff --git a/internal/osbridge/client.go b/internal/osbridge/client.go
+index 7f544c88..68a44e17 100644
+--- a/internal/osbridge/client.go
++++ b/internal/osbridge/client.go
+@@ -44,6 +44,9 @@ type ActionRequest struct {
+ 	// Reason is what the person asked for, in their own words. The approval
+ 	// screen shows it as a quote.
+ 	Reason string `json:"reason,omitempty"`
++	// Assistant is the id of the assistant of another maker that answers for Memo
++	// and wants this (GET /api/assistants), "" when Memo itself does.
++	Assistant string `json:"assistant,omitempty"`
+ }
+ 
+ // ActionResult is what the service answered.
+diff --git a/internal/provider/provider.go b/internal/provider/provider.go
+index 4e09c06c..e091403e 100644
+--- a/internal/provider/provider.go
++++ b/internal/provider/provider.go
+@@ -149,9 +149,6 @@ type CLIRun struct {
+ 	Memo     *CLIServer // Memo's own tools; nil when the person took them away
+ 	Pictures []string   // files of the message
+ 	ReadDirs []string   // folders it may read besides its own, for attached files
+-	// EmptyDir is where an agent works that nobody gave a folder: there is nothing of
+-	// the person in it.
+-	EmptyDir string
+ }
+ 
+ // CLIServer is how an agent starts Memo's MCP server. RunToken goes into the
+@@ -161,6 +158,7 @@ type CLIServer struct {
+ 	Args     []string
+ 	Env      map[string]string
+ 	RunToken string
++	Socket   string // where a confined agent finds Memo's tools
+ }
+ 
+ // RunTokenEnv holds CLIServer.RunToken.
+diff --git a/main.go b/main.go
+index 0d3600d2..4b6cbe8f 100644
+--- a/main.go
++++ b/main.go
+@@ -33,6 +33,7 @@ import (
+ 	"path/filepath"
+ 
+ 	"memo/internal/bysystem"
++	"memo/internal/confine"
+ 	"memo/internal/localkey"
+ )
+ 
+@@ -77,6 +78,7 @@ var subcommandDispatch = map[string]func([]string) int{
+ }
+ 
+ func main() {
++	confine.Main(os.Args)
+ 	if filepath.Base(os.Args[0]) == "setup" { // a link to this program
+ 		os.Exit(runSetupCommand(os.Args[1:]))
+ 	}

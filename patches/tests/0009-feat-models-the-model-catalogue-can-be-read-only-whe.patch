@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 02:34:48 +0300
+Subject: [PATCH] feat(models): the model catalogue can be read only when it is
+ needed
+
+Memo keeps the models.dev catalogue in memory from its start on: 7.5 MB
+of JSON, about 19 MB of memory. With MEMO_CATALOG_PRELOAD=needed it is
+read for a model whose vendor does not say how large its context window
+is, or for automatic model choice, and given back afterwards. The copy on
+disk is used as before, so this costs a download every six hours at most.
+
+The default stays as it was.
+---
+ internal/routecatalog/catalog_test.go | 27 +++++++++++++++++++++++++++
+ 1 file changed, 27 insertions(+)
+
+diff --git a/internal/routecatalog/catalog_test.go b/internal/routecatalog/catalog_test.go
+index 78402349..b7fa1009 100644
+--- a/internal/routecatalog/catalog_test.go
++++ b/internal/routecatalog/catalog_test.go
+@@ -69,3 +69,30 @@ func TestLookupVendorIsNotAmbiguousAcrossResellers(t *testing.T) {
+ 		t.Fatal("unknown vendor matched")
+ 	}
+ }
++
++// A service that waits all day has the catalogue in memory only while it is asked.
++func TestUseWhenNeededLetsGo(t *testing.T) {
++	WhenNeeded.Store(true)
++	defer WhenNeeded.Store(false)
++	asked := 0
++	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		asked++
++		w.Write([]byte(`{"one":{"models":{"m":{"id":"m","limit":{"context":1000}}}}}`))
++	}))
++	defer srv.Close()
++	c := New(filepath.Join(t.TempDir(), "cache.json"), srv.URL, srv.Client())
++	first, second := c.Use(context.Background()), c.Use(context.Background())
++	first()
++	first() // once is enough
++	if _, ok := c.LookupVendor("one", "m"); !ok {
++		t.Error("gone while somebody still asks")
++	}
++	second()
++	if c.data != nil {
++		t.Error("kept in memory after the last question")
++	}
++	defer c.Use(context.Background())()
++	if _, ok := c.LookupVendor("one", "m"); !ok || asked != 1 {
++		t.Errorf("not read again from the disk: found %v, %d downloads", ok, asked)
++	}
++}

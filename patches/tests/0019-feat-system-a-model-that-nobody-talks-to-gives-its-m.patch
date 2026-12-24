@@ -1,0 +1,61 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Thu, 24 Dec 2026 05:00:54 +0300
+Subject: [PATCH] feat(system): a model that nobody talks to gives its memory
+ back
+
+A Memo of the system runs from login to logout, and its engine held on to the
+model for all of that time: gigabytes on a computer that may have eight. The
+engine now sleeps after a quarter of an hour without a question and loads the
+model again with the next one. What it may keep of other chats is an eighth
+of the memory instead of up to 8 GB. An engine that does not know the two
+options is started as before.
+---
+ internal/llama/frugal_test.go | 38 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+ create mode 100644 internal/llama/frugal_test.go
+
+diff --git a/internal/llama/frugal_test.go b/internal/llama/frugal_test.go
+new file mode 100644
+index 00000000..942a08a0
+--- /dev/null
++++ b/internal/llama/frugal_test.go
+@@ -0,0 +1,38 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package llama
++
++import (
++	"slices"
++	"testing"
++
++	"memo/internal/bysystem"
++)
++
++func TestFrugalArgs(t *testing.T) {
++	requireLinux(t)
++	installed := bysystem.Installed
++	t.Cleanup(func() { bysystem.Installed = installed })
++	accepting := probeBinary(t, t.TempDir(), "cpu", noGPU, true)
++	rejecting := probeBinary(t, t.TempDir(), "cpu", noGPU, false) // an older build: unknown flag
++
++	bysystem.Installed = func() bool { return true }
++	if got := frugalArgs(accepting); len(got) != 4 || !slices.Contains(got, "--sleep-idle-seconds") || !slices.Contains(got, "--cache-ram") {
++		t.Errorf("a Memo of the system starts its engine with %q", got)
++	}
++	if got := frugalArgs(rejecting); got != nil {
++		t.Errorf("an engine that knows neither option gets %q", got)
++	}
++	bysystem.Installed = func() bool { return false }
++	if got := frugalArgs(accepting); got != nil {
++		t.Errorf("a Memo installed by hand starts its engine with %q", got)
++	}
++}
++
++func TestChatCacheMB(t *testing.T) {
++	for ram, want := range map[int]int{0: 512, 3800: 512, 7800: 975, 15800: 1975, 64000: 8000, 128000: 8192} {
++		if got := chatCacheMB(ram); got != want {
++			t.Errorf("%d MB of memory: %d, want %d", ram, got, want)
++		}
++	}
++}
