@@ -165,6 +165,18 @@ each way out.
   command is asked for in the chat first.
 * A model on this computer that listens on another port cannot be reached from inside.
 
+### Only who was chosen
+
+What a person writes goes to a company only when they chose it for that. Nobody stands in: without a model of its
+own Memo answers with a sentence that offers to add one or to start a chat with Claude or Codex, and nothing is
+sent. Signing in to Claude is no such choice. Choosing the Claude subscription in the welcome is one: Memo is
+then called `Memo (Claude)` in the list of assistants, and its chats say `claude-code`. A subscription that ends
+or is signed out of is not replaced by one of another company, for pictures neither. A chat with Claude or
+Codex gets its title from its first words, and these assistants have no tool that asks another model.
+
+Several companies can see a message only through a setting that says so: Auto Route, Orchestra, a task list
+with `provider: automatic`, a model for pictures, for decisions or for speech.
+
 ## For the desktop: talking to Memo
 
 Memo speaks HTTP on this computer only. Its address is in `$XDG_RUNTIME_DIR/memo/address` (one line,
@@ -186,7 +198,7 @@ the job is done (about half a second). To show Memo's window run `memo gui`, for
 | Call | |
 |---|---|
 | `GET /api/mascot/activity?stream=1` | server-sent events: the state at once and on every change, `{"state","tool_name","action","since","chats","assistants","chat","assistant"}`. States: `idle`, `thinking`, `generating`, `tool`, `writing`, `speaking`, `waiting` (for the person), `done`. `chats` is another number after a chat was deleted or got another name: read the list again. `assistants` is the same for `GET /api/assistants`. `chat` and `assistant` say whose step it is, empty when that is not known. Without `stream=1` one answer. |
-| `GET /api/assistants` | `[{"id","name","state"}]`: `memo` first, then `claude-code`, `codex`; `ready`, `sign-in` or `missing`. Read from files, no program starts. Only Memo is in it where the others cannot be confined. |
+| `GET /api/assistants` | `[{"id","name","state"}]`: `memo` first, then `claude-code`, `codex`; `ready`, `sign-in` or `missing`. `memo` is `sign-in` while Memo has no model that the person chose; a chat of Memo's then ends with `assistant_not_ready`. Read from files, no program starts. Only Memo is in it where the others cannot be confined. |
 | `POST /api/chats/new` `{"activate":false,"assistant":"codex"}` | `{"id"}`: a chat for one question; the window keeps showing what it shows. The title comes from the first message. Without `assistant` Memo answers. A chat keeps its assistant. 400 `{"error","error_code":"assistant_unknown"}`, 409 `{"error","error_code":"assistant_not_ready"}`; no chat is made then. |
 | `GET /api/chats` | `[{"id","title","updated_at","updated_ms","msg_count","assistant"}]`, `updated_ms` in milliseconds since 1970. A chat in which nothing was said is not in it (`?empty=1` lists those too). They go away by themselves. |
 | `GET /api/messages?chat_id=ID` | the messages. A picture is in `image_path`, further ones of the same message in `more_images`; `GET /api/image?path=` answers `{"data":"data:…"}`. |
@@ -202,7 +214,7 @@ Every line of the stream is `data: {"content","thinking","done","error","finish_
   `args` is an object; for the system tools it holds `action` and the arguments of contract 3 side by side.
 * anything else in `finish_reason` (`status`, `usage`, `heartbeat`, …): leave it.
 * `done` true ends the stream; `error` says why it failed, in words for the person. `error_code`
-  `assistant_not_ready`: the assistant of this chat has to be installed or signed in to. No other one answers instead.
+  `assistant_not_ready`: the assistant of this chat has to be installed or signed in to, or Memo has no model. No other one answers instead.
 * The other assistants send the same events, are stopped the same way and ask with the same
   `permission_request`. Pictures reach both.
 
