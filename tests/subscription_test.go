@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -51,6 +52,10 @@ func TestSubscriptionPage(t *testing.T) {
 	if !s.Bundled || s.ProblemCode != "" || len(s.Accounts) > 0 {
 		t.Errorf("subscriptions: %+v", s)
 	}
+	eventually(t, "the page to be opened", 10*time.Second, func() bool {
+		raw, _ := os.ReadFile(filepath.Join(p.home, "opened"))
+		return strings.Contains(string(raw), "xdg-open https://auth.openai.com/")
+	})
 	resp, err := (&http.Client{Timeout: 20 * time.Second}).Get(s.Login.URL)
 	if err != nil {
 		t.Error(err)

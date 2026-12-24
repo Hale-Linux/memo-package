@@ -68,9 +68,44 @@ func loginAs(t testing.TB, uid int) *person {
 			t.Fatal(err)
 		}
 	}
+	bin := noDesktop(t, dir)
 	p.env = []string{"HOME=" + p.home, "USER=ayse", "LOGNAME=ayse", "LANG=tr_TR.UTF-8", "XDG_RUNTIME_DIR=" + p.runtime,
-		"PATH=" + filepath.Join(p.root, "usr/bin") + ":/usr/bin:/bin"}
+		"PATH=" + bin + ":" + filepath.Join(p.root, "usr/bin") + ":/usr/bin:/bin", "BROWSER=" + filepath.Join(bin, "xdg-open"),
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=" + filepath.Join(p.runtime, "no-bus")}
 	return p
+}
+
+// noDesktop makes stand-ins for what opens a page. They write down what they were asked
+// for: no test may open anything in the browser of the person who runs it.
+func noDesktop(t testing.TB, dir string) (bin string) {
+	t.Helper()
+	bin = filepath.Join(dir, "bin")
+	if err := os.Mkdir(bin, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := "#!/bin/sh\necho \"${0##*/} $*\" >> ~/opened\n"
+	for _, name := range []string{"xdg-open", "gio", "kde-open", "systemd-run", "firefox", "flatpak"} {
+		if err := os.WriteFile(filepath.Join(bin, name), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return bin
+}
+
+// No test starts Memo with a way to the real desktop.
+func TestNoDesktopWithinReach(t *testing.T) {
+	p := login(t)
+	out, err := p.as(exec.Command("/bin/sh", "-c",
+		`for p in xdg-open gio kde-open systemd-run firefox flatpak; do command -v $p; done; echo "$BROWSER"; echo "[$DISPLAY$WAYLAND_DISPLAY]"`)).Output()
+	lines := strings.Fields(string(out))
+	if err != nil || len(lines) != 8 || lines[7] != "[]" {
+		t.Fatalf("%q, %v", lines, err)
+	}
+	for _, path := range lines[:7] {
+		if !strings.HasPrefix(path, filepath.Dir(p.home)) {
+			t.Errorf("the real %s is within reach", path)
+		}
+	}
 }
 
 // unit reads the settings of a [Section] of a unit file, without line continuations.
