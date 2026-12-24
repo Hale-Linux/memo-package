@@ -25,7 +25,8 @@ an installed tree.
 
 `/usr/lib/memo` is read-only; everything of a person is in `~/.memo`. `memo.timer` starts `memo.service` 15
 seconds after login, for people who have set Memo up; the image enables it. Memo's own updates are off
-because of the file `updated-by-system`. Not in the image, fetched by Memo when somebody wants it: engine
+because of the file `updated-by-system`. While its window is closed, Memo shows reminders and finished
+routines on the desktop itself. Not in the image, fetched by Memo when somebody wants it: engine
 and models for this computer (the engine needs `openssl3-libs`), speech, browser control.
 
 `/usr/lib/memo/setup` sets Memo up before its first start, as the person it is for:

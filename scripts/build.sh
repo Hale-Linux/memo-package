@@ -10,7 +10,7 @@ if [[ -z $src ]]; then
   read -r tag commit <patches/BASE
   src=$package/build/memo-$tag
   if [[ ! -d $src ]]; then
-    git clone -q --depth 1 --branch "$tag" "$git" "$src"
+    git -c advice.detachedHead=false clone -q --depth 1 --branch "$tag" "$git" "$src"
     if [[ $(git -C "$src" rev-parse HEAD) != "$commit" ]]; then
       echo "build.sh: $tag is not the commit the patches were made for" >&2
       exit 1
