@@ -62,9 +62,12 @@ and let go after a quarter of an hour without one.
     /usr/lib/memo/setup status                              # is it set up, and how
 
 It reads `{"mode","provider","api_key","model","service","agents","state"}`; provider, model, service and
-agents are ids from `setup.json`, and unknown ones are refused. `agents` is allowed with every mode. An empty
+agents are ids from `setup.json`. `agents` is allowed with every mode. An empty
 model means the largest one that suits this computer: `memory_mb` is what it needs to run at all,
-`graphics_mb` the graphics card that makes it quick enough. It answers with
+`graphics_mb` the graphics card that makes it quick enough. The list of an old installation medium may still have an
+id that this Memo no longer knows. That counts as not asked for, and the rest of the choice stays: a model is chosen
+for the computer, the key tells its provider, the agent is left out, and after a subscription that is gone the welcome
+asks again. It answers with
 `{"ok","configured","mode","provider","model","key_checked","problem":{"code","tr","en"}}` and ends with 0
 when it is done, 1 when not (the problem says why), 2 when the input is unusable. With `ok` and the
 problem `network` the key was saved without having been tried; `too_small` means that no model of the list

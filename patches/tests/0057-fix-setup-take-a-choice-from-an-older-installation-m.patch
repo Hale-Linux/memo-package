@@ -1,0 +1,77 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Hale <hale-linux@users.noreply.github.com>
+Date: Fri, 25 Dec 2026 01:34:27 +0300
+Subject: [PATCH] fix(setup): take a choice from an older installation medium
+
+A medium brings its own copy of the lists of models, providers, subscriptions and
+assistants, and people keep it for years. When a newer Memo no longer had one of
+these names, its setup refused the whole choice, and the first start of the system
+threw it away together with the key that somebody had typed.
+
+What is gone from the list counts as not asked for now: the model that suits the
+computer is taken, the key tells its provider, an assistant is left out, and after a
+subscription that is gone the welcome asks again.
+---
+ internal/app/first_setup_test.go        |  1 -
+ internal/app/first_subscription_test.go | 30 ++++++++++++++++++++++++-
+ 2 files changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/internal/app/first_setup_test.go b/internal/app/first_setup_test.go
+index 23c69fd5..0a9018d6 100644
+--- a/internal/app/first_setup_test.go
++++ b/internal/app/first_setup_test.go
+@@ -150,7 +150,6 @@ func TestSetUp_KeyProblems(t *testing.T) {
+ 		"key":              {Mode: "key", Provider: "openai", APIKey: "sk-wrong"},
+ 		"key_missing":      {Mode: "key", Provider: "openai", APIKey: "  "},
+ 		"unknown_provider": {Mode: "key", APIKey: "sk-somebodys"},
+-		"unknown_model":    {Mode: "local", Model: "huge"},
+ 		"unknown_mode":     {Mode: "gratis"},
+ 	} {
+ 		res := SetUp(context.Background(), c, choice)
+diff --git a/internal/app/first_subscription_test.go b/internal/app/first_subscription_test.go
+index 97c6d3fd..eed792fc 100644
+--- a/internal/app/first_subscription_test.go
++++ b/internal/app/first_subscription_test.go
+@@ -53,13 +53,41 @@ func TestSetUp_SubscriptionWaitsForTheSignIn(t *testing.T) {
+ 	if st := SetupStatus(c); st.Mode != "subscription" || st.Provider != "claude" || st.Pending != "sign_in" || !st.Configured {
+ 		t.Errorf("status = %+v", st)
+ 	}
+-	for _, choice := range []SetupChoice{{Mode: "subscription"}, {Mode: "subscription", Service: "antigravity"}, {Mode: "free", Agents: []string{"curl"}}, {Mode: "agents"}} {
++	for _, choice := range []SetupChoice{{Mode: "subscription"}, {Mode: "agents"}, {Mode: "agents", Agents: []string{"curl"}}} {
+ 		if res := CheckSetup(context.Background(), c, choice); res.OK || res.Problem == nil {
+ 			t.Errorf("%+v was accepted", choice)
+ 		}
+ 	}
+ }
+ 
++// An installation medium has its own copy of the lists and can be years older than
++// this Memo. What is gone since then does not cost the person the rest of the choice.
++func TestSetUp_ChoiceOfAnOlderMedium(t *testing.T) {
++	defer func(memory, graphics func() int) { computerMemoryMB, computerGraphicsMB = memory, graphics }(computerMemoryMB, computerGraphicsMB)
++	computerMemoryMB, computerGraphicsMB = func() int { return 7700 }, func() int { return 0 }
++	state := &signin.State{Service: "gone", File: "gone.json", Credential: json.RawMessage(`{"type":"gone"}`)}
++	for what, test := range map[string]struct{ choice, want SetupChoice }{
++		"model":        {SetupChoice{Mode: "local", Model: "gone"}, SetupChoice{Mode: "local", Provider: "local", Model: "middle"}},
++		"provider":     {SetupChoice{Mode: "key", Provider: "gone", Model: "gone-9", APIKey: "gsk_1"}, SetupChoice{Mode: "key", Provider: "groq", Model: "openai/gpt-oss-20b"}},
++		"agent":        {SetupChoice{Mode: "free"}, SetupChoice{Mode: "free", Provider: "kilo", Model: "kilo-auto/free"}},
++		"subscription": {SetupChoice{Mode: "subscription", Service: "gone", State: state}, SetupChoice{Mode: "later"}},
++	} {
++		c := subscriptionHome(t)
++		vendorAnswers(t, []string{"openai/gpt-oss-20b"}, true, nil)
++		test.choice.Agents = []string{"gone", "opencode"}
++		res := SetUp(context.Background(), c, test.choice)
++		if got := (SetupChoice{Mode: res.Mode, Provider: res.Provider, Model: res.Model}); !res.OK || got.Mode != test.want.Mode || got.Provider != test.want.Provider || got.Model != test.want.Model {
++			t.Errorf("%s: %+v (%+v)", what, res, res.Problem)
++		}
++		if got := strings.Join(agentsToFetch(t), " "); got != "opencode" {
++			t.Errorf("%s: agents = %q", what, got)
++		}
++		if _, err := os.Stat(filepath.Join(config.DataPath("cliproxy"), "auth")); !os.IsNotExist(err) {
++			t.Errorf("%s: a sign-in that nobody can use was kept", what)
++		}
++	}
++}
++
+ func TestSetUp_SignedInWhileInstalling(t *testing.T) {
+ 	c := subscriptionHome(t)
+ 	state := &signin.State{Service: "codex", File: "codex-deniz@example.org.json", Credential: json.RawMessage(`{"type":"codex","email":"deniz@example.org"}`)}

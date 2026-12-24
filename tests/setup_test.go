@@ -39,7 +39,6 @@ func TestSetupRefuses(t *testing.T) {
 		`{"mode":"gratis"}`:                 1,
 		`{"mode":"key","api_key":""}`:       1,
 		`{"mode":"key","api_key":"SECRET"}`: 1, // whose key?
-		`{"mode":"local","model":"../x"}`:   1,
 	} {
 		if a, code := p.setup(t, input); code != want || code == 1 && a["problem"] == nil {
 			t.Errorf("%.40q: %v, exit %d, want %d", input, a, code, want)
@@ -49,6 +48,25 @@ func TestSetupRefuses(t *testing.T) {
 		t.Errorf("unknown argument: exit %d", code)
 	}
 	empty(t, p.home)
+}
+
+// An installation medium can be years old. A name that is gone since then does not cost the rest of the choice.
+func TestSetupFromAnOldMedium(t *testing.T) {
+	for input, mode := range map[string]string{
+		`{"mode":"free","agents":["gone"]}`:                   "free",
+		`{"mode":"local","model":"../gone"}`:                  "local",
+		`{"mode":"subscription","service":"gone"}`:            "later",
+		`{"mode":"subscription","service":"gone","agents":7}`: "",
+	} {
+		p := login(t)
+		a, code := p.setup(t, input)
+		if problem, _ := a["problem"].(map[string]any); problem["code"] == "too_small" {
+			continue // no model runs on this computer
+		}
+		if mode == "" && code != 2 || mode != "" && (code != 0 || a["ok"] != true || a["mode"] != mode) {
+			t.Errorf("%s: %v, exit %d, want %q", input, a, code, mode)
+		}
+	}
 }
 
 // After the setup Memo starts ready to answer and the window has nothing to ask.
