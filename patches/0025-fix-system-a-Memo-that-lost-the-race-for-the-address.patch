@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 08:30:21 +0300
+Subject: [PATCH] fix(system): a Memo that lost the race for the address leaves
+ the key alone
+
+Two that start at once both find nobody at the address. Each wrote its key, then one
+of them got the address: with the key of the other in the file Memo answered nobody
+until its next start. The key is now written by the one that has the address, still
+before that is announced, and a Memo that ends takes back only its own.
+---
+ internal/localkey/localkey.go      | 30 ++++++++++++-------
+ internal/localkey/localkey_test.go | 48 +++++++++++++++++++++++-------
+ main.go                            | 20 ++++++++-----
+ 3 files changed, 68 insertions(+), 30 deletions(-)
+
+diff --git a/internal/localkey/localkey.go b/internal/localkey/localkey.go
+index 241aeeb4..dcb46899 100644
+--- a/internal/localkey/localkey.go
++++ b/internal/localkey/localkey.go
+@@ -47,21 +47,25 @@ func File() string {
+ 	return ""
+ }
+ 
+-// Create writes a new key to file, for the person's eyes only. A reader finds the
+-// key before or this one, never half of it.
+-func Create(file string) (key string, err error) {
++// New makes a key. Every start of Memo has another one.
++func New() string {
+ 	raw := make([]byte, size)
+-	if _, err := rand.Read(raw); err != nil {
+-		return "", err
+-	}
+-	key = hex.EncodeToString(raw)
++	_, _ = rand.Read(raw) // never fails
++	return hex.EncodeToString(raw)
++}
++
++// Publish writes key to file, for the person's eyes only. A reader finds the key
++// before or this one, never half of it. Call it when the address is really this
++// Memo's: one that lost the race for it must not replace the key of the other. The
++// returned function takes the key back when Memo ends.
++func Publish(file, key string) (withdraw func(), err error) {
+ 	dir := filepath.Dir(file)
+ 	if err := os.MkdirAll(dir, 0o700); err != nil {
+-		return "", err
++		return nil, err
+ 	}
+ 	f, err := os.CreateTemp(dir, ".token-*") // 0600
+ 	if err != nil {
+-		return "", err
++		return nil, err
+ 	}
+ 	defer os.Remove(f.Name()) // after the rename there is nothing under that name
+ 	_, err = f.WriteString(key)
+@@ -72,9 +76,13 @@ func Create(file string) (key string, err error) {
+ 		err = os.Rename(f.Name(), file)
+ 	}
+ 	if err != nil {
+-		return "", fmt.Errorf("write %s: %w", file, err)
++		return nil, fmt.Errorf("write %s: %w", file, err)
+ 	}
+-	return key, nil
++	return func() {
++		if now, err := os.ReadFile(file); err == nil && string(now) == key {
++			_ = os.Remove(file)
++		}
++	}, nil
+ }
+ 
+ // Read returns the key in File, "" when there is none.
+diff --git a/internal/localkey/localkey_test.go b/internal/localkey/localkey_test.go
+index 5c352484..2041e353 100644
+--- a/internal/localkey/localkey_test.go
++++ b/internal/localkey/localkey_test.go
+@@ -14,13 +14,13 @@ import (
+ 	"testing"
+ )
+ 
+-func TestCreate_NewKeyForThePersonOnly(t *testing.T) {
++func TestPublish_NewKeyForThePersonOnly(t *testing.T) {
+ 	file := filepath.Join(t.TempDir(), "memo", "token")
+ 	t.Setenv(EnvFile, file)
+ 	before := ""
+ 	for range 3 {
+-		key, err := Create(file)
+-		if err != nil {
++		key := New()
++		if _, err := Publish(file, key); err != nil {
+ 			t.Fatal(err)
+ 		}
+ 		raw, err := os.ReadFile(file)
+@@ -45,11 +45,33 @@ func TestCreate_NewKeyForThePersonOnly(t *testing.T) {
+ 	if left, _ := os.ReadDir(filepath.Dir(file)); len(left) != 1 {
+ 		t.Errorf("left behind: %v", left)
+ 	}
+-	if _, err := Create(filepath.Join(file, "below a file")); err == nil {
++	if _, err := Publish(filepath.Join(file, "below a file"), New()); err == nil {
+ 		t.Error("a key that cannot be written must be an error")
+ 	}
+ }
+ 
++// A Memo that ends takes its own key back, not the one of a Memo that came after it.
++func TestPublish_TakesBackItsOwn(t *testing.T) {
++	file := filepath.Join(t.TempDir(), "token")
++	t.Setenv(EnvFile, file)
++	first, err := Publish(file, New())
++	if err != nil {
++		t.Fatal(err)
++	}
++	later := New()
++	second, err := Publish(file, later)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if first(); Read() != later {
++		t.Error("the key of the later Memo is gone")
++	}
++	if second(); Read() != "" {
++		t.Error("the key is still there")
++	}
++	second() // nothing there any more
++}
++
+ func TestRead_WhereTheKeyIs(t *testing.T) {
+ 	dir := t.TempDir()
+ 	t.Setenv(EnvFile, "")
+@@ -57,8 +79,8 @@ func TestRead_WhereTheKeyIs(t *testing.T) {
+ 	if got := Read(); got != "" {
+ 		t.Errorf("without a file: %q", got)
+ 	}
+-	key, err := Create(filepath.Join(dir, "memo", "token"))
+-	if err != nil || Read() != key {
++	key := New()
++	if _, err := Publish(filepath.Join(dir, "memo", "token"), key); err != nil || Read() != key {
+ 		t.Errorf("beside the address: %q (%v)", Read(), err)
+ 	}
+ 	t.Setenv("XDG_RUNTIME_DIR", "")
+@@ -112,10 +134,14 @@ func TestTake(t *testing.T) {
+ func TestTransport(t *testing.T) {
+ 	file := filepath.Join(t.TempDir(), "token")
+ 	t.Setenv(EnvFile, file)
+-	valid, err := Create(file)
+-	if err != nil {
+-		t.Fatal(err)
++	valid := ""
++	startAnew := func() {
++		valid = New()
++		if _, err := Publish(file, valid); err != nil {
++			t.Error(err)
++		}
+ 	}
++	startAnew()
+ 	asked, body := 0, ""
+ 	beforeAnswer := func() {}
+ 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+@@ -161,7 +187,7 @@ func TestTransport(t *testing.T) {
+ 	// Memo starts anew while a request is under way.
+ 	beforeAnswer = func() {
+ 		if asked == 1 {
+-			valid, _ = Create(file)
++			startAnew()
+ 		}
+ 	}
+ 	body = ""
+@@ -179,7 +205,7 @@ func TestTransport(t *testing.T) {
+ func TestTransport_KeepsTheKeyHere(t *testing.T) {
+ 	file := filepath.Join(t.TempDir(), "token")
+ 	t.Setenv(EnvFile, file)
+-	if _, err := Create(file); err != nil {
++	if _, err := Publish(file, New()); err != nil {
+ 		t.Fatal(err)
+ 	}
+ 	for url, want := range map[string]bool{
+diff --git a/main.go b/main.go
+index 848c3376..7b0353f1 100644
+--- a/main.go
++++ b/main.go
+@@ -289,14 +289,11 @@ func main() {
+ 				os.Exit(1)
+ 			}
+ 
+-			// Without its key Memo would answer nobody, so this is fatal.
+-			if file := localKeyFile(); file != "" {
+-				key, err := localkey.Create(file)
+-				if err != nil {
+-					fatalExit("the key to Memo's address: %v", err)
+-				}
+-				defer os.Remove(file)
+-				a.RequireLocalKey(key)
++			// Asked for from the first request on, published once the address is ours.
++			localKey, keyFile := "", localKeyFile()
++			if keyFile != "" {
++				localKey = localkey.New()
++				a.RequireLocalKey(localKey)
+ 			}
+ 
+ 			// Start the REST API server for Flutter frontend (plain HTTP, no TLS)
+@@ -324,6 +321,13 @@ func main() {
+ 				alreadyRunning = true
+ 			} else {
+ 				defer a.Shutdown(ctx)
++				if keyFile != "" {
++					withdraw, err := localkey.Publish(keyFile, localKey)
++					if err != nil { // Memo would answer nobody
++						fatalExit("the key to Memo's address: %v", err)
++					}
++					defer withdraw()
++				}
+ 				if !waitForBackend(client, 10*time.Second) {
+ 					fatalExit("backend %d portunda ayağa kalkmadı", *port)
+ 				}
