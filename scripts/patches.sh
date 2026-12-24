@@ -1,11 +1,12 @@
 #!/bin/bash
-# patches.sh SRC   writes the changes in SRC (branch main, on top of patches/BASE) to patches/.
+# patches.sh SRC [BRANCH]   writes the changes in SRC (BRANCH, otherwise main, on top of patches/BASE) to patches/.
 # It fails while patches/ holds a file that is not one of them, and names it.
 set -euo pipefail
-src=${1:?patches.sh SRC}
+src=${1:?patches.sh SRC [BRANCH]}
+branch=${2:-main}
 cd "$(dirname "$0")/.."
 read -r _ base <patches/BASE
-written=$(git -C "$src" format-patch -N --zero-commit --no-signature -o "$PWD/patches" "$base..main")
+written=$(git -C "$src" format-patch -N --zero-commit --no-signature -o "$PWD/patches" "$base..$branch")
 old=0
 for patch in "$PWD"/patches/*.patch; do
   if ! grep -qxF "$patch" <<<"$written"; then
