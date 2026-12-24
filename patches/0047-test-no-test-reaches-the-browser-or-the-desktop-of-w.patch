@@ -22,7 +22,6 @@ the empty chats too, which a list no longer has by itself.
  internal/e2e/chat_e2e_test.go                 |   8 +-
  internal/e2e/chat_mode_e2e_test.go            |   2 +-
  internal/e2e/harness.go                       |   4 +
- internal/e2e/memory_notes_e2e_test.go         |   4 +-
  internal/e2e/subscriptions_e2e_test.go        |   9 ++
  internal/e2e/testdesk_test.go                 |  13 ++
  internal/signin/testdesk_test.go              |  13 ++
@@ -32,7 +31,7 @@ the empty chats too, which a list no longer has by itself.
  internal/tunnel/testdesk_test.go              |  13 ++
  internal/webserver/testdesk_test.go           |  13 ++
  testdesk_test.go                              |  13 ++
- 22 files changed, 405 insertions(+), 8 deletions(-)
+ 21 files changed, 402 insertions(+), 7 deletions(-)
  create mode 100644 frontend/test/core/no_browser_test.dart
  create mode 100644 internal/agent/testdesk_test.go
  create mode 100644 internal/agent/tools/testdesk_test.go
@@ -311,21 +310,6 @@ index 5b7a13a5..e8177e38 100644
  	t.Setenv("MEMO_DATA_DIR", t.TempDir())
  	t.Setenv("MEMO_CATALOG_PRELOAD", "off") // tests write their own models.dev snapshot and stay offline
  	// The config package caches the resolved data dir, the loaded config and
-diff --git a/internal/e2e/memory_notes_e2e_test.go b/internal/e2e/memory_notes_e2e_test.go
-index 00ef20bd..3b4ddaf7 100644
---- a/internal/e2e/memory_notes_e2e_test.go
-+++ b/internal/e2e/memory_notes_e2e_test.go
-@@ -101,7 +101,9 @@ func TestMemoryNotes_EndToEnd(t *testing.T) {
- 		t.Fatal(text)
- 	}
- 	projNote := filepath.Join(proj, ".memo", "memory", "shop - AI notes.md")
--	waitUntil(t, "project export", 10*time.Second, func() bool { return fileContains(projNote, "(ai: ") && fileContains(projNote, "Deploys only from main") })
-+	waitUntil(t, "project export", 10*time.Second, func() bool {
-+		return fileContains(projNote, "(ai: ") && fileContains(projNote, "Deploys only from main")
-+	})
- 	if fileContains(facts, "Deploys only from main") {
- 		t.Fatal("project memory in the general notes")
- 	}
 diff --git a/internal/e2e/subscriptions_e2e_test.go b/internal/e2e/subscriptions_e2e_test.go
 index 06cd07fc..ea0380ce 100644
 --- a/internal/e2e/subscriptions_e2e_test.go
