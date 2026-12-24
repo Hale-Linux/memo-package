@@ -1,0 +1,1230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 02:22:14 +0300
+Subject: [PATCH] refactor(os): drop the old system's setup wizard and its name
+
+The system Memo is part of is Hale. Its installer asks what is needed
+before Memo starts for the first time, so the wizard that nothing opened
+any more is gone together with its texts, its route, --oobe and the
+fields it added to /api/os/status. What is left says Hale.
+---
+ cli_flags.go                                  |   3 +-
+ frontend/lib/core/l10n.dart                   |  78 ---
+ .../lib/screens/oobe/korteks_oobe_screen.dart | 553 ------------------
+ frontend/test/korteks_oobe_screen_test.dart   |  73 ---
+ internal/proactive/doctor.go                  |  36 +-
+ internal/proactive/doctor_test.go             |   4 +-
+ internal/webserver/handlers_os.go             | 102 ----
+ internal/webserver/handlers_os_test.go        |  70 +--
+ internal/webserver/server.go                  |   4 +-
+ main.go                                       |  11 +-
+ 10 files changed, 30 insertions(+), 904 deletions(-)
+ delete mode 100644 frontend/lib/screens/oobe/korteks_oobe_screen.dart
+ delete mode 100644 frontend/test/korteks_oobe_screen_test.dart
+
+diff --git a/cli_flags.go b/cli_flags.go
+index ecc0faaf..8bba0ce1 100644
+--- a/cli_flags.go
++++ b/cli_flags.go
+@@ -107,8 +107,7 @@ SUNUCU / SERVER
+   --port <n>                  Backend portu (varsayılan 8090) / backend port
+   --lan                       (--headless ile) ağdaki diğer cihazlara aç, onlar anahtar ister
+                               (with --headless) open to other devices on the network; they need a token
+-  --os-mode                   KorteksOS Ring-1 OS modunu etkinleştir / enable KorteksOS Ring-1 bridge
+-  --oobe                      KorteksOS ilk kurulum sihirbazı modu / KorteksOS OOBE mode
++  --os-mode                   Hale'de sistemi değiştiren araçları aç / Hale only: tools that change the system
+ 
+ YÖNETİM / MANAGEMENT (SSH-only self-hosted kurulum için / for SSH-only self-hosted setups)
+   memo config get/set <key> [value]         config.yaml'ı düzenle / edit config.yaml
+diff --git a/frontend/lib/core/l10n.dart b/frontend/lib/core/l10n.dart
+index e9c6de90..f6472eb0 100644
+--- a/frontend/lib/core/l10n.dart
++++ b/frontend/lib/core/l10n.dart
+@@ -4179,45 +4179,6 @@ class L10n {
+     'twin_audit_log_subtitle': '\${count} kayıt',
+     'twin_audit_log_empty': 'Henüz ikiz günlüğü kaydı yok.',
+     'mail_open_twin_panel': 'Dijital İkiz ve Yanıt Ayarlarını Aç',
+-    'oobe_title': 'KorteksOS İlk Kurulum Sihirbazı (OOBE)',
+-    'oobe_subtitle': 'Ring-1 İşletim Sistemi Çekirdeği • Memo v3 Embedded',
+-    'oobe_step_counter': 'Adım \${current}/\${total}',
+-    'oobe_step_hardware': 'Donanım & APU Boost',
+-    'oobe_step_model': 'Yerel AI & Sağlayıcı',
+-    'oobe_step_ring': '3-Ring Yetki & Btrfs',
+-    'oobe_step_distrobox': 'Distrobox Geliştirici Stack',
+-    'oobe_step_voice': 'Sesli HUD & Tamamlama',
+-    'oobe_save_error': 'Kurulum kaydedilemedi: \${e}',
+-    'oobe_detected_hardware': 'Algılanan Donanım Profili',
+-    'oobe_apu_boost_title': 'korteks-apu-boost (Vulkan UMA Zero-Copy + 10 GB GTT)',
+-    'oobe_apu_boost_subtitle': 'Ryzen APU ve 16 GB RAM sistemlerde paylaşımlı VRAM havuzunu dinamik optimize eder.',
+-    'oobe_select_brain_model': 'Varsayılan Beyin Modelini Seçin',
+-    'oobe_model_qwen_title': 'Qwen 2.5 Coder 7B (Q4_K_M • ~4.7 GB)',
+-    'oobe_model_qwen_desc': 'Kodlama, Linux yönetimi ve Türkçe/İngilizce ajan görevleri için önerilen.',
+-    'oobe_model_llama_title': 'Llama 3.2 3B (Q4_K_M • ~2.1 GB)',
+-    'oobe_model_llama_desc': 'Minimum RAM kullanımı ve düşük gecikmeli hızlı yanıtlar için.',
+-    'oobe_model_cloud_title': 'Yalnızca Bulut Sağlayıcı (OpenRouter / Anthropic / Gemini)',
+-    'oobe_model_cloud_desc': 'Yerel VRAM ayırmadan harici API anahtarıyla çalıştırır.',
+-    'oobe_btrfs_banner_title': 'Btrfs @memo-vault İzolasyonu Aktif',
+-    'oobe_btrfs_banner_subtitle': '/var/lib/korteks/vault altındaki anılarınız ve modelleriniz OS geri yüklemelerinde asla silinmez.',
+-    'oobe_ring_locked_title': 'Locked (Sadece Gözlem)',
+-    'oobe_ring_locked_desc': 'Memo yalnızca Ring-0 okuma ve masaüstü düzenleme yapar; sistem değişikliği yapmaz.',
+-    'oobe_ring_hybrid_title': 'Hybrid (Önerilen — Pre-Snapshot + Onay)',
+-    'oobe_ring_hybrid_desc': 'Ring-1/Ring-2 işlemlerden önce otomatik @snapshots Btrfs CoW yedeği alır ve onay ister.',
+-    'oobe_ring_autonomous_title': 'Autonomous (Tam Otonom Ring-1)',
+-    'oobe_ring_autonomous_desc': 'Servis/paket güncellemelerini pre-snapshot güvencesiyle doğrudan yürütür (@memo-vault her zaman korunur).',
+-    'oobe_distrobox_title': '1-Tıkla Distrobox Geliştirici Konteynerleri',
+-    'oobe_distrobox_subtitle': 'Immutable host sisteminizi kirletmeden izole konteyner geliştirme ortamları oluşturun:',
+-    'oobe_voice_title': 'Super+M Küresel Sesli HUD (whisper.cpp + Piper TTS)',
+-    'oobe_voice_subtitle': 'Herhangi bir pencere üzerinde Super+M kısayoluyla sesli komut ve anlık sistem kontrolü açar.',
+-    'oobe_summary_title': 'Özet Yapılandırma',
+-    'oobe_summary_subtitle': 'Yetki Modu: \${ring} • APU Boost: \${apu} • Model: \${model} • Stack: \${stacks}',
+-    'oobe_active': 'Aktif',
+-    'oobe_off': 'Kapalı',
+-    'oobe_none': 'yok',
+-    'oobe_back': 'Geri',
+-    'oobe_next': 'İleri',
+-    'oobe_finish': 'KorteksOS\'i Başlat',
+   };
+ 
+   static const _en = <String, String>{
+@@ -8305,44 +8266,5 @@ class L10n {
+     'twin_audit_log_subtitle': '\${count} entries',
+     'twin_audit_log_empty': 'No twin audit log entries yet.',
+     'mail_open_twin_panel': 'Open Digital Twin & Reply Settings',
+-    'oobe_title': 'KorteksOS First-Boot Setup Wizard (OOBE)',
+-    'oobe_subtitle': 'Ring-1 OS Core • Memo v3 Embedded',
+-    'oobe_step_counter': 'Step \${current}/\${total}',
+-    'oobe_step_hardware': 'Hardware & APU Boost',
+-    'oobe_step_model': 'Local AI & Provider',
+-    'oobe_step_ring': '3-Ring Policy & Btrfs',
+-    'oobe_step_distrobox': 'Distrobox Dev Stack',
+-    'oobe_step_voice': 'Voice HUD & Finish',
+-    'oobe_save_error': 'Could not save setup: \${e}',
+-    'oobe_detected_hardware': 'Detected Hardware Profile',
+-    'oobe_apu_boost_title': 'korteks-apu-boost (Vulkan UMA Zero-Copy + 10 GB GTT)',
+-    'oobe_apu_boost_subtitle': 'Dynamically optimizes the shared VRAM pool on Ryzen APU and 16 GB RAM systems.',
+-    'oobe_select_brain_model': 'Select Default Brain Model',
+-    'oobe_model_qwen_title': 'Qwen 2.5 Coder 7B (Q4_K_M • ~4.7 GB)',
+-    'oobe_model_qwen_desc': 'Recommended for coding, Linux administration, and Turkish/English agent tasks.',
+-    'oobe_model_llama_title': 'Llama 3.2 3B (Q4_K_M • ~2.1 GB)',
+-    'oobe_model_llama_desc': 'For minimal RAM footprint and low-latency fast responses.',
+-    'oobe_model_cloud_title': 'Cloud Provider Only (OpenRouter / Anthropic / Gemini)',
+-    'oobe_model_cloud_desc': 'Runs via external API keys without reserving local VRAM.',
+-    'oobe_btrfs_banner_title': 'Btrfs @memo-vault Isolation Active',
+-    'oobe_btrfs_banner_subtitle': 'Your memories and models under /var/lib/korteks/vault are never wiped during OS rollbacks.',
+-    'oobe_ring_locked_title': 'Locked (Observation Only)',
+-    'oobe_ring_locked_desc': 'Memo performs only Ring-0 reads and desktop organization; no system mutations.',
+-    'oobe_ring_hybrid_title': 'Hybrid (Recommended — Pre-Snapshot + Approval)',
+-    'oobe_ring_hybrid_desc': 'Takes an automatic @snapshots Btrfs CoW backup and asks for approval before Ring-1/Ring-2 actions.',
+-    'oobe_ring_autonomous_title': 'Autonomous (Full Autonomous Ring-1)',
+-    'oobe_ring_autonomous_desc': 'Executes service/package updates directly with pre-snapshot protection (@memo-vault is always preserved).',
+-    'oobe_distrobox_title': '1-Click Distrobox Developer Containers',
+-    'oobe_distrobox_subtitle': 'Create isolated container development environments without polluting your immutable host system:',
+-    'oobe_voice_title': 'Super+M Global Voice HUD (whisper.cpp + Piper TTS)',
+-    'oobe_voice_subtitle': 'Opens voice commands and instant system control over any window via the Super+M shortcut.',
+-    'oobe_summary_title': 'Configuration Summary',
+-    'oobe_summary_subtitle': 'Ring Mode: \${ring} • APU Boost: \${apu} • Model: \${model} • Stack: \${stacks}',
+-    'oobe_active': 'Active',
+-    'oobe_off': 'Off',
+-    'oobe_none': 'none',
+-    'oobe_back': 'Back',
+-    'oobe_next': 'Next',
+-    'oobe_finish': 'Launch KorteksOS',
+   };
+ }
+diff --git a/frontend/lib/screens/oobe/korteks_oobe_screen.dart b/frontend/lib/screens/oobe/korteks_oobe_screen.dart
+deleted file mode 100644
+index 8917004c..00000000
+--- a/frontend/lib/screens/oobe/korteks_oobe_screen.dart
++++ /dev/null
+@@ -1,553 +0,0 @@
+-import 'package:dio/dio.dart';
+-import 'package:flutter/material.dart';
+-
+-import '../../core/l10n.dart';
+-import '../../core/theme.dart';
+-
+-/// Configuration payload emitted when the user completes the KorteksOS
+-/// First-Boot OOBE Wizard (POST /api/os/oobe/complete).
+-class KorteksOobeConfig {
+-  const KorteksOobeConfig({
+-    required this.ringMode,
+-    required this.apuBoost,
+-    required this.selectedModel,
+-    required this.distroboxStacks,
+-    required this.voiceEnabled,
+-  });
+-
+-  final String ringMode;
+-  final bool apuBoost;
+-  final String selectedModel;
+-  final List<String> distroboxStacks;
+-  final bool voiceEnabled;
+-
+-  Map<String, dynamic> toJson() => {
+-        'ring_mode': ringMode,
+-        'apu_boost': apuBoost,
+-        'selected_model': selectedModel,
+-        'distrobox_stacks': distroboxStacks,
+-        'voice_enabled': voiceEnabled,
+-      };
+-}
+-
+-typedef KorteksOobeSubmit = Future<void> Function(KorteksOobeConfig config);
+-
+-/// Interactive 5-step First-Boot OOBE Wizard for KorteksOS (KortexLinux),
+-/// guiding hardware APU detection, local GGUF model selection, 3-Ring Polkit
+-/// security policy, 1-click Distrobox developer stacks, and voice activation.
+-class KorteksOobeScreen extends StatefulWidget {
+-  const KorteksOobeScreen({
+-    super.key,
+-    this.backendBaseUrl = 'http://127.0.0.1:8090',
+-    this.initialHardwareSummary = 'AMD Ryzen 5 APU • 16 GB RAM • Vulkan UMA Ready',
+-    this.onSubmitConfig,
+-    this.onCompleted,
+-  });
+-
+-  final String backendBaseUrl;
+-  final String initialHardwareSummary;
+-  final KorteksOobeSubmit? onSubmitConfig;
+-  final VoidCallback? onCompleted;
+-
+-  @override
+-  State<KorteksOobeScreen> createState() => _KorteksOobeScreenState();
+-}
+-
+-class _KorteksOobeScreenState extends State<KorteksOobeScreen> {
+-  int _step = 0;
+-  bool _apuBoost = true;
+-  String _selectedModel = 'Qwen2.5-Coder-7B-Instruct-Q4_K_M';
+-  String _ringMode = 'hybrid';
+-  final Set<String> _stacks = {'go', 'python-ai'};
+-  bool _voiceEnabled = true;
+-  bool _submitting = false;
+-  String? _error;
+-
+-  static const _stepTitleKeys = [
+-    'oobe_step_hardware',
+-    'oobe_step_model',
+-    'oobe_step_ring',
+-    'oobe_step_distrobox',
+-    'oobe_step_voice',
+-  ];
+-
+-  static const _availableStacks = <String, String>{
+-    'go': 'Go 1.26 Toolchain',
+-    'rust': 'Rustup + Cargo',
+-    'python-ai': 'Python 3.12 + PyTorch ROCm/CPU',
+-    'node': 'Node.js LTS + pnpm',
+-    'flutter': 'Flutter Linux Desktop SDK',
+-  };
+-
+-  Future<void> _submit() async {
+-    setState(() {
+-      _submitting = true;
+-      _error = null;
+-    });
+-    final cfg = KorteksOobeConfig(
+-      ringMode: _ringMode,
+-      apuBoost: _apuBoost,
+-      selectedModel: _selectedModel,
+-      distroboxStacks: _stacks.toList()..sort(),
+-      voiceEnabled: _voiceEnabled,
+-    );
+-    try {
+-      if (widget.onSubmitConfig != null) {
+-        await widget.onSubmitConfig!(cfg);
+-      } else {
+-        final dio = Dio(BaseOptions(baseUrl: widget.backendBaseUrl));
+-        await dio.post('/api/os/oobe/complete', data: cfg.toJson());
+-      }
+-      widget.onCompleted?.call();
+-    } catch (e) {
+-      if (mounted) {
+-        setState(() {
+-          _error = L10n.t('oobe_save_error', {'e': '$e'});
+-        });
+-      }
+-    } finally {
+-      if (mounted) {
+-        setState(() {
+-          _submitting = false;
+-        });
+-      }
+-    }
+-  }
+-
+-  @override
+-  Widget build(BuildContext context) {
+-    final c = MemoTheme.dark;
+-
+-    return Scaffold(
+-      backgroundColor: c.bgApp,
+-      body: SafeArea(
+-        child: Center(
+-          child: ConstrainedBox(
+-            constraints: const BoxConstraints(maxWidth: 760),
+-            child: Padding(
+-              padding: const EdgeInsets.all(24),
+-              child: Material(
+-                color: c.bgPanel,
+-                shape: RoundedRectangleBorder(
+-                  borderRadius: BorderRadius.circular(MemoTheme.radiusLg),
+-                  side: BorderSide(color: c.borderHover),
+-                ),
+-                clipBehavior: Clip.antiAlias,
+-                child: Padding(
+-                  padding: const EdgeInsets.all(24),
+-                  child: Column(
+-                    crossAxisAlignment: CrossAxisAlignment.stretch,
+-                    children: [
+-                      _buildHeader(c),
+-                      const SizedBox(height: 16),
+-                      _buildStepPills(c),
+-                      const SizedBox(height: 20),
+-                      Expanded(
+-                        child: SingleChildScrollView(
+-                          child: _buildStepBody(c),
+-                        ),
+-                      ),
+-                      if (_error != null) ...[
+-                        const SizedBox(height: 12),
+-                        Text(
+-                          _error!,
+-                          style: TextStyle(color: MemoTheme.red, fontSize: 13),
+-                        ),
+-                      ],
+-                      const SizedBox(height: 16),
+-                      _buildFooter(c),
+-                    ],
+-                  ),
+-                ),
+-              ),
+-            ),
+-          ),
+-        ),
+-      ),
+-    );
+-  }
+-
+-  Widget _buildHeader(ThemeColors c) {
+-    return Row(
+-      children: [
+-        Container(
+-          width: 40,
+-          height: 40,
+-          decoration: BoxDecoration(
+-            color: MemoTheme.accentMuted,
+-            borderRadius: BorderRadius.circular(MemoTheme.radiusSm),
+-            border: Border.all(color: MemoTheme.accent),
+-          ),
+-          child: Icon(Icons.memory, color: MemoTheme.accentLight),
+-        ),
+-        const SizedBox(width: 12),
+-        Expanded(
+-          child: Column(
+-            crossAxisAlignment: CrossAxisAlignment.start,
+-            children: [
+-              Text(
+-                L10n.t('oobe_title'),
+-                style: TextStyle(
+-                  color: c.textMain,
+-                  fontSize: 20,
+-                  fontWeight: FontWeight.w600,
+-                ),
+-              ),
+-              Text(
+-                L10n.t('oobe_subtitle'),
+-                style: TextStyle(color: c.textMuted, fontSize: 13),
+-              ),
+-            ],
+-          ),
+-        ),
+-        Text(
+-          L10n.t('oobe_step_counter', {
+-            'current': '${_step + 1}',
+-            'total': '${_stepTitleKeys.length}',
+-          }),
+-          style: TextStyle(
+-            color: MemoTheme.accentLight,
+-            fontWeight: FontWeight.w600,
+-          ),
+-        ),
+-      ],
+-    );
+-  }
+-
+-  Widget _buildStepPills(ThemeColors c) {
+-    return Wrap(
+-      spacing: 8,
+-      runSpacing: 8,
+-      children: List.generate(_stepTitleKeys.length, (idx) {
+-        final active = idx == _step;
+-        final done = idx < _step;
+-        return InkWell(
+-          onTap: () => setState(() => _step = idx),
+-          borderRadius: BorderRadius.circular(20),
+-          child: Container(
+-            padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+-            decoration: BoxDecoration(
+-              color: active
+-                  ? MemoTheme.accentMuted
+-                  : done
+-                      ? c.bgElement
+-                      : Colors.transparent,
+-              borderRadius: BorderRadius.circular(20),
+-              border: Border.all(
+-                color: active ? MemoTheme.accent : c.borderSoft,
+-              ),
+-            ),
+-            child: Text(
+-              '${idx + 1}. ${L10n.t(_stepTitleKeys[idx])}',
+-              style: TextStyle(
+-                color: active ? MemoTheme.accentLight : c.textSecondary,
+-                fontSize: 12,
+-                fontWeight: active ? FontWeight.w600 : FontWeight.w400,
+-              ),
+-            ),
+-          ),
+-        );
+-      }),
+-    );
+-  }
+-
+-  Widget _buildStepBody(ThemeColors c) {
+-    switch (_step) {
+-      case 0:
+-        return Column(
+-          crossAxisAlignment: CrossAxisAlignment.start,
+-          children: [
+-            _infoBanner(
+-              c,
+-              icon: Icons.developer_board,
+-              title: L10n.t('oobe_detected_hardware'),
+-              subtitle: widget.initialHardwareSummary,
+-            ),
+-            const SizedBox(height: 16),
+-            SwitchListTile.adaptive(
+-              key: const Key('oobe_apu_boost_switch'),
+-              contentPadding: EdgeInsets.zero,
+-              title: Text(
+-                L10n.t('oobe_apu_boost_title'),
+-                style: TextStyle(color: c.textMain, fontWeight: FontWeight.w500),
+-              ),
+-              subtitle: Text(
+-                L10n.t('oobe_apu_boost_subtitle'),
+-                style: TextStyle(color: c.textMuted, fontSize: 13),
+-              ),
+-              value: _apuBoost,
+-              activeThumbColor: MemoTheme.accent,
+-              onChanged: (v) => setState(() => _apuBoost = v),
+-            ),
+-          ],
+-        );
+-
+-      case 1:
+-        final models = [
+-          (
+-            'Qwen2.5-Coder-7B-Instruct-Q4_K_M',
+-            L10n.t('oobe_model_qwen_title'),
+-            L10n.t('oobe_model_qwen_desc'),
+-          ),
+-          (
+-            'Llama-3.2-3B-Instruct-Q4_K_M',
+-            L10n.t('oobe_model_llama_title'),
+-            L10n.t('oobe_model_llama_desc'),
+-          ),
+-          (
+-            'cloud-only',
+-            L10n.t('oobe_model_cloud_title'),
+-            L10n.t('oobe_model_cloud_desc'),
+-          ),
+-        ];
+-        return Column(
+-          crossAxisAlignment: CrossAxisAlignment.start,
+-          children: [
+-            Text(
+-              L10n.t('oobe_select_brain_model'),
+-              style: TextStyle(
+-                color: c.textMain,
+-                fontSize: 16,
+-                fontWeight: FontWeight.w600,
+-              ),
+-            ),
+-            const SizedBox(height: 12),
+-            RadioGroup<String>(
+-              groupValue: _selectedModel,
+-              onChanged: (v) {
+-                if (v != null) setState(() => _selectedModel = v);
+-              },
+-              child: Column(
+-                children: models
+-                    .map((m) => RadioListTile<String>(
+-                          key: Key('oobe_model_${m.$1}'),
+-                          contentPadding: EdgeInsets.zero,
+-                          activeColor: MemoTheme.accent,
+-                          title: Text(m.$2, style: TextStyle(color: c.textMain)),
+-                          subtitle: Text(m.$3,
+-                              style:
+-                                  TextStyle(color: c.textMuted, fontSize: 12)),
+-                          value: m.$1,
+-                        ))
+-                    .toList(),
+-              ),
+-            ),
+-          ],
+-        );
+-
+-      case 2:
+-        final modes = [
+-          (
+-            'locked',
+-            L10n.t('oobe_ring_locked_title'),
+-            L10n.t('oobe_ring_locked_desc'),
+-          ),
+-          (
+-            'hybrid',
+-            L10n.t('oobe_ring_hybrid_title'),
+-            L10n.t('oobe_ring_hybrid_desc'),
+-          ),
+-          (
+-            'autonomous',
+-            L10n.t('oobe_ring_autonomous_title'),
+-            L10n.t('oobe_ring_autonomous_desc'),
+-          ),
+-        ];
+-        return Column(
+-          crossAxisAlignment: CrossAxisAlignment.start,
+-          children: [
+-            _infoBanner(
+-              c,
+-              icon: Icons.security,
+-              title: L10n.t('oobe_btrfs_banner_title'),
+-              subtitle: L10n.t('oobe_btrfs_banner_subtitle'),
+-            ),
+-            const SizedBox(height: 12),
+-            RadioGroup<String>(
+-              groupValue: _ringMode,
+-              onChanged: (v) {
+-                if (v != null) setState(() => _ringMode = v);
+-              },
+-              child: Column(
+-                children: modes
+-                    .map((m) => RadioListTile<String>(
+-                          key: Key('oobe_ring_${m.$1}'),
+-                          contentPadding: EdgeInsets.zero,
+-                          activeColor: MemoTheme.accent,
+-                          title: Text(m.$2, style: TextStyle(color: c.textMain)),
+-                          subtitle: Text(m.$3,
+-                              style:
+-                                  TextStyle(color: c.textMuted, fontSize: 12)),
+-                          value: m.$1,
+-                        ))
+-                    .toList(),
+-              ),
+-            ),
+-          ],
+-        );
+-
+-      case 3:
+-        return Column(
+-          crossAxisAlignment: CrossAxisAlignment.start,
+-          children: [
+-            Text(
+-              L10n.t('oobe_distrobox_title'),
+-              style: TextStyle(
+-                color: c.textMain,
+-                fontSize: 16,
+-                fontWeight: FontWeight.w600,
+-              ),
+-            ),
+-            const SizedBox(height: 6),
+-            Text(
+-              L10n.t('oobe_distrobox_subtitle'),
+-              style: TextStyle(color: c.textMuted, fontSize: 13),
+-            ),
+-            const SizedBox(height: 16),
+-            Wrap(
+-              spacing: 10,
+-              runSpacing: 10,
+-              children: _availableStacks.entries.map((e) {
+-                final selected = _stacks.contains(e.key);
+-                return FilterChip(
+-                  key: Key('oobe_stack_${e.key}'),
+-                  label: Text(e.value),
+-                  selected: selected,
+-                  selectedColor: MemoTheme.accentMuted,
+-                  checkmarkColor: MemoTheme.accentLight,
+-                  labelStyle: TextStyle(
+-                    color: selected ? MemoTheme.accentLight : c.textSecondary,
+-                  ),
+-                  side: BorderSide(
+-                    color: selected ? MemoTheme.accent : c.borderSoft,
+-                  ),
+-                  onSelected: (val) {
+-                    setState(() {
+-                      if (val) {
+-                        _stacks.add(e.key);
+-                      } else {
+-                        _stacks.remove(e.key);
+-                      }
+-                    });
+-                  },
+-                );
+-              }).toList(),
+-            ),
+-          ],
+-        );
+-
+-      default:
+-        return Column(
+-          crossAxisAlignment: CrossAxisAlignment.start,
+-          children: [
+-            SwitchListTile.adaptive(
+-              key: const Key('oobe_voice_switch'),
+-              contentPadding: EdgeInsets.zero,
+-              title: Text(
+-                L10n.t('oobe_voice_title'),
+-                style: TextStyle(color: c.textMain, fontWeight: FontWeight.w500),
+-              ),
+-              subtitle: Text(
+-                L10n.t('oobe_voice_subtitle'),
+-                style: TextStyle(color: c.textMuted, fontSize: 13),
+-              ),
+-              value: _voiceEnabled,
+-              activeThumbColor: MemoTheme.accent,
+-              onChanged: (v) => setState(() => _voiceEnabled = v),
+-            ),
+-            const SizedBox(height: 16),
+-            _infoBanner(
+-              c,
+-              icon: Icons.check_circle_outline,
+-              title: L10n.t('oobe_summary_title'),
+-              subtitle: L10n.t('oobe_summary_subtitle', {
+-                'ring': _ringMode,
+-                'apu': _apuBoost ? L10n.t('oobe_active') : L10n.t('oobe_off'),
+-                'model': _selectedModel,
+-                'stacks': _stacks.isEmpty ? L10n.t('oobe_none') : _stacks.join(', '),
+-              }),
+-            ),
+-          ],
+-        );
+-    }
+-  }
+-
+-  Widget _infoBanner(
+-    ThemeColors c, {
+-    required IconData icon,
+-    required String title,
+-    required String subtitle,
+-  }) {
+-    return Container(
+-      padding: const EdgeInsets.all(14),
+-      decoration: BoxDecoration(
+-        color: c.bgElement,
+-        borderRadius: BorderRadius.circular(MemoTheme.radiusMd),
+-        border: Border.all(color: c.borderSoft),
+-      ),
+-      child: Row(
+-        crossAxisAlignment: CrossAxisAlignment.start,
+-        children: [
+-          Icon(icon, color: MemoTheme.accentLight, size: 22),
+-          const SizedBox(width: 12),
+-          Expanded(
+-            child: Column(
+-              crossAxisAlignment: CrossAxisAlignment.start,
+-              children: [
+-                Text(
+-                  title,
+-                  style: TextStyle(
+-                    color: c.textMain,
+-                    fontWeight: FontWeight.w600,
+-                    fontSize: 14,
+-                  ),
+-                ),
+-                const SizedBox(height: 4),
+-                Text(
+-                  subtitle,
+-                  style: TextStyle(color: c.textMuted, fontSize: 13),
+-                ),
+-              ],
+-            ),
+-          ),
+-        ],
+-      ),
+-    );
+-  }
+-
+-  Widget _buildFooter(ThemeColors c) {
+-    final isLast = _step == _stepTitleKeys.length - 1;
+-    return Row(
+-      mainAxisAlignment: MainAxisAlignment.spaceBetween,
+-      children: [
+-        if (_step > 0)
+-          OutlinedButton(
+-            key: const Key('oobe_back_btn'),
+-            onPressed: _submitting ? null : () => setState(() => _step--),
+-            child: Text(L10n.t('oobe_back')),
+-          )
+-        else
+-          const SizedBox.shrink(),
+-        ElevatedButton.icon(
+-          key: Key(isLast ? 'oobe_finish_btn' : 'oobe_next_btn'),
+-          style: ElevatedButton.styleFrom(
+-            backgroundColor: MemoTheme.accent,
+-            foregroundColor: c.textInverse,
+-            padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+-          ),
+-          onPressed: _submitting
+-              ? null
+-              : () {
+-                  if (!isLast) {
+-                    setState(() => _step++);
+-                  } else {
+-                    _submit();
+-                  }
+-                },
+-          icon: Icon(isLast ? Icons.rocket_launch : Icons.arrow_forward),
+-          label: Text(isLast ? L10n.t('oobe_finish') : L10n.t('oobe_next')),
+-        ),
+-      ],
+-    );
+-  }
+-}
+diff --git a/frontend/test/korteks_oobe_screen_test.dart b/frontend/test/korteks_oobe_screen_test.dart
+deleted file mode 100644
+index 1fb6352b..00000000
+--- a/frontend/test/korteks_oobe_screen_test.dart
++++ /dev/null
+@@ -1,73 +0,0 @@
+-import 'package:flutter/material.dart';
+-import 'package:flutter_test/flutter_test.dart';
+-
+-import 'package:memo_flutter/core/l10n.dart';
+-import 'package:memo_flutter/screens/oobe/korteks_oobe_screen.dart';
+-
+-void main() {
+-  testWidgets('KorteksOobeScreen walks through 5 steps and submits config',
+-      (tester) async {
+-    L10n.setLocale(MemoLocale.tr);
+-    addTearDown(() => L10n.setLocale(MemoLocale.en));
+-    tester.view.physicalSize = const Size(1280, 900);
+-    tester.view.devicePixelRatio = 1.0;
+-    addTearDown(tester.view.reset);
+-
+-    KorteksOobeConfig? submitted;
+-    var completedCalls = 0;
+-
+-    await tester.pumpWidget(
+-      MaterialApp(
+-        home: KorteksOobeScreen(
+-          onSubmitConfig: (cfg) async {
+-            submitted = cfg;
+-          },
+-          onCompleted: () {
+-            completedCalls++;
+-          },
+-        ),
+-      ),
+-    );
+-    await tester.pumpAndSettle();
+-
+-    // Step 1: Hardware & APU Boost
+-    expect(find.text('Adım 1/5'), findsOneWidget);
+-    expect(find.byKey(const Key('oobe_apu_boost_switch')), findsOneWidget);
+-    await tester.tap(find.byKey(const Key('oobe_next_btn')));
+-    await tester.pumpAndSettle();
+-
+-    // Step 2: Model selection
+-    expect(find.text('Adım 2/5'), findsOneWidget);
+-    await tester.tap(find.byKey(const Key('oobe_model_Llama-3.2-3B-Instruct-Q4_K_M')));
+-    await tester.pumpAndSettle();
+-    await tester.tap(find.byKey(const Key('oobe_next_btn')));
+-    await tester.pumpAndSettle();
+-
+-    // Step 3: Ring Mode
+-    expect(find.text('Adım 3/5'), findsOneWidget);
+-    await tester.tap(find.byKey(const Key('oobe_ring_autonomous')));
+-    await tester.pumpAndSettle();
+-    await tester.tap(find.byKey(const Key('oobe_next_btn')));
+-    await tester.pumpAndSettle();
+-
+-    // Step 4: Distrobox stacks (select rust too)
+-    expect(find.text('Adım 4/5'), findsOneWidget);
+-    await tester.tap(find.byKey(const Key('oobe_stack_rust')));
+-    await tester.pumpAndSettle();
+-    await tester.tap(find.byKey(const Key('oobe_next_btn')));
+-    await tester.pumpAndSettle();
+-
+-    // Step 5: Voice & Submit
+-    expect(find.text('Adım 5/5'), findsOneWidget);
+-    await tester.tap(find.byKey(const Key('oobe_finish_btn')));
+-    await tester.pumpAndSettle();
+-
+-    expect(submitted, isNotNull);
+-    expect(submitted!.apuBoost, isTrue);
+-    expect(submitted!.selectedModel, 'Llama-3.2-3B-Instruct-Q4_K_M');
+-    expect(submitted!.ringMode, 'autonomous');
+-    expect(submitted!.distroboxStacks, containsAll(['go', 'python-ai', 'rust']));
+-    expect(submitted!.voiceEnabled, isTrue);
+-    expect(completedCalls, 1);
+-  });
+-}
+diff --git a/internal/proactive/doctor.go b/internal/proactive/doctor.go
+index 7c544e60..8c59c153 100644
+--- a/internal/proactive/doctor.go
++++ b/internal/proactive/doctor.go
+@@ -13,7 +13,7 @@ import (
+ 
+ const maxDoctorHistory = 50
+ 
+-// DoctorIncident mirrors doctor.Incident sent by korteks-doctor.
++// DoctorIncident mirrors doctor.Incident sent by hale-doctor.
+ type DoctorIncident struct {
+ 	ID            string    `json:"id"`
+ 	Category      string    `json:"category"` // systemd, pipewire, gpu, btrfs, oom
+@@ -25,7 +25,7 @@ type DoctorIncident struct {
+ 	DetectedAt    time.Time `json:"detected_at"`
+ }
+ 
+-// DoctorHealthReport mirrors doctor.HealthReport from korteks-doctor.
++// DoctorHealthReport mirrors doctor.HealthReport from hale-doctor.
+ type DoctorHealthReport struct {
+ 	Status      string           `json:"status"` // healthy, degraded, critical
+ 	FailedUnits []string         `json:"failed_units,omitempty"`
+@@ -33,7 +33,7 @@ type DoctorHealthReport struct {
+ 	CheckedAt   time.Time        `json:"checked_at"`
+ }
+ 
+-// DoctorVRAMDecision mirrors gpu.ArbiterDecision from korteks-doctor.
++// DoctorVRAMDecision mirrors gpu.ArbiterDecision from hale-doctor.
+ type DoctorVRAMDecision struct {
+ 	Action      string `json:"action"` // keep, swap-to-light, unload
+ 	Reason      string `json:"reason"`
+@@ -49,7 +49,7 @@ type DoctorEventPayload struct {
+ 	SentAt time.Time          `json:"sent_at"`
+ }
+ 
+-// DoctorBridge receives OS anomaly reports from korteks-doctor, turns them
++// DoctorBridge receives OS anomaly reports from hale-doctor, turns them
+ // into proactive remediation suggestions, and feeds Daily Briefing summaries.
+ type DoctorBridge struct {
+ 	mu      sync.RWMutex
+@@ -75,14 +75,14 @@ func NewDoctorBridge(pending *PendingStore) *DoctorBridge {
+ 	return &DoctorBridge{pending: pending}
+ }
+ 
+-// Ingest stores a health event from korteks-doctor and returns a proactive
++// Ingest stores a health event from hale-doctor and returns a proactive
+ // suggestion when actionable warnings, critical incidents, or VRAM pressure occur.
+ func (b *DoctorBridge) Ingest(payload DoctorEventPayload) *PendingSuggestion {
+ 	if payload.SentAt.IsZero() {
+ 		payload.SentAt = time.Now().UTC()
+ 	}
+ 	if payload.Source == "" {
+-		payload.Source = "korteks-doctor"
++		payload.Source = "hale-doctor"
+ 	}
+ 
+ 	b.mu.Lock()
+@@ -99,7 +99,7 @@ func (b *DoctorBridge) Ingest(payload DoctorEventPayload) *PendingSuggestion {
+ 	return suggestion
+ }
+ 
+-// Latest returns the most recently ingested korteks-doctor event, if any.
++// Latest returns the most recently ingested hale-doctor event, if any.
+ func (b *DoctorBridge) Latest() (DoctorEventPayload, bool) {
+ 	b.mu.RLock()
+ 	defer b.mu.RUnlock()
+@@ -109,7 +109,7 @@ func (b *DoctorBridge) Latest() (DoctorEventPayload, bool) {
+ 	return b.history[len(b.history)-1], true
+ }
+ 
+-// History returns a shallow copy of recent korteks-doctor events (oldest first).
++// History returns a shallow copy of recent hale-doctor events (oldest first).
+ func (b *DoctorBridge) History() []DoctorEventPayload {
+ 	b.mu.RLock()
+ 	defer b.mu.RUnlock()
+@@ -119,25 +119,25 @@ func (b *DoctorBridge) History() []DoctorEventPayload {
+ }
+ 
+ // FormatDailyBriefingSection builds a Markdown summary card suitable for
+-// Memo's Daily Briefing based on recent korteks-doctor telemetry and Btrfs snapshots.
++// Memo's Daily Briefing based on recent hale-doctor telemetry and Btrfs snapshots.
+ func (b *DoctorBridge) FormatDailyBriefingSection(snapshotCount int) string {
+ 	latest, ok := b.Latest()
+ 	var sb strings.Builder
+-	sb.WriteString("### KorteksOS Sistem Sağlığı & Btrfs Snapshot Özeti\n")
++	sb.WriteString("### Hale sistem durumu\n")
+ 	if !ok {
+-		sb.WriteString(fmt.Sprintf("- **Durum:** Sağlıklı (korteks-doctor aktif olay bildirmedi)\n- **Btrfs Pre-Memo Snapshot Sayısı:** %d\n", snapshotCount))
++		sb.WriteString(fmt.Sprintf("- **Durum:** Sorun bildirilmedi\n- **Geri dönüş noktası sayısı:** %d\n", snapshotCount))
+ 		return sb.String()
+ 	}
+ 
+ 	incCount := len(latest.Report.Incidents)
+-	statusLabel := "Sağlıklı"
++	statusLabel := "Sorun yok"
+ 	if incCount > 0 {
+-		statusLabel = fmt.Sprintf("%d anomali tespit edildi (%s)", incCount, latest.Report.Status)
++		statusLabel = fmt.Sprintf("%d sorun bulundu (%s)", incCount, latest.Report.Status)
+ 	}
+ 	sb.WriteString(fmt.Sprintf("- **Durum:** %s\n", statusLabel))
+-	sb.WriteString(fmt.Sprintf("- **Btrfs Pre-Memo Snapshot Sayısı:** %d (`@memo-vault` izole)\n", snapshotCount))
++	sb.WriteString(fmt.Sprintf("- **Geri dönüş noktası sayısı:** %d\n", snapshotCount))
+ 	if latest.VRAM.Action != "" && latest.VRAM.Action != "keep" {
+-		sb.WriteString(fmt.Sprintf("- **VRAM Arbiter:** `%s` (%s)\n", latest.VRAM.Action, latest.VRAM.Reason))
++		sb.WriteString(fmt.Sprintf("- **Ekran kartı belleği:** `%s` (%s)\n", latest.VRAM.Action, latest.VRAM.Reason))
+ 	}
+ 	for _, inc := range latest.Report.Incidents {
+ 		rem := inc.SuggestedTool
+@@ -171,18 +171,18 @@ func buildDoctorSuggestion(payload DoctorEventPayload) *PendingSuggestion {
+ 
+ 	if top != nil {
+ 		patternID = "os_doctor:" + top.Category + ":" + top.ID
+-		rem := "Son pre-memo snapshot'ı kontrol edip kurtarmamı ister misin?"
++		rem := "Son geri dönüş noktasına bakıp düzeltmemi ister misin?"
+ 		if top.SuggestedTool != "" {
+ 			rem = fmt.Sprintf("%s(%s)", top.SuggestedTool, top.SuggestedArgs)
+ 		}
+-		msg = fmt.Sprintf("[Korteks Doctor - %s] %s (%s): %s. Önerilen adım: %s",
++		msg = fmt.Sprintf("[Hale sistem denetimi - %s] %s (%s): %s. Önerilen adım: %s",
+ 			strings.ToUpper(top.Severity), top.ID, top.Category, top.Summary, rem)
+ 		if strings.EqualFold(top.Severity, "critical") {
+ 			action = ActionNotify
+ 		}
+ 	} else {
+ 		patternID = "os_vram:" + payload.VRAM.Action
+-		msg = fmt.Sprintf("[VRAM Arbiter] Bellek baskısı nedeniyle %s kararı alındı (%s).",
++		msg = fmt.Sprintf("[Hale ekran kartı belleği] Bellek baskısı nedeniyle %s kararı alındı (%s).",
+ 			payload.VRAM.Action, payload.VRAM.Reason)
+ 		action = ActionNotify
+ 	}
+diff --git a/internal/proactive/doctor_test.go b/internal/proactive/doctor_test.go
+index 21040abf..9d545f9b 100644
+--- a/internal/proactive/doctor_test.go
++++ b/internal/proactive/doctor_test.go
+@@ -14,7 +14,7 @@ func TestDoctorBridge_IngestIncidentAndPendingStore(t *testing.T) {
+ 	bridge := NewDoctorBridge(store)
+ 
+ 	sugg := bridge.Ingest(DoctorEventPayload{
+-		Source: "korteks-doctor",
++		Source: "hale-doctor",
+ 		Report: DoctorHealthReport{
+ 			Status:      "degraded",
+ 			FailedUnits: []string{"docker.service"},
+@@ -50,7 +50,7 @@ func TestDoctorBridge_IngestIncidentAndPendingStore(t *testing.T) {
+ 	}
+ 
+ 	brief := bridge.FormatDailyBriefingSection(4)
+-	if !strings.Contains(brief, "Btrfs Pre-Memo Snapshot Sayısı:** 4") {
++	if !strings.Contains(brief, "Geri dönüş noktası sayısı:** 4") {
+ 		t.Fatalf("expected snapshot count in briefing, got %s", brief)
+ 	}
+ 	if !strings.Contains(brief, "docker.service") {
+diff --git a/internal/webserver/handlers_os.go b/internal/webserver/handlers_os.go
+index 86bdf732..8bbe5f89 100644
+--- a/internal/webserver/handlers_os.go
++++ b/internal/webserver/handlers_os.go
+@@ -7,30 +7,12 @@ import (
+ 	"encoding/json"
+ 	"net/http"
+ 	"os"
+-	"path/filepath"
+-	"sync"
+ 	"time"
+ 
+ 	"memo/internal/osbridge"
+ 	"memo/internal/proactive"
+ )
+ 
+-type oobeCompletionState struct {
+-	mu          sync.RWMutex
+-	completed   bool
+-	completedAt time.Time
+-	config      *OSOOBECompleteRequest
+-}
+-
+-// OSOOBECompleteRequest captures choices made during the KorteksOS First-Boot OOBE wizard.
+-type OSOOBECompleteRequest struct {
+-	RingMode        string   `json:"ring_mode"`
+-	APUBoost        bool     `json:"apu_boost"`
+-	SelectedModel   string   `json:"selected_model"`
+-	DistroboxStacks []string `json:"distrobox_stacks"`
+-	VoiceEnabled    bool     `json:"voice_enabled"`
+-}
+-
+ func (s *Server) handleOSDoctorEvent(w http.ResponseWriter, r *http.Request) {
+ 	if r.Method != http.MethodPost {
+ 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+@@ -81,24 +63,8 @@ func (s *Server) handleOSStatus(w http.ResponseWriter, r *http.Request) {
+ 
+ 	latestReport, hasReport := proactive.DefaultDoctorBridge().Latest()
+ 
+-	s.oobeState.mu.RLock()
+-	oobeDone := s.oobeState.completed
+-	s.oobeState.mu.RUnlock()
+-
+-	if !oobeDone {
+-		if marker := os.Getenv("KORTEKS_OOBE_MARKER"); marker != "" {
+-			if _, err := os.Stat(marker); err == nil {
+-				oobeDone = true
+-			}
+-		} else if _, err := os.Stat("/var/lib/korteks/.oobe-complete"); err == nil {
+-			oobeDone = true
+-		}
+-	}
+-
+ 	resp := map[string]any{
+ 		"os_mode":        osMode,
+-		"oobe_mode":      os.Getenv("KORTEKS_OOBE_MODE") == "1",
+-		"oobe_complete":  oobeDone,
+ 		"sysd_socket":    client.SocketPath,
+ 		"sysd_reachable": sysdReachable,
+ 		"sysd_health":    sysdHealth,
+@@ -109,71 +75,3 @@ func (s *Server) handleOSStatus(w http.ResponseWriter, r *http.Request) {
+ 	}
+ 	writeJSON(w, resp)
+ }
+-
+-func (s *Server) handleOSOOBEComplete(w http.ResponseWriter, r *http.Request) {
+-	if r.Method != http.MethodPost {
+-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+-		return
+-	}
+-
+-	var req OSOOBECompleteRequest
+-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+-		http.Error(w, "invalid oobe config json", http.StatusBadRequest)
+-		return
+-	}
+-	if req.RingMode == "" {
+-		req.RingMode = "hybrid"
+-	}
+-	switch req.RingMode {
+-	case "locked", "hybrid", "autonomous":
+-	default:
+-		http.Error(w, "invalid ring_mode (want locked|hybrid|autonomous)", http.StatusBadRequest)
+-		return
+-	}
+-
+-	client := osbridge.NewClient("")
+-	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+-	defer cancel()
+-
+-	sysdSynced := false
+-	if _, err := client.SetMode(ctx, req.RingMode); err == nil {
+-		sysdSynced = true
+-	}
+-
+-	provisioned := make([]string, 0, len(req.DistroboxStacks))
+-	if sysdSynced {
+-		for _, stack := range req.DistroboxStacks {
+-			if stack == "" {
+-				continue
+-			}
+-			res, err := client.Execute(ctx, osbridge.ActionRequest{
+-				Tool:   "sys_package_env",
+-				Action: "distrobox_create",
+-				Args:   map[string]string{"name": "korteks-" + stack, "template": stack},
+-			})
+-			if err == nil && res != nil && res.Status == osbridge.StatusOK {
+-				provisioned = append(provisioned, stack)
+-			}
+-		}
+-	}
+-
+-	if marker := os.Getenv("KORTEKS_OOBE_MARKER"); marker != "" {
+-		_ = os.MkdirAll(filepath.Dir(marker), 0o755)
+-		_ = os.WriteFile(marker, []byte(time.Now().UTC().Format(time.RFC3339)+"\n"), 0o644)
+-	}
+-
+-	cfgCopy := req
+-	s.oobeState.mu.Lock()
+-	s.oobeState.completed = true
+-	s.oobeState.completedAt = time.Now().UTC()
+-	s.oobeState.config = &cfgCopy
+-	s.oobeState.mu.Unlock()
+-
+-	writeJSON(w, map[string]any{
+-		"ok":                 true,
+-		"ring_mode":          req.RingMode,
+-		"apu_boost":          req.APUBoost,
+-		"sysd_synced":        sysdSynced,
+-		"provisioned_stacks": provisioned,
+-	})
+-}
+diff --git a/internal/webserver/handlers_os_test.go b/internal/webserver/handlers_os_test.go
+index cdf457c7..0b049148 100644
+--- a/internal/webserver/handlers_os_test.go
++++ b/internal/webserver/handlers_os_test.go
+@@ -8,69 +8,39 @@ import (
+ 	"net"
+ 	"net/http"
+ 	"net/http/httptest"
+-	"os"
+ 	"path/filepath"
+-	"sync"
+ 	"testing"
+ 	"time"
+ 
+ 	"memo/internal/proactive"
+ )
+ 
+-func startMockSysdSocket(t *testing.T) (string, *[]string, *sync.Mutex) {
++func startMockSysdSocket(t *testing.T) string {
+ 	t.Helper()
+ 	sock := filepath.Join(t.TempDir(), "sysd.sock")
+ 	ln, err := net.Listen("unix", sock)
+ 	if err != nil {
+ 		t.Fatalf("listen unix: %v", err)
+ 	}
+-	var mu sync.Mutex
+-	var calls []string
+-
+ 	mux := http.NewServeMux()
+ 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, r *http.Request) {
+ 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "mode": "hybrid"})
+ 	})
+-	mux.HandleFunc("/v1/mode", func(w http.ResponseWriter, r *http.Request) {
+-		var body map[string]string
+-		_ = json.NewDecoder(r.Body).Decode(&body)
+-		mu.Lock()
+-		calls = append(calls, "mode:"+body["mode"])
+-		mu.Unlock()
+-		_ = json.NewEncoder(w).Encode(map[string]any{"mode": body["mode"]})
+-	})
+-	mux.HandleFunc("/v1/execute", func(w http.ResponseWriter, r *http.Request) {
+-		var req map[string]any
+-		_ = json.NewDecoder(r.Body).Decode(&req)
+-		mu.Lock()
+-		calls = append(calls, "exec:"+req["tool"].(string)+":"+req["action"].(string))
+-		mu.Unlock()
+-		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "ring": 1})
+-	})
+-
+ 	srv := &http.Server{Handler: mux}
+ 	go func() { _ = srv.Serve(ln) }()
+-	t.Cleanup(func() {
+-		_ = srv.Close()
+-		_ = os.Remove(sock)
+-	})
+-	return sock, &calls, &mu
++	t.Cleanup(func() { _ = srv.Close() })
++	return sock
+ }
+ 
+-func TestOSHandlers_DoctorStatusAndOOBE(t *testing.T) {
+-	sock, calls, mu := startMockSysdSocket(t)
+-	marker := filepath.Join(t.TempDir(), ".oobe-complete")
+-
+-	t.Setenv("KORTEKS_SYSD_SOCKET", sock)
++func TestOSHandlers_DoctorAndStatus(t *testing.T) {
++	t.Setenv("KORTEKS_SYSD_SOCKET", startMockSysdSocket(t))
+ 	t.Setenv("KORTEKS_OS_MODE", "1")
+-	t.Setenv("KORTEKS_OOBE_MODE", "1")
+-	t.Setenv("KORTEKS_OOBE_MARKER", marker)
+ 
+ 	s := &Server{}
+ 
+ 	// 1. POST /api/os/doctor/event
+ 	payload := proactive.DoctorEventPayload{
+-		Source: "korteks-doctor",
++		Source: "hale-doctor",
+ 		Report: proactive.DoctorHealthReport{
+ 			Status:    "critical",
+ 			CheckedAt: time.Now().UTC(),
+@@ -110,32 +80,4 @@ func TestOSHandlers_DoctorStatusAndOOBE(t *testing.T) {
+ 	if _, ok := statusResp["latest_doctor_report"]; !ok {
+ 		t.Fatalf("expected latest_doctor_report in /api/os/status")
+ 	}
+-
+-	// 3. POST /api/os/oobe/complete
+-	oobeBody := `{"ring_mode":"autonomous","apu_boost":true,"selected_model":"Qwen2.5-Coder-7B","distrobox_stacks":["go","python-ai"],"voice_enabled":true}`
+-	reqOOBE := httptest.NewRequest(http.MethodPost, "/api/os/oobe/complete", bytes.NewBufferString(oobeBody))
+-	wOOBE := httptest.NewRecorder()
+-	s.handleOSOOBEComplete(wOOBE, reqOOBE)
+-	if wOOBE.Code != http.StatusOK {
+-		t.Fatalf("oobe status=%d body=%s", wOOBE.Code, wOOBE.Body.String())
+-	}
+-	var oobeResp map[string]any
+-	if err := json.Unmarshal(wOOBE.Body.Bytes(), &oobeResp); err != nil {
+-		t.Fatalf("decode oobe resp: %v", err)
+-	}
+-	if oobeResp["sysd_synced"] != true {
+-		t.Fatalf("expected sysd_synced=true, got %+v", oobeResp)
+-	}
+-	if stacks, _ := oobeResp["provisioned_stacks"].([]any); len(stacks) != 2 {
+-		t.Fatalf("expected both stacks provisioned, got %+v", oobeResp)
+-	}
+-	if _, err := os.Stat(marker); err != nil {
+-		t.Fatalf("expected oobe marker file created: %v", err)
+-	}
+-
+-	mu.Lock()
+-	defer mu.Unlock()
+-	if len(*calls) < 3 {
+-		t.Fatalf("expected mode + 2 distrobox calls on mock sysd, got %v", *calls)
+-	}
+ }
+diff --git a/internal/webserver/server.go b/internal/webserver/server.go
+index 4f883b4d..2ca9763e 100644
+--- a/internal/webserver/server.go
++++ b/internal/webserver/server.go
+@@ -62,7 +62,6 @@ type Server struct {
+ 	port        int
+ 	listenAddr  string
+ 	stopCleaner chan struct{}
+-	oobeState   oobeCompletionState
+ 	devices     otherDevices
+ 	listener    net.Listener
+ }
+@@ -637,10 +636,9 @@ func (s *Server) StartHTTPWithAddr(port int, addr string) error {
+ 	route("/api/mood/self-interest", s.adminWrites(s.handleSelfInterestSettings))
+ 	route("/api/mood/system-management", s.adminWrites(s.handleSystemManagementSettings))
+ 
+-	// KorteksOS Ring-1 OS Bridge, Doctor & OOBE
++	// Hale: the system service and its health reports
+ 	route("/api/os/doctor/event", s.adminOnly(s.handleOSDoctorEvent))
+ 	route("/api/os/status", s.handleOSStatus)
+-	route("/api/os/oobe/complete", s.adminOnly(s.handleOSOOBEComplete))
+ 
+ 	// Minimal browser client (index.html/app.js/style.css) — a catch-all,
+ 	// lowest-priority route: Go's ServeMux always prefers the more specific
+diff --git a/main.go b/main.go
+index 4bbce799..ea0f9817 100644
+--- a/main.go
++++ b/main.go
+@@ -87,8 +87,7 @@ func main() {
+ 	listMessages := flag.Bool("list", false, "Requires -chat <id>: print that chat's message history and exit — no message sent. Cannot be combined with -p or -memory.")
+ 	memoryQuery := flag.String("memory", "", "Requires -chat <id>: usage|saved — show memory info for that chat and exit instead of sending a message. \"usage\" prints each message's memory_used count (real, persisted data). \"saved\" is refused with an explanation: memory entries don't record which chat produced them, so it can't be answered honestly. Cannot be combined with -p or -list.")
+ 	lanMode := flag.Bool("lan", false, "Headless mode only: bind 0.0.0.0 instead of 127.0.0.1 and require the X-Memo-Token/Authorization Bearer header on every request from another device (same auth remote access uses), instead of a 127.0.0.1-only bind that nothing outside the host — including Docker's own port-forwarding — can reach. For running the backend as a LAN-reachable service (Docker/CasaOS, a home server), not for the interactive REPL/GUI path. A token is generated on first use and persisted to config.yaml; it is printed to the log on every boot.")
+-	osMode := flag.Bool("os-mode", false, "KorteksOS Ring-1 OS mode: enable memo-sysd Unix socket bridge (/run/korteksos/sysd.sock) and OS tools")
+-	oobeMode := flag.Bool("oobe", false, "KorteksOS First-Boot OOBE mode: expose first-boot hardware/model/ring wizard state")
++	osMode := flag.Bool("os-mode", false, "Hale only: give the agent the tools that change the computer through Hale's system service (/run/hale/sysd.sock, or KORTEKS_SYSD_SOCKET)")
+ 
+ 	// Standalone commands: each prints or does one thing and exits, without
+ 	// starting a session or touching the backend lifecycle. Both the short
+@@ -118,12 +117,9 @@ func main() {
+ 		os.Exit(2)
+ 	}
+ 
+-	if *osMode || *oobeMode {
++	if *osMode {
+ 		_ = os.Setenv("KORTEKS_OS_MODE", "1")
+ 	}
+-	if *oobeMode {
+-		_ = os.Setenv("KORTEKS_OOBE_MODE", "1")
+-	}
+ 
+ 	// Handled before anything else — none of these need a backend, a config
+ 	// load, or the log redirection below, and several are the things a user
+@@ -759,9 +755,6 @@ func runDesktopSessionMain(port int, uiPath string, uiArgs []string) int {
+ 	if os.Getenv("KORTEKS_OS_MODE") == "1" {
+ 		backendArgs = append(backendArgs, "--os-mode")
+ 	}
+-	if os.Getenv("KORTEKS_OOBE_MODE") == "1" {
+-		backendArgs = append(backendArgs, "--oobe")
+-	}
+ 
+ 	code, err := procjob.RunDesktopSession(sigCtx, procjob.DesktopSessionConfig{
+ 		UIPath:      uiPath,

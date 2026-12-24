@@ -1,0 +1,1355 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 02:26:37 +0300
+Subject: [PATCH] feat(system): each person of a computer has a Memo of their
+ own
+
+A Memo that came with the system is one read-only program for everybody
+who uses the computer. So that people do not get into each other's way
+
+- the data is in the person's ~/.memo, whatever folder Memo starts in;
+- the backend takes port 8090 or, if somebody else's Memo has it, the
+  next free one, and writes its address to $XDG_RUNTIME_DIR/memo/address,
+  where the desktop, the window and the terminal commands look;
+- a program of another person who is logged in counts as another device
+  and needs a credential. Before, everybody on the computer could read
+  the chats through the address 127.0.0.1;
+- commands that need a backend start the session's memo.service instead
+  of a process of their own, and `memo gui` becomes the window.
+
+Nothing changes for a Memo installed by hand.
+---
+ cli_agent.go                               |   3 +-
+ cli_chat.go                                |   4 +-
+ cli_commands.go                            |   3 +-
+ cli_config.go                              |   3 +-
+ cli_doctor.go                              |   3 +-
+ cli_flags.go                               |   7 +-
+ cli_mcp.go                                 |   5 +-
+ cli_model.go                               |   3 +-
+ cli_notes.go                               |   4 +-
+ cli_project.go                             |   3 +-
+ cli_provider.go                            |   3 +-
+ cli_remote.go                              |   3 +-
+ cli_service.go                             |   7 ++
+ cli_system.go                              |  50 +++++++++
+ cli_telemetry.go                           |   3 +-
+ internal/app/update.go                     |   3 +-
+ internal/app/update_system_test.go         |   3 +-
+ internal/bysystem/bysystem.go              |  46 ++++++++
+ internal/bysystem/bysystem_test.go         |  92 ++++++++++++++++
+ internal/bysystem/service.go               | 122 +++++++++++++++++++++
+ internal/config/config.go                  |   7 +-
+ internal/replcli/commands.go               |  48 ++++----
+ internal/updater/system.go                 |  28 -----
+ internal/updater/system_test.go            |  30 -----
+ internal/webserver/another_person.go       |  36 ++++++
+ internal/webserver/another_person_linux.go |  67 +++++++++++
+ internal/webserver/another_person_other.go |   9 ++
+ internal/webserver/another_person_test.go  |  86 +++++++++++++++
+ internal/webserver/handlers_auth.go        |   5 +-
+ internal/webserver/other_devices.go        |   2 +-
+ internal/webserver/server.go               |   5 +-
+ main.go                                    |  34 ++++--
+ main_unix.go                               |   5 +
+ main_windows.go                            |  13 ++-
+ 34 files changed, 636 insertions(+), 109 deletions(-)
+ create mode 100644 cli_system.go
+ create mode 100644 internal/bysystem/bysystem.go
+ create mode 100644 internal/bysystem/bysystem_test.go
+ create mode 100644 internal/bysystem/service.go
+ delete mode 100644 internal/updater/system.go
+ delete mode 100644 internal/updater/system_test.go
+ create mode 100644 internal/webserver/another_person.go
+ create mode 100644 internal/webserver/another_person_linux.go
+ create mode 100644 internal/webserver/another_person_other.go
+ create mode 100644 internal/webserver/another_person_test.go
+
+diff --git a/cli_agent.go b/cli_agent.go
+index f0f9dacf..1e75129c 100644
+--- a/cli_agent.go
++++ b/cli_agent.go
+@@ -7,6 +7,7 @@ import (
+ 	"os"
+ 	"time"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/replcli"
+ )
+ 
+@@ -24,7 +25,7 @@ func runAgentCommand(args []string) int {
+ 
+ 	fs := flag.NewFlagSet("agent "+verb, flag.ContinueOnError)
+ 	fs.Usage = printAgentUsage
+-	port := fs.Int("port", 8090, "Backend port")
++	port := fs.Int("port", bysystem.Port(), "Backend port")
+ 	token := fs.String("token", "", tokenFlagHelp)
+ 	flagArgs, positional := splitFlagsAndPositional(args[1:], nil)
+ 	if err := fs.Parse(flagArgs); err != nil {
+diff --git a/cli_chat.go b/cli_chat.go
+index 9fa2913b..41777210 100644
+--- a/cli_chat.go
++++ b/cli_chat.go
+@@ -32,9 +32,11 @@ func ensureBackendRunning(port int) (*replcli.Client, error) {
+ 	statusCancel()
+ 
+ 	if !alreadyRunning {
+-		if err := spawnDetachedBackend(port); err != nil {
++		var err error
++		if port, err = startBackend(port); err != nil {
+ 			return nil, err
+ 		}
++		client = replcli.NewClient(fmt.Sprintf("http://127.0.0.1:%d", port))
+ 		if !waitForBackend(client, 10*time.Second) {
+ 			return nil, fmt.Errorf("backend %d portunda ayağa kalkmadı (bkz. %s) / backend did not come up on port %d (see %s)", port, config.DataPath("backend.log"), port, config.DataPath("backend.log"))
+ 		}
+diff --git a/cli_commands.go b/cli_commands.go
+index b62e5db0..f87aebcf 100644
+--- a/cli_commands.go
++++ b/cli_commands.go
+@@ -9,6 +9,7 @@ import (
+ 	"sort"
+ 	"strings"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/logx"
+ )
+ 
+@@ -18,7 +19,7 @@ import (
+ func portCommand(name string, run func(port int) int) func([]string) int {
+ 	return func(args []string) int {
+ 		fs := flag.NewFlagSet(name, flag.ContinueOnError)
+-		port := fs.Int("port", 8090, "Backend port")
++		port := fs.Int("port", bysystem.Port(), "Backend port")
+ 		if err := fs.Parse(args); err != nil {
+ 			return 2
+ 		}
+diff --git a/cli_config.go b/cli_config.go
+index d034f77f..b87abad3 100644
+--- a/cli_config.go
++++ b/cli_config.go
+@@ -8,6 +8,7 @@ import (
+ 	"strings"
+ 	"time"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/config"
+ 	"memo/internal/replcli"
+ )
+@@ -148,7 +149,7 @@ func printConfigStored(key, raw, stored string) {
+ // where it is, unlike with splitFlagsAndPositional: a value may start with a
+ // dash ("memo config set some.number -1").
+ func splitConfigArgs(args []string) (rest []string, port int, token string, err error) {
+-	port = 8090
++	port = bysystem.Port()
+ 	for i := 0; i < len(args); i++ {
+ 		name, value, hasValue := strings.Cut(args[i], "=")
+ 		switch name {
+diff --git a/cli_doctor.go b/cli_doctor.go
+index 8f99a4e8..74176c4a 100644
+--- a/cli_doctor.go
++++ b/cli_doctor.go
+@@ -12,6 +12,7 @@ import (
+ 
+ 	"gopkg.in/yaml.v3"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/config"
+ 	"memo/internal/fileutil"
+ 	"memo/internal/replcli"
+@@ -50,7 +51,7 @@ type doctorEnv struct {
+ // is 1 when something keeps Memo from answering.
+ func runDoctorCommand(args []string) int {
+ 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+-	port := fs.Int("port", 8090, "Backend port")
++	port := fs.Int("port", bysystem.Port(), "Backend port")
+ 	token := fs.String("token", "", tokenFlagHelp)
+ 	lang := fs.String("lang", "", "tr | en")
+ 	if err := fs.Parse(args); err != nil {
+diff --git a/cli_flags.go b/cli_flags.go
+index 8bba0ce1..d59933bf 100644
+--- a/cli_flags.go
++++ b/cli_flags.go
+@@ -12,10 +12,10 @@ import (
+ 	"time"
+ 
+ 	"memo/internal/browseropen"
++	"memo/internal/bysystem"
+ 	"memo/internal/config"
+ 	"memo/internal/llama"
+ 	"memo/internal/replcli"
+-	"memo/internal/updater"
+ )
+ 
+ // Public endpoints the informational flags point at. Kept next to each other
+@@ -153,7 +153,7 @@ func runOpenURL(label, u string) int {
+ // REPL's own /update command runs; kept here as a flag so it also works
+ // without starting a session first.
+ func runUpdate() int {
+-	if updater.BySystem() {
++	if bysystem.Installed() {
+ 		fmt.Println("Memo sistemle birlikte güncellenir / Memo is updated together with the system.")
+ 		return 0
+ 	}
+@@ -176,6 +176,9 @@ func runUpdate() int {
+ // discovery rules rather than duplicating them here.
+ func runGUI() int {
+ 	chooseLanguage()
++	if bysystem.Installed() {
++		return becomeWindow()
++	}
+ 	if err := replcli.LaunchGUI(); err != nil {
+ 		fmt.Fprintf(os.Stderr, "%v\n", err)
+ 		return 1
+diff --git a/cli_mcp.go b/cli_mcp.go
+index b483c3c4..f0071cbb 100644
+--- a/cli_mcp.go
++++ b/cli_mcp.go
+@@ -18,6 +18,7 @@ import (
+ 
+ 	"github.com/modelcontextprotocol/go-sdk/mcp"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/logx"
+ 	"memo/internal/mcpinstall"
+ 	"memo/internal/mcpserver"
+@@ -52,7 +53,7 @@ func runMCPCommand(args []string) int {
+ 
+ 	fs := flag.NewFlagSet("mcp "+verb, flag.ContinueOnError)
+ 	fs.Usage = printMCPUsage
+-	port := fs.Int("port", 8090, "Backend port")
++	port := fs.Int("port", bysystem.Port(), "Backend port")
+ 	token := fs.String("token", "", "MCP client token for serve (default: $MEMO_MCP_TOKEN)")
+ 	groups := fs.String("groups", "", "Comma-separated tool groups for client create (default: web,memory,calendar,skills)")
+ 	addGroups := fs.String("add-groups", "", "client update: comma-separated groups to add to the current ones (e.g. memory_write)")
+@@ -335,7 +336,7 @@ func newBridgeStarter(client *replcli.Client, port int, autoStart bool, exe stri
+ 	return &bridgeStarter{
+ 		autoStart: autoStart && !isAppImageCopy(exe),
+ 		running:   func(ctx context.Context) bool { return client.Status(ctx) == nil },
+-		spawn:     func() error { return spawnDetachedBackend(port) },
++		spawn:     func() error { _, err := startBackend(port); return err },
+ 		now:       time.Now,
+ 	}
+ }
+diff --git a/cli_model.go b/cli_model.go
+index d5e068fa..d09d1f71 100644
+--- a/cli_model.go
++++ b/cli_model.go
+@@ -7,6 +7,7 @@ import (
+ 	"os"
+ 	"time"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/gguf"
+ 	"memo/internal/replcli"
+ )
+@@ -27,7 +28,7 @@ func runModelCommand(args []string) int {
+ 
+ 	fs := flag.NewFlagSet("model "+verb, flag.ContinueOnError)
+ 	fs.Usage = printModelUsage
+-	port := fs.Int("port", 8090, "Backend port")
++	port := fs.Int("port", bysystem.Port(), "Backend port")
+ 	token := fs.String("token", "", tokenFlagHelp)
+ 	size := fs.Int64("size", 0, "download: expected file size in bytes (memo model files <repo> reports it) — only used to show a percentage, the download itself works without it")
+ 	ctxSize := fs.Int("ctx", 0, "start: context size, 0 = backend default")
+diff --git a/cli_notes.go b/cli_notes.go
+index 7be6ea48..9cc9616b 100644
+--- a/cli_notes.go
++++ b/cli_notes.go
+@@ -9,6 +9,8 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"time"
++
++	"memo/internal/bysystem"
+ )
+ 
+ // runNotesCommand implements `memo notes`: Memo's important memory as
+@@ -23,7 +25,7 @@ func runNotesCommand(args []string) int {
+ 		verb, args = args[0], args[1:]
+ 	}
+ 	fs := flag.NewFlagSet("notes", flag.ContinueOnError)
+-	port := fs.Int("port", 8090, "Backend port")
++	port := fs.Int("port", bysystem.Port(), "Backend port")
+ 	flagArgs, positional := splitFlagsAndPositional(args, nil)
+ 	if err := fs.Parse(flagArgs); err != nil {
+ 		return 1
+diff --git a/cli_project.go b/cli_project.go
+index 9165abf8..9d8fe55f 100644
+--- a/cli_project.go
++++ b/cli_project.go
+@@ -11,6 +11,7 @@ import (
+ 	"path/filepath"
+ 	"time"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/replcli"
+ )
+ 
+@@ -27,7 +28,7 @@ func runProjectCommand(args []string) int {
+ 		verb, args = args[0], args[1:]
+ 	}
+ 	fs := flag.NewFlagSet("project", flag.ContinueOnError)
+-	port := fs.Int("port", 8090, "Backend port")
++	port := fs.Int("port", bysystem.Port(), "Backend port")
+ 	flagArgs, positional := splitFlagsAndPositional(args, nil)
+ 	if err := fs.Parse(flagArgs); err != nil {
+ 		return 1
+diff --git a/cli_provider.go b/cli_provider.go
+index 6f820a5f..40e1cd6c 100644
+--- a/cli_provider.go
++++ b/cli_provider.go
+@@ -9,6 +9,7 @@ import (
+ 
+ 	"flag"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/replcli"
+ )
+ 
+@@ -28,7 +29,7 @@ func runProviderCommand(args []string) int {
+ 
+ 	fs := flag.NewFlagSet("provider "+verb, flag.ContinueOnError)
+ 	fs.Usage = printProviderUsage
+-	port := fs.Int("port", 8090, "Backend port")
++	port := fs.Int("port", bysystem.Port(), "Backend port")
+ 	token := fs.String("token", "", tokenFlagHelp)
+ 	ptype := fs.String("type", "", "Sağlayıcı tipi / provider type (openai, claude, gemini, grok, groq, openrouter, ollama, opencode-zen, opencode-go, custom)")
+ 	name := fs.String("name", "", "Görünen ad — set-active/list için benzersiz kimlik olarak kullanılır / display name — used as the unique identifier in set-active/list")
+diff --git a/cli_remote.go b/cli_remote.go
+index 48733f51..1b6ae911 100644
+--- a/cli_remote.go
++++ b/cli_remote.go
+@@ -8,6 +8,7 @@ import (
+ 	"strings"
+ 	"time"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/replcli"
+ )
+ 
+@@ -27,7 +28,7 @@ func runRemoteCommand(args []string) int {
+ 
+ 	fs := flag.NewFlagSet("remote "+verb, flag.ContinueOnError)
+ 	fs.Usage = printRemoteUsage
+-	port := fs.Int("port", 8090, "Backend port")
++	port := fs.Int("port", bysystem.Port(), "Backend port")
+ 	token := fs.String("token", "", tokenFlagHelp)
+ 	username := fs.String("username", "", "Username (set-mode/login)")
+ 	password := fs.String("password", "", "Password (set-mode/login, add-account)")
+diff --git a/cli_service.go b/cli_service.go
+index 3924ad59..cd8b9d3e 100644
+--- a/cli_service.go
++++ b/cli_service.go
+@@ -9,6 +9,8 @@ import (
+ 	"path/filepath"
+ 	"runtime"
+ 	"strings"
++
++	"memo/internal/bysystem"
+ )
+ 
+ const systemdUnitName = "memo.service"
+@@ -32,6 +34,11 @@ func runServiceCommand(args []string) int {
+ 		return 1
+ 	}
+ 
++	if bysystem.Installed() && (args[0] == "install" || args[0] == "uninstall") {
++		fmt.Println("Memo bu sistemde zaten bir hizmet. / Memo already is a service of this system.")
++		return 0
++	}
++
+ 	switch args[0] {
+ 	case "install":
+ 		fs := flag.NewFlagSet("service install", flag.ContinueOnError)
+diff --git a/cli_system.go b/cli_system.go
+new file mode 100644
+index 00000000..b38707dd
+--- /dev/null
++++ b/cli_system.go
+@@ -0,0 +1,50 @@
++package main
++
++import (
++	"context"
++	"fmt"
++	"os"
++	"time"
++
++	"memo/internal/bysystem"
++	"memo/internal/replcli"
++)
++
++// startBackend starts a backend for a command that found none and returns the
++// port to use. A Memo that came with the system has a service for that; without
++// a session that knows it (a container, a rescue shell) it starts like any other.
++func startBackend(port int) (int, error) {
++	if !bysystem.Installed() {
++		return port, spawnDetachedBackend(port)
++	}
++	if err := bysystem.StartService(); err == nil {
++		return bysystem.Port(), nil
++	}
++	port = bysystem.FreePort()
++	return port, spawnDetachedBackend(port)
++}
++
++// becomeWindow replaces this process with Memo's window, so that the desktop
++// takes the program it started for the window it sees. A window that is already
++// open comes to the front instead (frontend/linux/runner).
++func becomeWindow() int {
++	path, err := replcli.GUIPath()
++	if err != nil {
++		fmt.Fprintf(os.Stderr, "%v\n", err)
++		return 1
++	}
++	port := bysystem.Port()
++	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
++	running := replcli.NewClient(fmt.Sprintf("http://127.0.0.1:%d", port)).Status(ctx) == nil
++	cancel()
++	if !running {
++		if port, err = startBackend(port); err != nil {
++			fmt.Fprintf(os.Stderr, "%v\n", err) // the window says what is missing
++		}
++	}
++	if err := execProgram(path, append(os.Environ(), replcli.GUIBackendEnv(port))); err != nil {
++		fmt.Fprintf(os.Stderr, "%v\n", err)
++		return 1
++	}
++	return 0
++}
+diff --git a/cli_telemetry.go b/cli_telemetry.go
+index 1a66efef..1d64e13b 100644
+--- a/cli_telemetry.go
++++ b/cli_telemetry.go
+@@ -11,6 +11,7 @@ import (
+ 	"os"
+ 	"time"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/replcli"
+ )
+ 
+@@ -28,7 +29,7 @@ func runTelemetryCommand(args []string) int {
+ 
+ 	fs := flag.NewFlagSet("telemetry "+verb, flag.ContinueOnError)
+ 	fs.Usage = printTelemetryUsage
+-	port := fs.Int("port", 8090, "Backend port")
++	port := fs.Int("port", bysystem.Port(), "Backend port")
+ 	token := fs.String("token", "", tokenFlagHelp)
+ 	raw := fs.Bool("raw", false, "preview: print the exact bytes that would be sent, not an indented copy")
+ 	flagArgs, _ := splitFlagsAndPositional(args[1:], nil)
+diff --git a/internal/app/update.go b/internal/app/update.go
+index f5d504f2..9cd3186c 100644
+--- a/internal/app/update.go
++++ b/internal/app/update.go
+@@ -17,6 +17,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/components"
+ 	"memo/internal/config"
+ 	"memo/internal/llama"
+@@ -105,7 +106,7 @@ var updatePlatforms = map[string]bool{
+ 
+ // classifyInstall decides how this install can be updated and where it lives.
+ func classifyInstall(f installFacts) (mode, dir, launcher string) {
+-	if f.Exe != "" && f.Exists(filepath.Join(filepath.Dir(f.Exe), updater.SystemMarker)) {
++	if f.Exe != "" && f.Exists(filepath.Join(filepath.Dir(f.Exe), bysystem.Marker)) {
+ 		return updater.ModeSystem, "", ""
+ 	}
+ 	platform := f.GOOS + "-" + f.GOARCH
+diff --git a/internal/app/update_system_test.go b/internal/app/update_system_test.go
+index df68bcde..e1a5b759 100644
+--- a/internal/app/update_system_test.go
++++ b/internal/app/update_system_test.go
+@@ -9,12 +9,13 @@ import (
+ 	"path/filepath"
+ 	"testing"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/updater"
+ )
+ 
+ func systemFacts() *installFacts {
+ 	f := facts("linux", "amd64", "/usr/lib/memo/memo-backend", nil,
+-		"/usr/lib/memo/memo-backend", "/usr/lib/memo/run_memo.sh", "/usr/lib/memo/"+updater.SystemMarker)
++		"/usr/lib/memo/memo-backend", "/usr/lib/memo/run_memo.sh", "/usr/lib/memo/"+bysystem.Marker)
+ 	return &f
+ }
+ 
+diff --git a/internal/bysystem/bysystem.go b/internal/bysystem/bysystem.go
+new file mode 100644
+index 00000000..b8e002a4
+--- /dev/null
++++ b/internal/bysystem/bysystem.go
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++// Package bysystem knows what is different for a Memo that the operating system
++// brought, like the one of Hale: the program is read-only and updated with the
++// system, the backend is a service of the person's session, and several people
++// may use Memo on the same computer at the same time.
++package bysystem
++
++import (
++	"os"
++	"os/user"
++	"path/filepath"
++	"sync"
++)
++
++// Marker is an empty file beside the program. Whoever builds the system puts it
++// there to say that the system brings the next version too: Memo then never looks
++// for a new version of itself and offers nothing that replaces or removes its
++// program files. Engines that Memo downloaded are still kept up to date.
++const Marker = "updated-by-system"
++
++// Installed reports whether the operating system looks after this Memo.
++var Installed = sync.OnceValue(func() bool {
++	exe, err := os.Executable()
++	return err == nil && hasMarker(exe)
++})
++
++func hasMarker(exe string) bool {
++	if real, err := filepath.EvalSymlinks(exe); err == nil {
++		exe = real
++	}
++	_, err := os.Stat(filepath.Join(filepath.Dir(exe), Marker))
++	return err == nil
++}
++
++// DataDir is where such a Memo keeps what belongs to the person, whatever folder
++// it was started from: the same place as a Memo installed by hand.
++func DataDir() string {
++	home, err := os.UserHomeDir()
++	if err != nil || home == "" {
++		if u, uerr := user.Current(); uerr == nil {
++			home = u.HomeDir
++		}
++	}
++	return filepath.Join(home, ".memo", "data")
++}
+diff --git a/internal/bysystem/bysystem_test.go b/internal/bysystem/bysystem_test.go
+new file mode 100644
+index 00000000..3b0273df
+--- /dev/null
++++ b/internal/bysystem/bysystem_test.go
+@@ -0,0 +1,92 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package bysystem
++
++import (
++	"net"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++func TestInstalled(t *testing.T) {
++	if Installed() {
++		t.Fatal("no marker, yet the system is said to have brought Memo")
++	}
++	dir := t.TempDir()
++	exe := filepath.Join(dir, "lib", "memo-backend")
++	link := filepath.Join(dir, "memo")
++	if err := os.MkdirAll(filepath.Dir(exe), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	for _, f := range []string{exe, filepath.Join(filepath.Dir(exe), Marker)} {
++		if err := os.WriteFile(f, nil, 0o755); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if !hasMarker(exe) {
++		t.Error("the marker beside the program was not seen")
++	}
++	if err := os.Symlink(exe, link); err != nil {
++		t.Skip(err)
++	}
++	if !hasMarker(link) {
++		t.Error("the marker was not seen through a link to the program")
++	}
++}
++
++func TestAnnounce(t *testing.T) {
++	run := t.TempDir()
++	t.Setenv("XDG_RUNTIME_DIR", run)
++	t.Setenv("NOTIFY_SOCKET", filepath.Join(run, "notify"))
++	manager, err := net.ListenUnixgram("unixgram", &net.UnixAddr{Name: filepath.Join(run, "notify"), Net: "unixgram"})
++	if err != nil {
++		t.Skip(err)
++	}
++	defer manager.Close()
++
++	if got := Port(); got != DefaultPort {
++		t.Errorf("without a backend: port %d", got)
++	}
++	withdraw := Announce(8093)
++	if got := Port(); got != 8093 {
++		t.Errorf("port %d, want the announced one", got)
++	}
++	raw, _ := os.ReadFile(AddressFile())
++	if string(raw) != "http://127.0.0.1:8093\n" {
++		t.Errorf("address file: %q", raw)
++	}
++	buf := make([]byte, 64)
++	_ = manager.SetReadDeadline(time.Now().Add(5 * time.Second))
++	n, err := manager.Read(buf)
++	if err != nil || !strings.Contains(string(buf[:n]), "READY=1") {
++		t.Errorf("service manager heard %q, %v", buf[:n], err)
++	}
++	withdraw()
++	if _, err := os.Stat(AddressFile()); !os.IsNotExist(err) {
++		t.Errorf("the address is still there: %v", err)
++	}
++	if err := os.MkdirAll(filepath.Dir(AddressFile()), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(AddressFile(), []byte("not an address"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if got := Port(); got != DefaultPort {
++		t.Errorf("a broken address file gives port %d", got)
++	}
++}
++
++func TestFreePort(t *testing.T) {
++	first := FreePort()
++	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", "8090"))
++	if err != nil {
++		t.Skip("the usual port is taken here:", first)
++	}
++	defer l.Close()
++	if got := FreePort(); got == DefaultPort || got > lastPort {
++		t.Errorf("free port = %d while %d is taken", got, DefaultPort)
++	}
++}
+diff --git a/internal/bysystem/service.go b/internal/bysystem/service.go
+new file mode 100644
+index 00000000..79c38c4a
+--- /dev/null
++++ b/internal/bysystem/service.go
+@@ -0,0 +1,122 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package bysystem
++
++import (
++	"context"
++	"fmt"
++	"net"
++	"net/url"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"strconv"
++	"strings"
++	"time"
++
++	"memo/internal/fileutil"
++)
++
++// DefaultPort is where Memo listens unless something else has the port.
++const DefaultPort = 8090
++
++// lastPort ends the search for a free one; each person who is logged in needs one.
++const lastPort = DefaultPort + 100
++
++// AddressFile is where the backend writes its address, "" when the session has no
++// folder for that. Only the person can read the folder.
++func AddressFile() string {
++	dir := os.Getenv("XDG_RUNTIME_DIR")
++	if dir == "" {
++		return ""
++	}
++	return filepath.Join(dir, "memo", "address")
++}
++
++// Port returns the port the person's backend announced, or DefaultPort.
++func Port() int {
++	if port, ok := announced(); ok {
++		return port
++	}
++	return DefaultPort
++}
++
++func announced() (int, bool) {
++	raw, err := os.ReadFile(AddressFile())
++	if err != nil {
++		return 0, false
++	}
++	u, err := url.Parse(strings.TrimSpace(string(raw)))
++	if err != nil {
++		return 0, false
++	}
++	port, err := strconv.Atoi(u.Port())
++	return port, err == nil && port > 0
++}
++
++// FreePort returns the first port from DefaultPort on that nobody listens on. On a
++// computer with two people logged in the first one has the usual port.
++func FreePort() int {
++	for port := DefaultPort; port <= lastPort; port++ {
++		l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", strconv.Itoa(port)))
++		if err == nil {
++			_ = l.Close()
++			return port
++		}
++	}
++	return DefaultPort
++}
++
++// Announce writes the address of the backend and tells the service manager that
++// it answers. The returned function takes the address back.
++func Announce(port int) (withdraw func()) {
++	file := AddressFile()
++	if file != "" {
++		err := os.MkdirAll(filepath.Dir(file), 0o700)
++		if err == nil {
++			err = fileutil.AtomicWrite(file, fmt.Appendf(nil, "http://127.0.0.1:%d\n", port), 0o600)
++		}
++		if err != nil {
++			fmt.Fprintf(os.Stderr, "WARN: the address of the backend could not be written: %v\n", err)
++			file = ""
++		}
++	}
++	notify("READY=1")
++	return func() {
++		if file != "" {
++			_ = os.Remove(file)
++		}
++	}
++}
++
++// notify speaks to the service manager (sd_notify), if one started Memo.
++func notify(state string) {
++	path := os.Getenv("NOTIFY_SOCKET")
++	if path == "" {
++		return
++	}
++	if path[0] == '@' {
++		path = "\x00" + path[1:]
++	}
++	conn, err := net.DialUnix("unixgram", nil, &net.UnixAddr{Name: path, Net: "unixgram"})
++	if err != nil {
++		return
++	}
++	defer conn.Close()
++	_, _ = conn.Write([]byte(state))
++}
++
++// Service is the unit the system runs the backend as.
++const Service = "memo.service"
++
++// StartService starts the backend as the service of the session and waits until
++// it answers. An error means that this session has no such service.
++func StartService() error {
++	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
++	defer cancel()
++	out, err := exec.CommandContext(ctx, "systemctl", "--user", "--quiet", "start", Service).CombinedOutput()
++	if err != nil {
++		return fmt.Errorf("%s: %w %s", Service, err, strings.TrimSpace(string(out)))
++	}
++	return nil
++}
+diff --git a/internal/config/config.go b/internal/config/config.go
+index 06631900..206a61a3 100644
+--- a/internal/config/config.go
++++ b/internal/config/config.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"errors"
+ 	"fmt"
++	"memo/internal/bysystem"
+ 	"memo/internal/fileutil"
+ 	"memo/internal/localonly"
+ 	"memo/internal/logx"
+@@ -43,7 +44,8 @@ var (
+ // the same location installer.iss pre-creates with users-full permissions.
+ //
+ // On Linux/macOS the historical process-relative "data" directory is kept so
+-// portable (AppImage) and development runs are unaffected.
++// portable (AppImage) and development runs are unaffected. A Memo that came with
++// the system keeps it in ~/.memo: its own folder is read-only and shared.
+ //
+ // The MEMO_DATA_DIR environment variable overrides the resolved location.
+ func DataDir() string {
+@@ -125,6 +127,9 @@ func resolveDataDir() string {
+ 			return filepath.Join(base, "Memo", "data")
+ 		}
+ 	}
++	if bysystem.Installed() {
++		return bysystem.DataDir()
++	}
+ 	return "data"
+ }
+ 
+diff --git a/internal/replcli/commands.go b/internal/replcli/commands.go
+index 6f5e5104..b53ab091 100644
+--- a/internal/replcli/commands.go
++++ b/internal/replcli/commands.go
+@@ -4,10 +4,10 @@ import (
+ 	"context"
+ 	"errors"
+ 	"fmt"
++	"memo/internal/bysystem"
+ 	"memo/internal/mail"
+ 	"memo/internal/memory/memcmd"
+ 	"memo/internal/twin"
+-	"memo/internal/updater"
+ 	"net"
+ 	"net/url"
+ 	"os"
+@@ -900,35 +900,45 @@ func (s *session) cmdGui() {
+ // binary-discovery rules as the REPL's own /gui command, and having two
+ // copies of them is how they drift apart.
+ func LaunchGUI() error {
+-	exe, err := os.Executable()
++	guiPath, err := GUIPath()
+ 	if err != nil {
+-		return fmt.Errorf(t("exe_path_not_found"), err)
+-	}
+-	name := guiBinaryName()
+-	var guiPath string
+-	var lastTried string
+-	for _, dir := range guiSearchDirs(exe) {
+-		candidate := filepath.Join(dir, name)
+-		lastTried = candidate
+-		if _, err := os.Stat(candidate); err == nil {
+-			guiPath = candidate
+-			break
+-		}
+-	}
+-	if guiPath == "" {
+-		return fmt.Errorf(t("gui_not_found"), lastTried)
++		return err
+ 	}
+-
+ 	cmd := exec.Command(guiPath)
+ 	// The Flutter build's lib/ and flutter_assets/ live next to the binary
+ 	// itself, not next to the CLI — run from guiPath's own directory.
+ 	cmd.Dir = filepath.Dir(guiPath)
++	if bysystem.Installed() {
++		cmd.Env = append(os.Environ(), GUIBackendEnv(bysystem.Port()))
++	}
+ 	if err := cmd.Start(); err != nil {
+ 		return fmt.Errorf(t("gui_start_failed"), err)
+ 	}
+ 	return nil
+ }
+ 
++// GUIBackendEnv is the environment entry that tells the desktop app where the
++// backend listens.
++func GUIBackendEnv(port int) string {
++	return fmt.Sprintf("MEMO_BACKEND_URL=http://127.0.0.1:%d", port)
++}
++
++// GUIPath finds the bundled desktop app.
++func GUIPath() (string, error) {
++	exe, err := os.Executable()
++	if err != nil {
++		return "", fmt.Errorf(t("exe_path_not_found"), err)
++	}
++	var lastTried string
++	for _, dir := range guiSearchDirs(exe) {
++		lastTried = filepath.Join(dir, guiBinaryName())
++		if _, err := os.Stat(lastTried); err == nil {
++			return lastTried, nil
++		}
++	}
++	return "", fmt.Errorf(t("gui_not_found"), lastTried)
++}
++
+ // guiSearchDirs returns the directories to look for the bundled GUI binary
+ // in, given the CLI's own executable path: its own directory, then that
+ // directory's parent.
+@@ -988,7 +998,7 @@ func (s *session) findModel(name string, wantEmbedding bool) (*LocalModel, error
+ // /remote's ngrok-token prompt and every agent tool permission prompt in
+ // this codebase already treat carefully, never silently.
+ func (s *session) cmdUpdate() {
+-	if updater.BySystem() {
++	if bysystem.Installed() {
+ 		fmt.Fprintln(s.out, dim(t("update_by_system")))
+ 		return
+ 	}
+diff --git a/internal/updater/system.go b/internal/updater/system.go
+deleted file mode 100644
+index 2c7c055e..00000000
+--- a/internal/updater/system.go
++++ /dev/null
+@@ -1,28 +0,0 @@
+-// SPDX-License-Identifier: AGPL-3.0-or-later
+-
+-package updater
+-
+-import (
+-	"os"
+-	"path/filepath"
+-)
+-
+-// SystemMarker is an empty file beside the program. The operating system that
+-// brought Memo (the Hale image, a distribution's package) puts it there to say
+-// that it brings the next version too: Memo then never looks for a new version of
+-// itself and offers nothing that replaces or removes its program files. Engines
+-// that Memo downloaded are still kept up to date.
+-const SystemMarker = "updated-by-system"
+-
+-// BySystem reports whether the operating system looks after this Memo.
+-func BySystem() bool {
+-	exe, err := os.Executable()
+-	if err != nil {
+-		return false
+-	}
+-	if real, err := filepath.EvalSymlinks(exe); err == nil {
+-		exe = real
+-	}
+-	_, err = os.Stat(filepath.Join(filepath.Dir(exe), SystemMarker))
+-	return err == nil
+-}
+diff --git a/internal/updater/system_test.go b/internal/updater/system_test.go
+deleted file mode 100644
+index b3f56177..00000000
+--- a/internal/updater/system_test.go
++++ /dev/null
+@@ -1,30 +0,0 @@
+-// SPDX-License-Identifier: AGPL-3.0-or-later
+-
+-package updater
+-
+-import (
+-	"os"
+-	"path/filepath"
+-	"testing"
+-)
+-
+-func TestBySystem(t *testing.T) {
+-	exe, err := os.Executable() // the test binary, in a folder of its own
+-	if err != nil {
+-		t.Skip(err)
+-	}
+-	if real, err := filepath.EvalSymlinks(exe); err == nil {
+-		exe = real
+-	}
+-	if BySystem() {
+-		t.Fatal("no marker, yet the system is said to update Memo")
+-	}
+-	marker := filepath.Join(filepath.Dir(exe), SystemMarker)
+-	if err := os.WriteFile(marker, nil, 0o644); err != nil {
+-		t.Skip(err)
+-	}
+-	defer os.Remove(marker)
+-	if !BySystem() {
+-		t.Error("the marker beside the program was not seen")
+-	}
+-}
+diff --git a/internal/webserver/another_person.go b/internal/webserver/another_person.go
+new file mode 100644
+index 00000000..ea76caaa
+--- /dev/null
++++ b/internal/webserver/another_person.go
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package webserver
++
++import (
++	"context"
++	"net"
++	"net/http"
++	"sync"
++
++	"memo/internal/bysystem"
++)
++
++// askWhoConnects: on a system that brings Memo for everybody, two people can be
++// logged in at once, and each of them can reach the other's Memo on this
++// computer's own address.
++var askWhoConnects = bysystem.Installed()
++
++type personKey struct{}
++
++// withPerson remembers how to find out whose program made c. The answer is looked
++// up once per connection and only when a request needs it.
++func withPerson(ctx context.Context, c net.Conn) context.Context {
++	if !askWhoConnects || !ConnFromThisComputer(c) {
++		return ctx
++	}
++	return context.WithValue(ctx, personKey{}, sync.OnceValue(func() bool { return madeByAnother(c) }))
++}
++
++// fromAnotherPerson reports whether r comes from a program of another person who is
++// logged in on this computer. Such a program needs a credential like any other
++// device.
++func fromAnotherPerson(r *http.Request) bool {
++	another, ok := r.Context().Value(personKey{}).(func() bool)
++	return ok && another()
++}
+diff --git a/internal/webserver/another_person_linux.go b/internal/webserver/another_person_linux.go
+new file mode 100644
+index 00000000..129dee6e
+--- /dev/null
++++ b/internal/webserver/another_person_linux.go
+@@ -0,0 +1,67 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package webserver
++
++import (
++	"bufio"
++	"encoding/hex"
++	"fmt"
++	"net"
++	"os"
++	"strconv"
++	"strings"
++)
++
++// madeByAnother reports whether the other end of c belongs to neither this person
++// nor the administrator, who can read everything anyway. An owner that cannot be
++// found counts as another person.
++func madeByAnother(c net.Conn) bool {
++	remote, _ := c.RemoteAddr().(*net.TCPAddr)
++	local, _ := c.LocalAddr().(*net.TCPAddr)
++	if remote == nil || local == nil {
++		return true
++	}
++	for _, table := range []string{"/proc/net/tcp", "/proc/net/tcp6"} {
++		if uid, ok := socketOwner(table, remote, local); ok {
++			return uid != 0 && uid != os.Getuid()
++		}
++	}
++	return true
++}
++
++// socketOwner looks for the socket at address from that is connected to address to.
++func socketOwner(table string, from, to *net.TCPAddr) (uid int, ok bool) {
++	f, err := os.Open(table)
++	if err != nil {
++		return 0, false
++	}
++	defer f.Close()
++	six := strings.HasSuffix(table, "6")
++	want := [2]string{procAddr(from, six), procAddr(to, six)}
++	lines := bufio.NewScanner(f)
++	for lines.Scan() {
++		// sl local_address rem_address st tx:rx tr:when retrnsmt uid ...
++		col := strings.Fields(lines.Text())
++		if len(col) > 7 && col[1] == want[0] && col[2] == want[1] {
++			uid, err := strconv.Atoi(col[7])
++			return uid, err == nil
++		}
++	}
++	return 0, false
++}
++
++// procAddr writes an address the way the kernel lists it: each group of four bytes
++// as one number in the byte order of the processor, then the port.
++func procAddr(a *net.TCPAddr, six bool) string {
++	ip := a.IP.To16()
++	if !six {
++		if ip = a.IP.To4(); ip == nil {
++			return ""
++		}
++	}
++	out := make([]byte, 0, len(ip))
++	for i := 0; i+4 <= len(ip); i += 4 {
++		out = append(out, ip[i+3], ip[i+2], ip[i+1], ip[i]) // little-endian: x86-64, arm64
++	}
++	return fmt.Sprintf("%s:%04X", strings.ToUpper(hex.EncodeToString(out)), a.Port)
++}
+diff --git a/internal/webserver/another_person_other.go b/internal/webserver/another_person_other.go
+new file mode 100644
+index 00000000..a90e4140
+--- /dev/null
++++ b/internal/webserver/another_person_other.go
+@@ -0,0 +1,9 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//go:build !linux
++
++package webserver
++
++import "net"
++
++func madeByAnother(net.Conn) bool { return false }
+diff --git a/internal/webserver/another_person_test.go b/internal/webserver/another_person_test.go
+new file mode 100644
+index 00000000..b8321582
+--- /dev/null
++++ b/internal/webserver/another_person_test.go
+@@ -0,0 +1,86 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++//go:build linux
++
++package webserver
++
++import (
++	"net"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"os/exec"
++	"strings"
++	"syscall"
++	"testing"
++)
++
++func TestMadeByAnother(t *testing.T) {
++	for _, dial := range []string{"127.0.0.1", "[::ffff:127.0.0.1]"} {
++		l, err := net.Listen("tcp", "127.0.0.1:0")
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer l.Close()
++		_, port, _ := net.SplitHostPort(l.Addr().String())
++		c, err := net.Dial("tcp", dial+":"+port)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer c.Close()
++		server, err := l.Accept()
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer server.Close()
++		if madeByAnother(server) {
++			t.Errorf("%s: this test's own connection counts as somebody else's", dial)
++		}
++	}
++	// The kernel's spelling of an address it lists.
++	if got := procAddr(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8090}, false); got != "0100007F:1F9A" {
++		t.Errorf("procAddr = %s", got)
++	}
++	if got := procAddr(&net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 8090}, true); got != "0000000000000000FFFF00000100007F:1F9A" {
++		t.Errorf("procAddr (v6) = %s", got)
++	}
++}
++
++// Another person who is logged in at the same time must not get in without a
++// credential. Needs root to become somebody else, as on the build machine.
++func TestAnotherPersonIsAnotherDevice(t *testing.T) {
++	defer func(was bool) { askWhoConnects = was }(askWhoConnects)
++	askWhoConnects = true
++	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++		if !remoteAuthOK("127.0.0.1", "token", r, func(string) bool { return false }, func(string) bool { return false }) {
++			http.Error(w, "no", http.StatusUnauthorized)
++		}
++	}))
++	srv.Config.ConnContext = withConn
++	srv.Start()
++	defer srv.Close()
++
++	res, err := http.Get(srv.URL)
++	if err != nil {
++		t.Fatal(err)
++	}
++	res.Body.Close()
++	if res.StatusCode != http.StatusOK {
++		t.Errorf("the person's own program was refused: %s", res.Status)
++	}
++
++	curl, err := exec.LookPath("curl")
++	if err != nil || os.Getuid() != 0 {
++		t.Skip("needs root and curl to ask as somebody else")
++	}
++	cmd := exec.Command(curl, "-s", "-o", "/dev/null", "-w", "%{http_code}", srv.URL)
++	cmd.Dir = "/"
++	cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: 65534, Gid: 65534}}
++	out, err := cmd.Output()
++	if err != nil {
++		t.Fatal(err)
++	}
++	if code := strings.TrimSpace(string(out)); code != "401" {
++		t.Errorf("somebody else's program got %s", code)
++	}
++}
+diff --git a/internal/webserver/handlers_auth.go b/internal/webserver/handlers_auth.go
+index 6d45a192..b5dc360b 100644
+--- a/internal/webserver/handlers_auth.go
++++ b/internal/webserver/handlers_auth.go
+@@ -506,9 +506,10 @@ func (s *Server) handleSetupStatus(w http.ResponseWriter, r *http.Request) {
+ 
+ // fromThisComputer reports whether r was sent by software on the computer Memo
+ // runs on. "Loopback" alone does not say that: a tunnel or proxy connects from
+-// there too, and so does the browser for any page the person has open.
++// there too, and so does the browser for any page the person has open. On a computer
++// that several people use, a program of somebody else counts as another device.
+ func fromThisComputer(r *http.Request) bool {
+-	return isLoopbackIP(requestIP(r)) && !isForwardedRequest(r) && namesThisComputer(r.Host)
++	return isLoopbackIP(requestIP(r)) && !isForwardedRequest(r) && namesThisComputer(r.Host) && !fromAnotherPerson(r)
+ }
+ 
+ // namesThisComputer reports whether a Host header can only mean the computer it
+diff --git a/internal/webserver/other_devices.go b/internal/webserver/other_devices.go
+index c6ac3b3f..0ee5b569 100644
+--- a/internal/webserver/other_devices.go
++++ b/internal/webserver/other_devices.go
+@@ -47,7 +47,7 @@ func answerFirst(w http.ResponseWriter, r *http.Request) {
+ type connKey struct{}
+ 
+ func withConn(ctx context.Context, c net.Conn) context.Context {
+-	return context.WithValue(ctx, connKey{}, c)
++	return withPerson(context.WithValue(ctx, connKey{}, c), c)
+ }
+ 
+ // otherDevices are the open connections of other devices. They belong to the
+diff --git a/internal/webserver/server.go b/internal/webserver/server.go
+index 2ca9763e..5ed922fb 100644
+--- a/internal/webserver/server.go
++++ b/internal/webserver/server.go
+@@ -1403,7 +1403,8 @@ func isLoopbackListen(addr string) bool {
+ // the mode check. Turning remote access off once left Memo's own public
+ // tunnel running, and this shortcut then let the internet in with no
+ // credential at all. The same goes for a request addressed to a name that is not
+-// this computer's (see namesThisComputer).
++// this computer's (see namesThisComputer) and for a program of somebody else who is
++// logged in on this computer (see fromAnotherPerson).
+ //
+ //   - "none":  always passes — the deliberately insecure opt-in; callers must
+ //     surface a loud warning elsewhere (see warnAuthDisabled), this function
+@@ -1419,7 +1420,7 @@ func isLoopbackListen(addr string) bool {
+ //   - anything else (shouldn't happen — validate() defaults empty to
+ //     "token"): fails closed.
+ func remoteAuthOK(listenAddr, mode string, r *http.Request, verifyDevice, validateSession func(string) bool) bool {
+-	if isLoopbackListen(listenAddr) && !isForwardedRequest(r) && namesThisComputer(r.Host) {
++	if isLoopbackListen(listenAddr) && !isForwardedRequest(r) && namesThisComputer(r.Host) && !fromAnotherPerson(r) {
+ 		return true
+ 	}
+ 	if mode == "none" {
+diff --git a/main.go b/main.go
+index ea0f9817..4e0342d8 100644
+--- a/main.go
++++ b/main.go
+@@ -22,6 +22,7 @@ import (
+ 
+ 	"memo/internal/api"
+ 	"memo/internal/app"
++	"memo/internal/bysystem"
+ 	"memo/internal/config"
+ 	"memo/internal/logx"
+ 	"memo/internal/procjob"
+@@ -75,7 +76,7 @@ func main() {
+ 		}
+ 	}
+ 
+-	port := flag.Int("port", 8090, "Backend REST API port — used both for a standalone --headless server and for the backend an interactive terminal session talks to")
++	port := flag.Int("port", bysystem.Port(), "Backend REST API port — used both for a standalone --headless server and for the backend an interactive terminal session talks to")
+ 	headless := flag.Bool("headless", false, "Force headless mode (no terminal REPL) even from an interactive terminal")
+ 	autoShutdown := flag.Bool("auto-shutdown", false, "internal: set by memo itself when it spawns a detached backend for a terminal session — shuts down once no CLI/GUI client is attached (see internal/app/clients.go). Do not set this for a standalone/service backend.")
+ 	desktopSession := flag.Bool("desktop-session", false, "internal: supervise desktop UI + owned headless backend cleanly across platforms")
+@@ -165,12 +166,7 @@ func main() {
+ 	// context) — no new backend started (port already bound), but the
+ 	// process then blocked forever in the signal-wait loop, never exiting
+ 	// on its own (BUG-L1).
+-	promptFlagPassed := false
+-	flag.Visit(func(f *flag.Flag) {
+-		if f.Name == "p" {
+-			promptFlagPassed = true
+-		}
+-	})
++	promptFlagPassed := flagPassed("p")
+ 
+ 	// Words nothing above took. --desktop-session hands its own to the UI.
+ 	if rest := flag.Args(); len(rest) > 0 && !*desktopSession {
+@@ -245,6 +241,16 @@ func main() {
+ 	statusCancel()
+ 
+ 	if !interactive {
++		if bysystem.Installed() {
++			if alreadyRunning { // the service manager would wait for this one forever
++				fmt.Fprintln(os.Stderr, "FATAL: Memo is already running at", baseURL)
++				os.Exit(1)
++			}
++			if !flagPassed("port") {
++				*port = bysystem.FreePort()
++				client = replcli.NewClient(fmt.Sprintf("http://127.0.0.1:%d", *port))
++			}
++		}
+ 		var ownerGone atomic.Bool
+ 		// Headless: this process itself is the backend — either a
+ 		// standalone service (plain --headless, e.g. for remote access or
+@@ -306,6 +312,9 @@ func main() {
+ 					fatalExit("backend %d portunda ayağa kalkmadı", *port)
+ 				}
+ 				log.Printf("Memo backend server running on port %d", *port)
++				if bysystem.Installed() {
++					defer bysystem.Announce(*port)()
++				}
+ 
+ 				if *lanMode {
+ 					if err := a.OpenNetwork(*port); err != nil {
+@@ -380,10 +389,13 @@ func main() {
+ 	// registry (internal/app/clients.go) decides that.
+ 	ownBackend := !alreadyRunning
+ 	if ownBackend {
+-		if err := spawnDetachedBackend(*port); err != nil {
++		var err error
++		if *port, err = startBackend(*port); err != nil {
+ 			fmt.Fprintf(os.Stderr, "FATAL: %v\n", err)
+ 			os.Exit(1)
+ 		}
++		baseURL = fmt.Sprintf("http://127.0.0.1:%d", *port)
++		client = replcli.NewClient(baseURL)
+ 		if !waitForBackend(client, 10*time.Second) {
+ 			fmt.Fprintf(os.Stderr, "FATAL: backend %d portunda ayağa kalkmadı (bkz. %s)\n", *port, config.DataPath("backend.log"))
+ 			os.Exit(1)
+@@ -474,6 +486,12 @@ func main() {
+ 	}
+ }
+ 
++// flagPassed reports whether a top-level flag was given, whatever its value.
++func flagPassed(name string) (passed bool) {
++	flag.Visit(func(f *flag.Flag) { passed = passed || f.Name == name })
++	return passed
++}
++
+ // isInteractive reports whether stdin is an interactive terminal, including
+ // a Cygwin/MSYS terminal on Windows.
+ func isInteractive() bool {
+diff --git a/main_unix.go b/main_unix.go
+index 7f932cd1..8f335a34 100644
+--- a/main_unix.go
++++ b/main_unix.go
+@@ -10,3 +10,8 @@ import "syscall"
+ func detachAttr() *syscall.SysProcAttr {
+ 	return &syscall.SysProcAttr{Setsid: true}
+ }
++
++// execProgram replaces this process with the program at path.
++func execProgram(path string, env []string) error {
++	return syscall.Exec(path, []string{path}, env)
++}
+diff --git a/main_windows.go b/main_windows.go
+index e5c9a22f..74596c1e 100644
+--- a/main_windows.go
++++ b/main_windows.go
+@@ -2,7 +2,11 @@
+ 
+ package main
+ 
+-import "syscall"
++import (
++	"os"
++	"os/exec"
++	"syscall"
++)
+ 
+ // detachAttr starts the spawned backend in its own process group so it
+ // survives this process exiting and doesn't receive a Ctrl+C/Ctrl+Break
+@@ -10,3 +14,10 @@ import "syscall"
+ func detachAttr() *syscall.SysProcAttr {
+ 	return &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
+ }
++
++// execProgram runs the program at path; Windows cannot replace a process.
++func execProgram(path string, env []string) error {
++	cmd := exec.Command(path)
++	cmd.Env, cmd.Stdout, cmd.Stderr = env, os.Stdout, os.Stderr
++	return cmd.Run()
++}

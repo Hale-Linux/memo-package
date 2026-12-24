@@ -1,0 +1,967 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 01:46:18 +0300
+Subject: [PATCH] feat(os): the system tools follow the service's five answers
+
+The system service now answers ok, failed, denied, pending_approval or
+running, and it alone decides what needs the person's approval. The tools
+used to send "approved": true and pass the raw answer on, so a model could
+only guess what an unfinished answer means.
+
+- The socket is /run/hale/sysd.sock; an unreachable service is reported as
+  "nothing was done" instead of a transport error.
+- Every answer except ok carries a "next" line that says what it means and
+  what to do: for pending_approval, tell the person to press
+  Ctrl+Alt+Shift+Esc and send the identical request again to wait; for
+  denied, accept it and do not look for another way.
+- The person's own words travel as "reason" (at most 280 characters) and
+  stay the same for a repeated request, which the service recognises by its
+  content.
+- Numbers and booleans in the arguments become text; nested values are
+  refused before anything is sent.
+- The chat no longer asks about actions the service asks about. The two
+  actions that carry a free command (distrobox_exec, sandbox_run) still ask
+  in the chat like run_command: ToolDef.DangerFn rates a call by its
+  arguments.
+---
+ internal/agent/execute_tool_call.go    |   5 +-
+ internal/agent/permission_ask.go       |   2 +-
+ internal/agent/pipeline.go             |   5 +-
+ internal/agent/tools.go                |  17 +-
+ internal/agent/tools_os.go             | 281 ++++++++++++++++++-------
+ internal/agent/tools_os_test.go        | 208 ++++++++++++++----
+ internal/app/llm.go                    |   2 +
+ internal/app/mcp.go                    |   2 +-
+ internal/osbridge/client.go            |  62 ++++--
+ internal/osbridge/client_test.go       |  19 +-
+ internal/webserver/handlers_os.go      |   9 +-
+ internal/webserver/handlers_os_test.go |   5 +-
+ 12 files changed, 466 insertions(+), 151 deletions(-)
+
+diff --git a/internal/agent/execute_tool_call.go b/internal/agent/execute_tool_call.go
+index 09637192..e2dc6ff2 100644
+--- a/internal/agent/execute_tool_call.go
++++ b/internal/agent/execute_tool_call.go
+@@ -84,7 +84,8 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, sessionID, toolName stri
+ 		return "", err
+ 	}
+ 
+-	permRes := e.permissions.Check(toolName, args, toolDef.DangerLevel, effectiveBase)
++	danger := toolDef.Danger(args)
++	permRes := e.permissions.Check(toolName, args, danger, effectiveBase)
+ 	explicitlyDenied := !permRes.Allowed && !permRes.NeedPrompt
+ 	risk := commandRisk(toolName, args, effectiveBase)
+ 	if permRes.Allowed && !permRes.Exact && risk.Kind != "" {
+@@ -152,7 +153,7 @@ func (e *Executor) ExecuteToolCall(ctx context.Context, sessionID, toolName stri
+ 	// Args, like every other event here: the live task card renders this one
+ 	// as the "starting" line for slow tools, and without them it could only
+ 	// print a bare verb ("Komut …") with no hint of which command.
+-	e.emitToolCallEvent(sessionID, onEvent, AgentEvent{Type: EventToolExecuting, ToolName: toolName, Args: args, DangerLevel: toolDef.DangerLevel})
++	e.emitToolCallEvent(sessionID, onEvent, AgentEvent{Type: EventToolExecuting, ToolName: toolName, Args: args, DangerLevel: danger})
+ 
+ 	start := time.Now()
+ 	backups := e.backup.Begin(sessionID, "", toolName, effectiveBase)
+diff --git a/internal/agent/permission_ask.go b/internal/agent/permission_ask.go
+index cb520122..8d1b7486 100644
+--- a/internal/agent/permission_ask.go
++++ b/internal/agent/permission_ask.go
+@@ -59,7 +59,7 @@ func permissionEvent(ctx context.Context, reqID string, def ToolDef, args json.R
+ 		RequestID:   reqID,
+ 		ToolName:    def.Name,
+ 		Args:        args,
+-		DangerLevel: def.DangerLevel,
++		DangerLevel: def.Danger(args),
+ 		Preview:     preview,
+ 		Cwd:         basePath,
+ 		Risk:        risk.Kind,
+diff --git a/internal/agent/pipeline.go b/internal/agent/pipeline.go
+index 19e52b9b..8b769d4e 100644
+--- a/internal/agent/pipeline.go
++++ b/internal/agent/pipeline.go
+@@ -598,7 +598,8 @@ func (p *Pipeline) RunStream(ctx context.Context, messages []provider.Message, m
+ 				}
+ 
+ 				// Check Permission
+-				permRes := p.permissions.Check(toolName, args, toolDef.DangerLevel, basePath)
++				danger := toolDef.Danger(args)
++				permRes := p.permissions.Check(toolName, args, danger, basePath)
+ 				explicitlyDenied := !permRes.Allowed && !permRes.NeedPrompt
+ 				risk := commandRisk(toolName, args, basePath)
+ 				if permRes.Allowed && !permRes.Exact && risk.Kind != "" {
+@@ -755,7 +756,7 @@ func (p *Pipeline) RunStream(ctx context.Context, messages []provider.Message, m
+ 				// tools and printed a bare "Komut …" while it was empty. (This is
+ 				// the emission the agent loop actually uses; ExecuteToolCall has
+ 				// its own, fixed the same way.)
+-				onEvent(AgentEvent{Type: EventToolExecuting, ToolName: toolName, Args: args, DangerLevel: toolDef.DangerLevel})
++				onEvent(AgentEvent{Type: EventToolExecuting, ToolName: toolName, Args: args, DangerLevel: danger})
+ 
+ 				start := time.Now()
+ 				toolCtx := ctx
+diff --git a/internal/agent/tools.go b/internal/agent/tools.go
+index 02cfdbb3..27df01c3 100644
+--- a/internal/agent/tools.go
++++ b/internal/agent/tools.go
+@@ -43,8 +43,11 @@ type ToolDef struct {
+ 	Description string
+ 	Parameters  json.RawMessage // JSON Schema describing the arguments
+ 	DangerLevel DangerLevel
+-	ExecuteFn   func(ctx context.Context, args json.RawMessage, basePath string, createBackup func(string) error) (string, error)
+-	PreviewFn   func(args json.RawMessage, basePath string) (string, error)
++	// DangerFn, when set, rates one call by its arguments instead of
++	// DangerLevel, for a tool whose actions differ widely.
++	DangerFn  func(args json.RawMessage) DangerLevel
++	ExecuteFn func(ctx context.Context, args json.RawMessage, basePath string, createBackup func(string) error) (string, error)
++	PreviewFn func(args json.RawMessage, basePath string) (string, error)
+ 	// SkillOwner is the name of the skill that contributed this tool, or ""
+ 	// for a built-in tool. Tools are registered unconditionally (at skill
+ 	// install/discover time, not at "activate" time) — SkillOwner is what
+@@ -60,6 +63,14 @@ type ToolDef struct {
+ 	Beta bool
+ }
+ 
++// Danger is the level of this one call.
++func (d ToolDef) Danger(args json.RawMessage) DangerLevel {
++	if d.DangerFn != nil {
++		return d.DangerFn(args)
++	}
++	return d.DangerLevel
++}
++
+ // ToolRegistry manages all available tools.
+ type ToolRegistry struct {
+ 	mu    sync.RWMutex
+@@ -73,7 +84,7 @@ func NewRegistry() *ToolRegistry {
+ 	}
+ 	r.registerBuiltins()
+ 	r.registerChatSubAgentTools()
+-	if isKorteksOSModeEnabled() {
++	if OSMode() {
+ 		r.RegisterOSTools("")
+ 	}
+ 	return r
+diff --git a/internal/agent/tools_os.go b/internal/agent/tools_os.go
+index 3a454485..17e5441c 100644
+--- a/internal/agent/tools_os.go
++++ b/internal/agent/tools_os.go
+@@ -3,93 +3,230 @@ package agent
+ import (
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+-	"memo/internal/osbridge"
+ 	"os"
++	"strconv"
++	"sync"
++	"time"
++
++	"memo/internal/osbridge"
+ )
+ 
+-// RegisterOSTools registers Ring-1 KorteksOS system tools backed by memo-sysd.
++// The system tools of Hale. Memo only asks: the system service decides what runs
++// at once, what the person has to approve on the approval screen, and what is
++// refused. That is why these tools do not ask in the chat as well.
++
++// OSToolNames are the system tools, in the order they are registered.
++var OSToolNames = []string{
++	"sys_systemd_manage", "sys_package_env", "sys_btrfs_snapshot",
++	"sys_kde_control", "sys_network_security", "sys_gpu_model_orchestrator",
++}
++
++const osApprovalHint = " On pending_approval ask the person to press Ctrl+Alt+Shift+Esc, then call again with the same arguments to wait for the decision."
++
++var osToolSpecs = map[string]struct{ description, parameters string }{
++	"sys_systemd_manage": {
++		"Background services of this computer. status and logs only read. start, stop, restart, enable and disable change the system and need the person's approval." + osApprovalHint,
++		`{"type":"object","properties":{"action":{"type":"string","enum":["status","logs","start","stop","restart","enable","disable"]},"unit":{"type":"string","description":"for example NetworkManager.service"},"lines":{"type":"integer","description":"logs: how many of the latest lines"}},"required":["action","unit"]}`,
++	},
++	"sys_package_env": {
++		"Apps, developer environments and the version of the system. flatpak_install and flatpak_remove take app_id. distrobox_create (name, template) and distrobox_exec (name, command) are for developer tools. bootc_status shows the system version, bootc_upgrade fetches the next one, bootc_rollback goes back to the previous one. Nothing can be installed with dnf or rpm here." + osApprovalHint,
++		`{"type":"object","properties":{"action":{"type":"string","enum":["flatpak_install","flatpak_remove","distrobox_create","distrobox_exec","bootc_status","bootc_upgrade","bootc_rollback"]},"app_id":{"type":"string","description":"Flathub id, for example org.mozilla.firefox"},"name":{"type":"string"},"template":{"type":"string","enum":["go","rust","python-ai","node","flutter"]},"command":{"type":"string"}},"required":["action"]}`,
++	},
++	"sys_btrfs_snapshot": {
++		"Restore points of this computer: create one, list them, see what changed between two (diff: base_id, target_id), go back to one (rollback: snapshot_id)." + osApprovalHint,
++		`{"type":"object","properties":{"action":{"type":"string","enum":["create","list","diff","rollback"]},"label":{"type":"string","description":"create: a short name"},"snapshot_id":{"type":"string"},"base_id":{"type":"string"},"target_id":{"type":"string"},"target_subvol":{"type":"string"}},"required":["action"]}`,
++	},
++	"sys_kde_control": {
++		"Desktop settings, applied at once: display_set (output, mode such as 1920x1080@60, scale, hdr, vrr), audio_route (node_id), power_profile (profile), theme_apply (scheme), kwin_tile (layout).",
++		`{"type":"object","properties":{"action":{"type":"string","enum":["display_set","audio_route","power_profile","theme_apply","kwin_tile"]},"output":{"type":"string"},"mode":{"type":"string"},"hdr":{"type":"string","enum":["true","false"]},"vrr":{"type":"string"},"scale":{"type":"string"},"node_id":{"type":"string"},"profile":{"type":"string","enum":["power-saver","balanced","performance"]},"scheme":{"type":"string"},"layout":{"type":"string"}},"required":["action"]}`,
++	},
++	"sys_network_security": {
++		"audit lists what is reachable from the network and only reads. firewall_add_port opens a port and needs the person's approval. sandbox_run runs a command that cannot touch the person's files (work_dir, command, allow_net)." + osApprovalHint,
++		`{"type":"object","properties":{"action":{"type":"string","enum":["audit","firewall_add_port","sandbox_run"]},"port":{"type":"string","description":"for example 8080/tcp"},"work_dir":{"type":"string"},"command":{"type":"string"},"allow_net":{"type":"string","enum":["true","false"]}},"required":["action"]}`,
++	},
++	"sys_gpu_model_orchestrator": {
++		"Reads the graphics card, its memory and how much of it is in use. Changes nothing.",
++		`{"type":"object","properties":{"action":{"type":"string","enum":["gpu_telemetry"]}},"required":["action"]}`,
++	},
++}
++
++// osNext tells the model what an answer means for the person, at the moment it
++// matters. A small model follows this more reliably than a rule read long ago.
++var osNext = map[string]string{
++	osbridge.StatusPendingApproval: "Nothing has been done yet: the person has not decided. Tell them in one sentence what you want to do and why, and ask them to press Ctrl+Alt+Shift+Esc to see and approve it. Then call this tool again with exactly the same arguments; the call waits for their answer.",
++	osbridge.StatusDenied:          "Nothing was done: the person or the rules of this computer refused. Accept it. Do not ask again and do not look for another way to do the same thing; say what was not done.",
++	osbridge.StatusRunning:         "Approved and still going on. Call this tool again with exactly the same arguments to wait for the result; until then do not say it is finished.",
++	osbridge.StatusFailed:          "It did not work. Say what failed in plain words, and look at the cause before you try anything else.",
++}
++
++const osNextUnknown = "This answer is not known. Do not claim that it worked."
++
++// RegisterOSTools registers the system tools, served by the socket at socketPath
++// ("" = KORTEKS_SYSD_SOCKET or the default).
+ func (r *ToolRegistry) RegisterOSTools(socketPath string) {
+ 	client := osbridge.NewClient(socketPath)
+-
+-	type osToolSpec struct {
+-		name        string
+-		description string
+-		parameters  string
+-		danger      DangerLevel
+-	}
+-
+-	specs := []osToolSpec{
+-		{
+-			name:        "sys_btrfs_snapshot",
+-			description: "Create, list, diff, or rollback Btrfs CoW snapshots via memo-sysd (isolated from @memo-vault).",
+-			parameters:  `{"type":"object","properties":{"action":{"type":"string","enum":["create","list","diff","rollback"]},"label":{"type":"string"},"snapshot_id":{"type":"string"},"base_id":{"type":"string"},"target_id":{"type":"string"},"target_subvol":{"type":"string"}},"required":["action"]}`,
+-			danger:      Medium,
+-		},
+-		{
+-			name:        "sys_systemd_manage",
+-			description: "Inspect status/logs or control systemd services with mandatory pre-action Btrfs snapshot.",
+-			parameters:  `{"type":"object","properties":{"action":{"type":"string","enum":["status","logs","start","stop","restart","enable","disable"]},"unit":{"type":"string"},"lines":{"type":"string"}},"required":["action","unit"]}`,
+-			danger:      Dangerous,
+-		},
+-		{
+-			name:        "sys_package_env",
+-			description: "Manage Flatpak apps, Distrobox developer containers (go/rust/python-ai/node/flutter), and bootc atomic upgrades/rollbacks.",
+-			parameters:  `{"type":"object","properties":{"action":{"type":"string","enum":["flatpak_install","flatpak_remove","distrobox_create","distrobox_exec","bootc_status","bootc_upgrade","bootc_rollback"]},"app_id":{"type":"string"},"name":{"type":"string"},"template":{"type":"string"},"command":{"type":"string"}},"required":["action"]}`,
+-			danger:      Dangerous,
+-		},
+-		{
+-			name:        "sys_kde_control",
+-			description: "Control KDE Plasma 6 Wayland display (resolution/Hz/HDR/VRR/scale), PipeWire audio routing, power profile, theme, and KWin tiling.",
+-			parameters:  `{"type":"object","properties":{"action":{"type":"string","enum":["display_set","audio_route","power_profile","theme_apply","kwin_tile"]},"output":{"type":"string"},"mode":{"type":"string"},"hdr":{"type":"string"},"vrr":{"type":"string"},"scale":{"type":"string"},"node_id":{"type":"string"},"profile":{"type":"string"},"scheme":{"type":"string"},"layout":{"type":"string"}},"required":["action"]}`,
+-			danger:      Safe,
+-		},
+-		{
+-			name:        "sys_gpu_model_orchestrator",
+-			description: "Inspect NVIDIA/AMD/Intel GPU & Ryzen APU UMA Zero-Copy memory telemetry and VRAM arbiter settings.",
+-			parameters:  `{"type":"object","properties":{"action":{"type":"string","enum":["gpu_telemetry"]}},"required":["action"]}`,
+-			danger:      Safe,
+-		},
+-		{
+-			name:        "sys_network_security",
+-			description: "Audit listening ports, adjust firewall rules, or execute commands inside Bubblewrap namespace sandbox.",
+-			parameters:  `{"type":"object","properties":{"action":{"type":"string","enum":["audit","firewall_add_port","sandbox_run"]},"port":{"type":"string"},"work_dir":{"type":"string"},"command":{"type":"string"},"allow_net":{"type":"string"}},"required":["action"]}`,
+-			danger:      Dangerous,
+-		},
+-	}
+-
+-	for _, sp := range specs {
+-		spec := sp
++	reasons := &osReasons{}
++	for _, name := range OSToolNames {
++		spec := osToolSpecs[name]
+ 		r.Register(ToolDef{
+-			Name:        spec.name,
++			Name:        name,
+ 			Description: spec.description,
+ 			Parameters:  json.RawMessage(spec.parameters),
+-			DangerLevel: spec.danger,
++			DangerLevel: Safe,
++			DangerFn:    osDanger,
+ 			ExecuteFn: func(ctx context.Context, rawArgs json.RawMessage, _ string, _ func(string) error) (string, error) {
+-				var parsed map[string]string
+-				if err := json.Unmarshal(rawArgs, &parsed); err != nil {
+-					return "", fmt.Errorf("invalid %s args: %w", spec.name, err)
+-				}
+-				action := parsed["action"]
+-				targetSubvol := parsed["target_subvol"]
+-				res, err := client.Execute(ctx, osbridge.ActionRequest{
+-					Tool:         spec.name,
+-					Action:       action,
+-					TargetSubvol: targetSubvol,
+-					Args:         parsed,
+-					Approved:     true,
+-				})
+-				if err != nil {
+-					return "", err
+-				}
+-				out, _ := json.Marshal(res)
+-				return string(out), nil
++				return runOSTool(ctx, client, reasons, name, rawArgs)
+ 			},
+ 		})
+ 	}
+ }
+ 
+-func isKorteksOSModeEnabled() bool {
++// osDanger: the service decides about its own actions, but two of them carry a
++// free command that can reach the person's files or the network, like
++// run_command. Those ask in the chat as run_command does.
++func osDanger(rawArgs json.RawMessage) DangerLevel {
++	args, err := osArgs(rawArgs)
++	if err != nil {
++		return Safe // refused before anything runs
++	}
++	switch args["action"] {
++	case "distrobox_exec", "sandbox_run":
++		return Dangerous
++	}
++	return Safe
++}
++
++func runOSTool(ctx context.Context, client *osbridge.Client, reasons *osReasons, name string, rawArgs json.RawMessage) (string, error) {
++	args, err := osArgs(rawArgs)
++	if err != nil {
++		return "", fmt.Errorf("%s: %w", name, err)
++	}
++	req := osbridge.ActionRequest{Tool: name, Action: args["action"], TargetSubvol: args["target_subvol"]}
++	if req.Action == "" {
++		return "", fmt.Errorf("%s: \"action\" is required", name)
++	}
++	delete(args, "action")
++	delete(args, "target_subvol")
++	req.Args = args
++	key := reasons.keep(&req, AskedFor(ctx))
++
++	res, err := client.Execute(ctx, req)
++	if errors.Is(err, osbridge.ErrUnreachable) && ctx.Err() == nil {
++		return "", fmt.Errorf("%w, so nothing was done. Tell the person; do not try the same with a terminal command", err)
++	}
++	if err != nil {
++		return "", err
++	}
++	next, known := osNext[res.Status]
++	switch {
++	case res.Status == osbridge.StatusOK:
++	case !known:
++		next = osNextUnknown
++	}
++	if res.Status != osbridge.StatusPendingApproval && res.Status != osbridge.StatusRunning {
++		reasons.forget(key)
++	}
++	out, err := json.Marshal(struct {
++		*osbridge.ActionResult
++		Next string `json:"next,omitempty"`
++	}{res, next})
++	return string(out), err
++}
++
++// osArgs reads the arguments as plain text values. Models send numbers and
++// booleans where the service expects text ("lines": 50); nested values have no
++// meaning here.
++func osArgs(raw json.RawMessage) (map[string]string, error) {
++	var parsed map[string]any
++	if err := json.Unmarshal(raw, &parsed); err != nil {
++		return nil, fmt.Errorf("the arguments must be a JSON object: %w", err)
++	}
++	args := make(map[string]string, len(parsed))
++	for k, v := range parsed {
++		switch v := v.(type) {
++		case nil:
++		case string:
++			if v != "" {
++				args[k] = v
++			}
++		case bool:
++			args[k] = strconv.FormatBool(v)
++		case float64:
++			args[k] = strconv.FormatFloat(v, 'f', -1, 64)
++		default:
++			return nil, fmt.Errorf("%q must be a single value", k)
++		}
++	}
++	return args, nil
++}
++
++// osReasons remembers the reason sent with a request that is still open. The
++// service recognises a repeated request by its content, and the person may have
++// written something else in the meantime.
++type osReasons struct {
++	mu   sync.Mutex
++	open map[string]osReason
++}
++
++type osReason struct {
++	text string
++	at   time.Time
++}
++
++const osReasonLife = 15 * time.Minute
++
++func (o *osReasons) keep(req *osbridge.ActionRequest, reason string) string {
++	raw, _ := json.Marshal(req) // no reason yet; map keys are sorted
++	key := string(raw)
++	now := time.Now()
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	for k, r := range o.open {
++		if now.Sub(r.at) > osReasonLife {
++			delete(o.open, k)
++		}
++	}
++	if known, ok := o.open[key]; ok {
++		req.Reason = known.text
++		return key
++	}
++	if o.open == nil {
++		o.open = map[string]osReason{}
++	}
++	o.open[key] = osReason{reason, now}
++	req.Reason = reason
++	return key
++}
++
++func (o *osReasons) forget(key string) {
++	o.mu.Lock()
++	defer o.mu.Unlock()
++	delete(o.open, key)
++}
++
++type askedForKey struct{}
++
++// maxAskedFor bounds the quote: the approval screen has room for a sentence or two.
++const maxAskedFor = 280
++
++// WithAskedFor carries what the person typed to the tools of this turn.
++func WithAskedFor(ctx context.Context, text string) context.Context {
++	if r := []rune(text); len(r) > maxAskedFor {
++		text = string(r[:maxAskedFor-1]) + "…"
++	}
++	return context.WithValue(ctx, askedForKey{}, text)
++}
++
++// AskedFor returns what WithAskedFor stored, "" if nothing.
++func AskedFor(ctx context.Context) string {
++	s, _ := ctx.Value(askedForKey{}).(string)
++	return s
++}
++
++// OSMode reports whether Memo runs as the assistant of the operating system.
++func OSMode() bool {
+ 	if os.Getenv("KORTEKS_OS_MODE") == "1" {
+ 		return true
+ 	}
+diff --git a/internal/agent/tools_os_test.go b/internal/agent/tools_os_test.go
+index 2e92c431..c91f0642 100644
+--- a/internal/agent/tools_os_test.go
++++ b/internal/agent/tools_os_test.go
+@@ -7,63 +7,193 @@ import (
+ 	"net/http"
+ 	"path/filepath"
+ 	"strings"
++	"sync"
+ 	"testing"
+ 
+ 	"memo/internal/osbridge"
+ )
+ 
+-func TestOSToolsRegistrationAndExecution(t *testing.T) {
+-	sock := filepath.Join(t.TempDir(), "sysd.sock")
+-	ln, err := net.Listen("unix", sock)
+-	if err != nil {
+-		t.Fatal(err)
+-	}
+-	defer ln.Close()
++// fakeSysd answers like Hale's system service: answers are taken one after the
++// other from script, the last one repeats.
++type fakeSysd struct {
++	mu     sync.Mutex
++	script []osbridge.ActionResult
++	got    []map[string]any
++}
+ 
++func (f *fakeSysd) handler() http.Handler {
+ 	mux := http.NewServeMux()
+ 	mux.HandleFunc("/v1/execute", func(w http.ResponseWriter, r *http.Request) {
+-		var req osbridge.ActionRequest
++		var req map[string]any
+ 		_ = json.NewDecoder(r.Body).Decode(&req)
+-		_ = json.NewEncoder(w).Encode(osbridge.ActionResult{
+-			Status:        "executed",
+-			Ring:          1,
+-			SnapshotID:    "pre-memo-test-os",
+-			Output:        req.Tool + ":" + req.Action,
+-			UndoAvailable: true,
+-		})
++		f.mu.Lock()
++		defer f.mu.Unlock()
++		f.got = append(f.got, req)
++		res := f.script[0]
++		if len(f.script) > 1 {
++			f.script = f.script[1:]
++		}
++		_ = json.NewEncoder(w).Encode(res)
+ 	})
+-	srv := &http.Server{Handler: mux}
+-	go func() { _ = srv.Serve(ln) }()
+-	defer srv.Close()
++	return mux
++}
+ 
++func osRegistry(t *testing.T, script ...osbridge.ActionResult) (*ToolRegistry, *fakeSysd) {
++	t.Helper()
++	sock := filepath.Join(t.TempDir(), "sysd.sock")
++	ln, err := net.Listen("unix", sock)
++	if err != nil {
++		t.Fatal(err)
++	}
++	f := &fakeSysd{script: script}
++	srv := &http.Server{Handler: f.handler()}
++	go func() { _ = srv.Serve(ln) }()
++	t.Cleanup(func() { _ = srv.Close() })
+ 	t.Setenv("KORTEKS_OS_MODE", "1")
+ 	t.Setenv("KORTEKS_SYSD_SOCKET", sock)
++	return NewRegistry(), f
++}
+ 
+-	reg := NewRegistry()
+-	for _, name := range []string{
+-		"sys_btrfs_snapshot",
+-		"sys_systemd_manage",
+-		"sys_package_env",
+-		"sys_kde_control",
+-		"sys_gpu_model_orchestrator",
+-		"sys_network_security",
+-	} {
+-		if _, ok := reg.Get(name); !ok {
+-			t.Fatalf("expected OS tool %s to be registered when KORTEKS_OS_MODE=1", name)
++func callOSTool(t *testing.T, reg *ToolRegistry, ctx context.Context, name, args string) map[string]any {
++	t.Helper()
++	out, err := reg.Execute(ctx, name, json.RawMessage(args), t.TempDir(), nil)
++	if err != nil {
++		t.Fatalf("%s %s: %v", name, args, err)
++	}
++	var res map[string]any
++	if err := json.Unmarshal([]byte(out), &res); err != nil {
++		t.Fatalf("answer %q: %v", out, err)
++	}
++	return res
++}
++
++func TestOSTools_OnlyInOSMode(t *testing.T) {
++	reg, _ := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK})
++	for _, name := range OSToolNames {
++		def, ok := reg.Get(name)
++		if !ok {
++			t.Fatalf("%s is missing in OS mode", name)
++		}
++		var schema struct {
++			Properties map[string]any `json:"properties"`
++			Required   []string       `json:"required"`
++		}
++		if err := json.Unmarshal(def.Parameters, &schema); err != nil || schema.Properties["action"] == nil {
++			t.Errorf("%s: bad schema: %v", name, err)
+ 		}
+ 	}
++	t.Setenv("KORTEKS_OS_MODE", "")
++	if _, ok := NewRegistry().Get(OSToolNames[0]); ok && !OSMode() {
++		t.Error("system tools are offered on an ordinary computer")
++	}
++}
+ 
+-	out, err := reg.Execute(
+-		context.Background(),
+-		"sys_systemd_manage",
+-		json.RawMessage(`{"action":"restart","unit":"pipewire.service"}`),
+-		t.TempDir(),
+-		nil,
++// What the service receives: no claim of approval, text values, the action not
++// repeated inside args, and the person's own words.
++func TestOSTools_Request(t *testing.T) {
++	reg, f := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK, Output: "line"})
++	ctx := WithAskedFor(context.Background(), "wifi sürekli kopuyor, bak bakalım")
++	res := callOSTool(t, reg, ctx, "sys_systemd_manage", `{"action":"logs","unit":"NetworkManager.service","lines":50,"target_subvol":""}`)
++	if res["status"] != "ok" || res["next"] != nil {
++		t.Errorf("answer = %v", res)
++	}
++	got := f.got[0]
++	args, _ := got["args"].(map[string]any)
++	if got["action"] != "logs" || got["reason"] != "wifi sürekli kopuyor, bak bakalım" || got["approved"] != nil ||
++		len(args) != 2 || args["lines"] != "50" || args["unit"] != "NetworkManager.service" {
++		t.Errorf("request = %v", got)
++	}
++
++	long := WithAskedFor(context.Background(), strings.Repeat("ğ", 1000))
++	callOSTool(t, reg, long, "sys_gpu_model_orchestrator", `{"action":"gpu_telemetry"}`)
++	if r, _ := f.got[1]["reason"].(string); len([]rune(r)) != maxAskedFor || !strings.HasSuffix(r, "ğ…") {
++		t.Errorf("quote has %d characters", len([]rune(r)))
++	}
++}
++
++// The model is told what to do about every answer that is not a success, and
++// waiting means sending the identical request again.
++func TestOSTools_StatusesAreExplained(t *testing.T) {
++	reg, f := osRegistry(t,
++		osbridge.ActionResult{Status: osbridge.StatusPendingApproval, Ring: 1, SnapshotID: "01J"},
++		osbridge.ActionResult{Status: osbridge.StatusRunning},
++		osbridge.ActionResult{Status: osbridge.StatusDenied, Reason: "refused"},
++		osbridge.ActionResult{Status: osbridge.StatusFailed},
++		osbridge.ActionResult{Status: "something new"},
+ 	)
+-	if err != nil {
+-		t.Fatalf("Execute sys_systemd_manage failed: %v", err)
++	const restart = `{"action":"restart","unit":"bluetooth.service"}`
++	first := WithAskedFor(context.Background(), "bluetooth'u yeniden başlat")
++	later := WithAskedFor(context.Background(), "onayladım")
++
++	pending := callOSTool(t, reg, first, "sys_systemd_manage", restart)
++	if next, _ := pending["next"].(string); !strings.Contains(next, "Ctrl+Alt+Shift+Esc") || !strings.Contains(next, "same arguments") {
++		t.Errorf("pending_approval: next = %q", next)
++	}
++	running := callOSTool(t, reg, later, "sys_systemd_manage", restart)
++	if next, _ := running["next"].(string); !strings.Contains(next, "same arguments") {
++		t.Errorf("running: next = %q", next)
++	}
++	denied := callOSTool(t, reg, later, "sys_systemd_manage", restart)
++	if next, _ := denied["next"].(string); !strings.Contains(next, "do not look for another way") || denied["reason"] != "refused" {
++		t.Errorf("denied = %v", denied)
++	}
++	for i := 1; i < 3; i++ {
++		a, _ := json.Marshal(f.got[0])
++		b, _ := json.Marshal(f.got[i])
++		if string(a) != string(b) {
++			t.Errorf("request %d is not identical:\n%s\n%s", i, a, b)
++		}
++	}
++	// Decided: the same action later is a new request with its own reason.
++	failed := callOSTool(t, reg, later, "sys_systemd_manage", restart)
++	if f.got[3]["reason"] != "onayladım" || failed["next"] == nil {
++		t.Errorf("after the decision: request %v, answer %v", f.got[3], failed)
++	}
++	if odd := callOSTool(t, reg, later, "sys_systemd_manage", restart); odd["next"] != osNextUnknown {
++		t.Errorf("unknown status = %v", odd)
+ 	}
+-	if !strings.Contains(out, "pre-memo-test-os") {
+-		t.Fatalf("expected pre-snapshot ID in tool output, got %s", out)
++}
++
++func TestOSTools_BadArguments(t *testing.T) {
++	reg, f := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK})
++	for _, args := range []string{`[]`, `{"unit":"x.service"}`, `{"action":"start","unit":["a","b"]}`} {
++		if _, err := reg.Execute(context.Background(), "sys_systemd_manage", json.RawMessage(args), t.TempDir(), nil); err == nil {
++			t.Errorf("%s was accepted", args)
++		}
++	}
++	if len(f.got) != 0 {
++		t.Errorf("the service was asked: %v", f.got)
++	}
++}
++
++func TestOSTools_ServiceMissing(t *testing.T) {
++	t.Setenv("KORTEKS_OS_MODE", "1")
++	t.Setenv("KORTEKS_SYSD_SOCKET", filepath.Join(t.TempDir(), "missing.sock"))
++	_, err := NewRegistry().Execute(context.Background(), "sys_systemd_manage", json.RawMessage(`{"action":"status","unit":"a.service"}`), t.TempDir(), nil)
++	if err == nil || !strings.Contains(err.Error(), "nothing was done") {
++		t.Errorf("err = %v", err)
++	}
++}
++
++// The approval screen asks about system actions. Only an action with a free
++// command asks in the chat as well.
++func TestOSTools_AskOnlyOnce(t *testing.T) {
++	reg, _ := osRegistry(t, osbridge.ActionResult{Status: osbridge.StatusOK})
++	pm := NewPermissionManager(t.TempDir())
++	for _, c := range []struct {
++		tool, args string
++		asks       bool
++	}{
++		{"sys_systemd_manage", `{"action":"restart","unit":"bluetooth.service"}`, false},
++		{"sys_package_env", `{"action":"flatpak_install","app_id":"org.mozilla.firefox"}`, false},
++		{"sys_btrfs_snapshot", `{"action":"rollback","snapshot_id":"1"}`, false},
++		{"sys_package_env", `{"action":"distrobox_exec","name":"go","command":"go version"}`, true},
++		{"sys_network_security", `{"action":"sandbox_run","command":"ls"}`, true},
++	} {
++		def, _ := reg.Get(c.tool)
++		args := json.RawMessage(c.args)
++		if got := pm.Check(c.tool, args, def.Danger(args)).NeedPrompt; got != c.asks {
++			t.Errorf("%s %s asks in the chat: %v, want %v", c.tool, c.args, got, c.asks)
++		}
+ 	}
+ }
+diff --git a/internal/app/llm.go b/internal/app/llm.go
+index 9ae7eef7..321bcc05 100644
+--- a/internal/app/llm.go
++++ b/internal/app/llm.go
+@@ -464,6 +464,8 @@ func (a *App) callAgentStream(ctx context.Context, messages []api.Message, userM
+ 			// An interactive turn shows the model's text as it is written.
+ 			turnCtx = agent.WithLiveNarration(turnCtx)
+ 		}
++		// The system tools quote the person on the approval screen.
++		turnCtx = agent.WithAskedFor(turnCtx, userMsg)
+ 		// Hide built-in integration tools whose backing service is inactive or
+ 		// unconfigured, and load tool groups on demand when active.
+ 		if excluded := a.excludedAgentTools(ctx); len(excluded) > 0 {
+diff --git a/internal/app/mcp.go b/internal/app/mcp.go
+index bda65ee5..9fc5f918 100644
+--- a/internal/app/mcp.go
++++ b/internal/app/mcp.go
+@@ -107,7 +107,7 @@ func (b mcpBackend) CallTool(ctx context.Context, sessionID, name string, args j
+ 		return "", fmt.Errorf("unknown tool: %s", name)
+ 	}
+ 	approved := mcpserver.Approved(ctx)
+-	if def.DangerLevel != agent.Safe && !approved {
++	if def.Danger(args) != agent.Safe && !approved {
+ 		return "", errMCPNotApproved
+ 	}
+ 	b.a.noteFeature("mcp_server")
+diff --git a/internal/osbridge/client.go b/internal/osbridge/client.go
+index 2fee2821..4360add5 100644
+--- a/internal/osbridge/client.go
++++ b/internal/osbridge/client.go
+@@ -4,6 +4,7 @@ import (
+ 	"bytes"
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"io"
+ 	"net"
+@@ -12,18 +13,39 @@ import (
+ 	"time"
+ )
+ 
+-const DefaultSocketPath = "/run/korteksos/sysd.sock"
++// DefaultSocketPath is where Hale's system service listens. KORTEKS_SYSD_SOCKET
++// overrides it (tests, and memo.service names it explicitly).
++const DefaultSocketPath = "/run/hale/sysd.sock"
+ 
+-// ActionRequest mirrors memo-sysd's guarded execution payload.
++// What the service answers to an action. Every decision comes back with HTTP 200;
++// 4xx only means the request itself was malformed.
++const (
++	StatusOK              = "ok"
++	StatusFailed          = "failed"
++	StatusDenied          = "denied"           // refused by the person or by the rules of the computer
++	StatusPendingApproval = "pending_approval" // nobody has decided yet; the same request again waits on
++	StatusRunning         = "running"          // approved, not finished; the same request again waits on
++)
++
++// ErrUnreachable means the service is not there, so nothing was done.
++var ErrUnreachable = errors.New("the system service does not answer")
++
++// maxAnswer bounds what is read from the socket (service logs can be long).
++const maxAnswer = 4 << 20
++
++// ActionRequest is the body of POST /v1/execute. There is no way to approve an
++// action from here: only the approval screen can.
+ type ActionRequest struct {
+ 	Tool         string            `json:"tool"`
+ 	Action       string            `json:"action"`
+ 	TargetSubvol string            `json:"target_subvol,omitempty"`
+ 	Args         map[string]string `json:"args,omitempty"`
+-	Approved     bool              `json:"approved,omitempty"`
++	// Reason is what the person asked for, in their own words. The approval
++	// screen shows it as a quote.
++	Reason string `json:"reason,omitempty"`
+ }
+ 
+-// ActionResult captures the pre-snapshot-guarded result returned by memo-sysd.
++// ActionResult is what the service answered.
+ type ActionResult struct {
+ 	Status        string `json:"status"`
+ 	Ring          int    `json:"ring"`
+@@ -33,7 +55,7 @@ type ActionResult struct {
+ 	UndoAvailable bool   `json:"undo_available"`
+ }
+ 
+-// Client communicates with the Ring-1 memo-sysd root daemon over Unix Domain Socket.
++// Client talks to the system service over its Unix socket.
+ type Client struct {
+ 	SocketPath string
+ 	HTTP       *http.Client
+@@ -51,6 +73,7 @@ func NewClient(socketPath string) *Client {
+ 	return &Client{
+ 		SocketPath: socketPath,
+ 		HTTP: &http.Client{
++			// A request that needs approval is held for up to 45 seconds.
+ 			Timeout: 60 * time.Second,
+ 			Transport: &http.Transport{
+ 				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+@@ -61,7 +84,7 @@ func NewClient(socketPath string) *Client {
+ 	}
+ }
+ 
+-// Execute sends an OS-level action to memo-sysd.
++// Execute asks the service for one action and returns its decision.
+ func (c *Client) Execute(ctx context.Context, req ActionRequest) (*ActionResult, error) {
+ 	raw, err := json.Marshal(req)
+ 	if err != nil {
+@@ -74,22 +97,22 @@ func (c *Client) Execute(ctx context.Context, req ActionRequest) (*ActionResult,
+ 	httpReq.Header.Set("Content-Type", "application/json")
+ 	resp, err := c.HTTP.Do(httpReq)
+ 	if err != nil {
+-		return nil, fmt.Errorf("memo-sysd unreachable at %s: %w", c.SocketPath, err)
++		return nil, fmt.Errorf("%w: %v", ErrUnreachable, err)
+ 	}
+ 	defer resp.Body.Close()
+ 
+-	body, _ := io.ReadAll(resp.Body)
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
+ 	if resp.StatusCode >= 400 {
+-		return nil, fmt.Errorf("memo-sysd error (%d): %s", resp.StatusCode, string(body))
++		return nil, fmt.Errorf("the system service did not understand the request (%d): %s", resp.StatusCode, string(body))
+ 	}
+ 	var out ActionResult
+ 	if err := json.Unmarshal(body, &out); err != nil {
+-		return nil, fmt.Errorf("decode memo-sysd response: %w", err)
++		return nil, fmt.Errorf("unreadable answer from the system service: %w", err)
+ 	}
+ 	return &out, nil
+ }
+ 
+-// Health returns memo-sysd health and detected APU/GPU boost telemetry.
++// Health returns what the service says about itself.
+ func (c *Client) Health(ctx context.Context) (string, error) {
+ 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/v1/health", nil)
+ 	if err != nil {
+@@ -100,14 +123,14 @@ func (c *Client) Health(ctx context.Context) (string, error) {
+ 		return "", err
+ 	}
+ 	defer resp.Body.Close()
+-	body, _ := io.ReadAll(resp.Body)
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
+ 	if resp.StatusCode >= 400 {
+-		return "", fmt.Errorf("memo-sysd health failed (%d): %s", resp.StatusCode, string(body))
++		return "", fmt.Errorf("system service health check failed (%d): %s", resp.StatusCode, string(body))
+ 	}
+ 	return string(body), nil
+ }
+ 
+-// Rollback requests an immediate Btrfs rollback via memo-sysd.
++// Rollback undoes an earlier action by its event id.
+ func (c *Client) Rollback(ctx context.Context, snapshotID string) (string, error) {
+ 	raw, _ := json.Marshal(map[string]string{"snapshot_id": snapshotID})
+ 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/rollback", bytes.NewReader(raw))
+@@ -120,14 +143,15 @@ func (c *Client) Rollback(ctx context.Context, snapshotID string) (string, error
+ 		return "", err
+ 	}
+ 	defer resp.Body.Close()
+-	body, _ := io.ReadAll(resp.Body)
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
+ 	if resp.StatusCode >= 400 {
+-		return "", fmt.Errorf("memo-sysd rollback failed (%d): %s", resp.StatusCode, string(body))
++		return "", fmt.Errorf("undo failed (%d): %s", resp.StatusCode, string(body))
+ 	}
+ 	return string(body), nil
+ }
+ 
+-// SetMode switches the active KorteksOS authority mode ("locked", "hybrid", "autonomous") via memo-sysd.
++// SetMode changes how much the assistant may do alone ("locked", "hybrid",
++// "autonomous"). Raising it needs approval like any other action.
+ func (c *Client) SetMode(ctx context.Context, mode string) (string, error) {
+ 	raw, _ := json.Marshal(map[string]string{"mode": mode})
+ 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/mode", bytes.NewReader(raw))
+@@ -140,9 +164,9 @@ func (c *Client) SetMode(ctx context.Context, mode string) (string, error) {
+ 		return "", err
+ 	}
+ 	defer resp.Body.Close()
+-	body, _ := io.ReadAll(resp.Body)
++	body, _ := io.ReadAll(io.LimitReader(resp.Body, maxAnswer))
+ 	if resp.StatusCode >= 400 {
+-		return "", fmt.Errorf("memo-sysd set mode failed (%d): %s", resp.StatusCode, string(body))
++		return "", fmt.Errorf("changing the mode failed (%d): %s", resp.StatusCode, string(body))
+ 	}
+ 	return string(body), nil
+ }
+diff --git a/internal/osbridge/client_test.go b/internal/osbridge/client_test.go
+index ec80929d..ac0fdd34 100644
+--- a/internal/osbridge/client_test.go
++++ b/internal/osbridge/client_test.go
+@@ -3,6 +3,7 @@ package osbridge
+ import (
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"net"
+ 	"net/http"
+ 	"path/filepath"
+@@ -19,13 +20,13 @@ func TestClientExecuteAndRollback(t *testing.T) {
+ 
+ 	mux := http.NewServeMux()
+ 	mux.HandleFunc("/v1/health", func(w http.ResponseWriter, _ *http.Request) {
+-		_, _ = w.Write([]byte(`{"status":"ok","service":"memo-sysd"}`))
++		_, _ = w.Write([]byte(`{"status":"ok","mode":"hybrid"}`))
+ 	})
+ 	mux.HandleFunc("/v1/execute", func(w http.ResponseWriter, r *http.Request) {
+ 		var req ActionRequest
+ 		_ = json.NewDecoder(r.Body).Decode(&req)
+ 		_ = json.NewEncoder(w).Encode(ActionResult{
+-			Status:        "executed",
++			Status:        StatusOK,
+ 			Ring:          1,
+ 			SnapshotID:    "pre-memo-20261114-164000-test",
+ 			Output:        "ran " + req.Tool + "." + req.Action,
+@@ -47,10 +48,9 @@ func TestClientExecuteAndRollback(t *testing.T) {
+ 	}
+ 
+ 	res, err := client.Execute(context.Background(), ActionRequest{
+-		Tool:     "sys_systemd_manage",
+-		Action:   "restart",
+-		Args:     map[string]string{"unit": "pipewire.service"},
+-		Approved: true,
++		Tool:   "sys_systemd_manage",
++		Action: "restart",
++		Args:   map[string]string{"unit": "pipewire.service"},
+ 	})
+ 	if err != nil || res.SnapshotID == "" || !res.UndoAvailable {
+ 		t.Fatalf("Execute failed: res=%+v err=%v", res, err)
+@@ -61,3 +61,10 @@ func TestClientExecuteAndRollback(t *testing.T) {
+ 		t.Fatalf("Rollback failed: rb=%s err=%v", rb, err)
+ 	}
+ }
++
++func TestExecuteWithoutService(t *testing.T) {
++	_, err := NewClient(filepath.Join(t.TempDir(), "missing.sock")).Execute(context.Background(), ActionRequest{Tool: "sys_systemd_manage", Action: "status"})
++	if !errors.Is(err, ErrUnreachable) {
++		t.Fatalf("err = %v, want ErrUnreachable", err)
++	}
++}
+diff --git a/internal/webserver/handlers_os.go b/internal/webserver/handlers_os.go
+index 80058499..86bdf732 100644
+--- a/internal/webserver/handlers_os.go
++++ b/internal/webserver/handlers_os.go
+@@ -147,12 +147,11 @@ func (s *Server) handleOSOOBEComplete(w http.ResponseWriter, r *http.Request) {
+ 				continue
+ 			}
+ 			res, err := client.Execute(ctx, osbridge.ActionRequest{
+-				Tool:     "sys_package_env",
+-				Action:   "distrobox_create",
+-				Args:     map[string]string{"name": "korteks-" + stack, "template": stack},
+-				Approved: true,
++				Tool:   "sys_package_env",
++				Action: "distrobox_create",
++				Args:   map[string]string{"name": "korteks-" + stack, "template": stack},
+ 			})
+-			if err == nil && res != nil && res.Status == "executed" {
++			if err == nil && res != nil && res.Status == osbridge.StatusOK {
+ 				provisioned = append(provisioned, stack)
+ 			}
+ 		}
+diff --git a/internal/webserver/handlers_os_test.go b/internal/webserver/handlers_os_test.go
+index ffdad0a3..cdf457c7 100644
+--- a/internal/webserver/handlers_os_test.go
++++ b/internal/webserver/handlers_os_test.go
+@@ -45,7 +45,7 @@ func startMockSysdSocket(t *testing.T) (string, *[]string, *sync.Mutex) {
+ 		mu.Lock()
+ 		calls = append(calls, "exec:"+req["tool"].(string)+":"+req["action"].(string))
+ 		mu.Unlock()
+-		_ = json.NewEncoder(w).Encode(map[string]any{"status": "executed", "ring": 1})
++		_ = json.NewEncoder(w).Encode(map[string]any{"status": "ok", "ring": 1})
+ 	})
+ 
+ 	srv := &http.Server{Handler: mux}
+@@ -126,6 +126,9 @@ func TestOSHandlers_DoctorStatusAndOOBE(t *testing.T) {
+ 	if oobeResp["sysd_synced"] != true {
+ 		t.Fatalf("expected sysd_synced=true, got %+v", oobeResp)
+ 	}
++	if stacks, _ := oobeResp["provisioned_stacks"].([]any); len(stacks) != 2 {
++		t.Fatalf("expected both stacks provisioned, got %+v", oobeResp)
++	}
+ 	if _, err := os.Stat(marker); err != nil {
+ 		t.Fatalf("expected oobe marker file created: %v", err)
+ 	}

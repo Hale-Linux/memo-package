@@ -1,0 +1,1347 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 02:47:57 +0300
+Subject: [PATCH] feat(desktop): the window of a Memo that belongs to the
+ system
+
+A Memo that came with the operating system runs once per person and works
+without its window. Its window now behaves accordingly on Linux:
+
+- Started again, it comes to the front instead of opening twice. `memo gui
+  --chat ID` shows a certain chat, in a new window or in the open one, so
+  a desktop with its own way to talk to Memo can hand a conversation over.
+- It is a native Wayland window with the frame of the desktop. The reasons
+  for XWayland are the mascot's, and the system's Memo has none.
+- Its first size leaves room on a small screen.
+- It finds the person's Memo at the address `memo gui` gives, so two people
+  can use the computer at the same time. A saved home server stays.
+- The setup only appears after Memo has said that it is not set up yet,
+  because the system may have set it up before.
+- When Memo has stopped, the window says so and starts it again. An address
+  to correct and a server to look for would be the wrong help here.
+
+MEMO_WITHOUT_TRAY=1 builds the window without a tray library, for a system
+that has none. Every other Memo behaves as before.
+---
+ cli_flags.go                                  |   8 +-
+ cli_system.go                                 |  30 ++++-
+ cli_system_test.go                            |  56 ++++++++++
+ frontend/lib/core/app_restart_io.dart         |  18 ++-
+ frontend/lib/core/backend_url.dart            |  18 ++-
+ frontend/lib/core/desktop_link.dart           |  42 +++++++
+ frontend/lib/core/l10n.dart                   |   6 +
+ frontend/lib/core/system_install.dart         |   9 ++
+ frontend/lib/core/system_install_io.dart      |  10 ++
+ frontend/lib/core/system_install_stub.dart    |   2 +
+ frontend/lib/main.dart                        |   2 +
+ frontend/lib/providers/settings_provider.dart |   3 +-
+ frontend/lib/screens/app_shell.dart           |  43 +++++++-
+ .../lib/widgets/backend_unreachable_view.dart | 104 ++++++++++--------
+ frontend/lib/widgets/setup_wizard_view.dart   |   6 +-
+ frontend/linux/runner/CMakeLists.txt          |   1 +
+ frontend/linux/runner/main.cc                 |   6 +-
+ frontend/linux/runner/my_application.cc       |  77 +++++++++++--
+ frontend/linux/runner/system_install.cc       |  10 ++
+ frontend/linux/runner/system_install.h        |  14 +++
+ frontend/test/core/backend_url_test.dart      |  28 +++++
+ frontend/test/core/desktop_link_test.dart     |  55 +++++++++
+ .../backend_unreachable_view_test.dart        |  42 +++++++
+ frontend/test/widgets/setup_wizard_test.dart  |  33 ++++++
+ frontend/third_party/README.md                |   4 +-
+ .../tray_manager/linux/CMakeLists.txt         |  40 ++++---
+ .../linux/tray_manager_plugin_none.cc         |   8 ++
+ internal/replcli/commands.go                  |   4 +-
+ main.go                                       |   4 +-
+ main_unix.go                                  |   4 +-
+ main_windows.go                               |   4 +-
+ 31 files changed, 592 insertions(+), 99 deletions(-)
+ create mode 100644 cli_system_test.go
+ create mode 100644 frontend/lib/core/desktop_link.dart
+ create mode 100644 frontend/linux/runner/system_install.cc
+ create mode 100644 frontend/linux/runner/system_install.h
+ create mode 100644 frontend/test/core/desktop_link_test.dart
+ create mode 100644 frontend/third_party/tray_manager/linux/tray_manager_plugin_none.cc
+
+diff --git a/cli_flags.go b/cli_flags.go
+index f14396dd..4a5d74fc 100644
+--- a/cli_flags.go
++++ b/cli_flags.go
+@@ -96,7 +96,7 @@ KOMUTLAR / COMMANDS
+   memo doctor [--port n]      Her şey yerinde mi, değilse ne yapmalı / is everything there, and what to do if not
+   memo kill [--port n]        Memo'ya ait her şeyi durdur / stop everything Memo owns
+   memo update                 En son sürüme güncelle / update to the latest release
+-  memo gui                    Masaüstü uygulamasını aç / open the desktop app
++  memo gui [--chat id]        Masaüstü uygulamasını aç / open the desktop app
+   memo docs                   Kullanım kılavuzunu aç / open the guide
+                               (--help, --version, --status, ... biçimleri de çalışır / work too)
+   --github                    GitHub deposunu aç / open the GitHub repo
+@@ -176,12 +176,12 @@ func runUpdate() int {
+ 
+ // runGUI opens the bundled desktop app, reusing the REPL's own /gui
+ // discovery rules rather than duplicating them here.
+-func runGUI() int {
++func runGUI(chat string) int {
+ 	chooseLanguage()
+ 	if bysystem.Installed() {
+-		return becomeWindow()
++		return becomeWindow(chat)
+ 	}
+-	if err := replcli.LaunchGUI(); err != nil {
++	if err := replcli.LaunchGUI(guiArguments(chat)...); err != nil {
+ 		fmt.Fprintf(os.Stderr, "%v\n", err)
+ 		return 1
+ 	}
+diff --git a/cli_system.go b/cli_system.go
+index b38707dd..dee7954d 100644
+--- a/cli_system.go
++++ b/cli_system.go
+@@ -2,6 +2,7 @@ package main
+ 
+ import (
+ 	"context"
++	"flag"
+ 	"fmt"
+ 	"os"
+ 	"time"
+@@ -24,10 +25,33 @@ func startBackend(port int) (int, error) {
+ 	return port, spawnDetachedBackend(port)
+ }
+ 
++// runGUICommand is `memo gui [--chat ID]`. A desktop with its own way to talk to
++// Memo opens the chat it wrote in with that.
++func runGUICommand(args []string) int {
++	fs := flag.NewFlagSet("gui", flag.ContinueOnError)
++	chat := fs.String("chat", "", "The chat to show, instead of a new one")
++	if err := fs.Parse(args); err != nil {
++		return 2
++	}
++	silenceLogs()
++	return runGUI(*chat)
++}
++
++// guiArguments is what the window is started with to show chat
++// (frontend/lib/core/desktop_link.dart).
++func guiArguments(chat string) []string {
++	if chat == "" {
++		return nil
++	}
++	return []string{"--chat=" + chat}
++}
++
++var runWindow = execProgram // replaced in tests
++
+ // becomeWindow replaces this process with Memo's window, so that the desktop
+ // takes the program it started for the window it sees. A window that is already
+-// open comes to the front instead (frontend/linux/runner).
+-func becomeWindow() int {
++// open comes to the front instead and shows chat (frontend/linux/runner).
++func becomeWindow(chat string) int {
+ 	path, err := replcli.GUIPath()
+ 	if err != nil {
+ 		fmt.Fprintf(os.Stderr, "%v\n", err)
+@@ -42,7 +66,7 @@ func becomeWindow() int {
+ 			fmt.Fprintf(os.Stderr, "%v\n", err) // the window says what is missing
+ 		}
+ 	}
+-	if err := execProgram(path, append(os.Environ(), replcli.GUIBackendEnv(port))); err != nil {
++	if err := runWindow(path, guiArguments(chat), append(os.Environ(), replcli.GUIBackendEnv(port))); err != nil {
+ 		fmt.Fprintf(os.Stderr, "%v\n", err)
+ 		return 1
+ 	}
+diff --git a/cli_system_test.go b/cli_system_test.go
+new file mode 100644
+index 00000000..685ddb1b
+--- /dev/null
++++ b/cli_system_test.go
+@@ -0,0 +1,56 @@
++package main
++
++import (
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"slices"
++	"testing"
++
++	"memo/internal/bysystem"
++)
++
++// The window starts with the address of this person's Memo and the chat the
++// desktop asked for.
++func TestBecomeWindow(t *testing.T) {
++	memo := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
++		_, _ = w.Write([]byte(`{}`))
++	}))
++	defer memo.Close()
++	t.Setenv("XDG_RUNTIME_DIR", t.TempDir())
++	address := bysystem.AddressFile()
++	if err := os.MkdirAll(filepath.Dir(address), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(address, []byte(memo.URL+"\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	program, err := os.Executable()
++	if err != nil {
++		t.Fatal(err)
++	}
++	window := filepath.Join(filepath.Dir(program), "memo_flutter")
++	if err := os.WriteFile(window, nil, 0o700); err != nil {
++		t.Fatal(err)
++	}
++	defer os.Remove(window)
++	defer func() { runWindow = execProgram }()
++
++	for chat, want := range map[string][]string{"": nil, "a-1": {"--chat=a-1"}} {
++		started := false
++		runWindow = func(path string, args, env []string) error {
++			started = true
++			if path != window || !slices.Equal(args, want) || !slices.Contains(env, "MEMO_BACKEND_URL="+memo.URL) {
++				t.Errorf("chat %q: started %s %q", chat, path, args)
++			}
++			return nil
++		}
++		if code := becomeWindow(chat); code != 0 || !started {
++			t.Errorf("chat %q: exit %d, started %v", chat, code, started)
++		}
++	}
++	if code := runGUICommand([]string{"--unknown"}); code != 2 {
++		t.Errorf("unknown flag: exit %d", code)
++	}
++}
+diff --git a/frontend/lib/core/app_restart_io.dart b/frontend/lib/core/app_restart_io.dart
+index 53ef304b..51077645 100644
+--- a/frontend/lib/core/app_restart_io.dart
++++ b/frontend/lib/core/app_restart_io.dart
+@@ -1,8 +1,22 @@
++import 'dart:async';
+ import 'dart:io';
+ 
++import 'package:flutter/foundation.dart' show debugPrint;
++
++import 'system_install.dart';
++import 'system_install_io.dart';
++
+ /// Native: quit. The OS-level entry point (desktop icon, AppImage,
+-/// run_memo.sh) is what starts Memo again — see RestartRequiredDialog.
+-void restartApp() => exit(0);
++/// run_memo.sh) is what starts Memo again — see RestartRequiredDialog. A Memo
++/// that came with the system opens again by itself.
++void restartApp() {
++  if (!partOfSystem) exit(0);
++  // The new window needs far longer to open than this one to go, so it does not
++  // find this one and come to its front instead.
++  unawaited(openMemoAgain()
++      .catchError((Object e) => debugPrint('restart: $e'))
++      .whenComplete(() => exit(0)));
++}
+ 
+ /// Native: quit with the code that asks the Linux and macOS launchers to start
+ /// the backend and the app again from scratch (scripts/package_linux.sh,
+diff --git a/frontend/lib/core/backend_url.dart b/frontend/lib/core/backend_url.dart
+index 6939f060..43ae03d8 100644
+--- a/frontend/lib/core/backend_url.dart
++++ b/frontend/lib/core/backend_url.dart
+@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart'
+     show TargetPlatform, defaultTargetPlatform, kIsWeb;
+ 
+ import 'platform_capabilities.dart';
++import 'system_install.dart';
+ 
+ /// A launcher may select its own backend for this run without rewriting the
+ /// user's saved remote server. Ordinary launches keep the saved preference.
+@@ -13,9 +14,11 @@ void clearLaunchBackendUrlOverride() => _launchBackendUrl = '';
+ 
+ String configuredBackendUrl(String saved) {
+   final launchUrl = _launchBackendUrl;
+-  return normalizeBackendUrl(
+-    !kIsWeb && launchUrl.trim().isNotEmpty ? launchUrl : saved,
+-  );
++  if (!kIsWeb && launchUrl.trim().isNotEmpty) return normalizeBackendUrl(launchUrl);
++  final url = normalizeBackendUrl(saved);
++  // "This computer" is this person's Memo, whatever port it had when that was
++  // saved. A home server stays the server.
++  return memoHere.isNotEmpty && isThisDeviceUrl(url) ? normalizeBackendUrl('') : url;
+ }
+ 
+ /// The address to fall back on when nothing has been configured yet.
+@@ -33,16 +36,18 @@ String configuredBackendUrl(String saved) {
+ ///   no defensible guess at all: 127.0.0.1 would point at the phone itself
+ ///   and guarantee a broken state. Empty means "the user has to tell us",
+ ///   which is what the setup wizard's server-address step is for.
+-/// - **desktop** → `http://127.0.0.1:8090`, where the user plausibly
+-///   started a backend themselves.
++/// - **desktop** → [here], where a Memo that came with the system says it
++///   answers, else `http://127.0.0.1:8090`, where the user plausibly started a
++///   backend themselves.
+ String defaultBackendUrl({
+   required bool isWeb,
+   required bool isMobile,
+   required String pageOrigin,
++  String here = '',
+ }) {
+   if (isWeb) return pageOrigin;
+   if (isMobile) return '';
+-  return 'http://127.0.0.1:8090';
++  return here.isNotEmpty ? here : 'http://127.0.0.1:8090';
+ }
+ 
+ /// Normalizes a user-typed backend address into a full URL Dio's
+@@ -84,6 +89,7 @@ String normalizeBackendUrl(String input) {
+     isWeb: kIsWeb,
+     isMobile: isMobilePlatform,
+     pageOrigin: kIsWeb ? Uri.base.origin : '',
++    here: memoHere,
+   );
+   final trimmed = input.trim().replaceAll(RegExp(r'/+$'), '');
+   if (trimmed.isEmpty) return fallback;
+diff --git a/frontend/lib/core/desktop_link.dart b/frontend/lib/core/desktop_link.dart
+new file mode 100644
+index 00000000..887946db
+--- /dev/null
++++ b/frontend/lib/core/desktop_link.dart
+@@ -0,0 +1,42 @@
++import 'package:flutter/services.dart';
++
++import 'system_install.dart';
++
++/// What a desktop that shows Memo itself hands to Memo's window: the chat it
++/// wants to see. `memo gui --chat ID` starts the window with it, or passes it to
++/// the one that is open (linux/runner/my_application.cc).
++const _channel = MethodChannel('memo/desktop');
++
++const _argument = '--chat=';
++
++String _atStart = '';
++
++/// Reads the arguments of this start.
++void readDesktopArguments(List<String> arguments) {
++  _atStart = arguments
++      .where((a) => a.startsWith(_argument))
++      .map((a) => a.substring(_argument.length))
++      .firstWhere((id) => id.isNotEmpty, orElse: () => '');
++}
++
++/// The chat this start is for, empty when there is none. It is asked for once:
++/// afterwards the person decides which chat is open.
++String takeChatAtStart() {
++  final id = _atStart;
++  _atStart = '';
++  return id;
++}
++
++/// [open] is called with every chat the desktop wants to see while the window is
++/// open. Null when nobody listens any more.
++void onChatFromDesktop(Future<void> Function(String id)? open) {
++  if (!partOfSystem) return;
++  _channel.setMethodCallHandler(open == null
++      ? null
++      : (call) async {
++          final id = call.arguments;
++          if (call.method == 'openChat' && id is String && id.isNotEmpty) {
++            await open(id);
++          }
++        });
++}
+diff --git a/frontend/lib/core/l10n.dart b/frontend/lib/core/l10n.dart
+index 11e63c7c..b4d4b96f 100644
+--- a/frontend/lib/core/l10n.dart
++++ b/frontend/lib/core/l10n.dart
+@@ -2725,6 +2725,9 @@ class L10n {
+     'skip': 'Şimdilik Atla (Daha Sonra Ayarlardan Kur)',
+ 
+     // Backend unreachable
++    'memo_stopped_title': 'Memo şu an yanıt vermiyor',
++    'memo_stopped_desc':
++        'Arka planda çalışan Memo durmuş olabilir. Yeniden başlayınca yazışmaların ve ayarların olduğu gibi kalır.',
+     'backend_unreachable_title': 'Sunucuya bağlanılamıyor',
+     'backend_unreachable_desc':
+         'Memo şu adrese bağlanmaya çalışıyor ama yanıt alamıyor:\n\${url}\n\nSunucu kapalı olabilir ya da bu adres artık geçerli değil.',
+@@ -6839,6 +6842,9 @@ class L10n {
+     'installing': 'Installing...',
+     'skip': 'Skip (Install Later from Settings)',
+ 
++    'memo_stopped_title': 'Memo is not responding right now',
++    'memo_stopped_desc':
++        'Memo works in the background and may have stopped. Your chats and settings stay as they are when it starts again.',
+     'backend_unreachable_title': 'Can\'t connect to the server',
+     'backend_unreachable_desc':
+         'Memo is trying to reach this address but isn\'t getting a response:\n\${url}\n\nThe server may be off, or this address may no longer be valid.',
+diff --git a/frontend/lib/core/system_install.dart b/frontend/lib/core/system_install.dart
+index 5a62d4b7..4b0b8150 100644
+--- a/frontend/lib/core/system_install.dart
++++ b/frontend/lib/core/system_install.dart
+@@ -17,3 +17,12 @@ bool? debugPartOfSystem;
+ /// what Memo does. So the window offers no uninstalling, no tray icon and no
+ /// mascot.
+ bool get partOfSystem => debugPartOfSystem ?? _marker;
++
++@visibleForTesting
++String? debugMemoHere;
++
++/// Where this person's Memo answers. Two people who use the computer at the same
++/// time each have a Memo, so the port is not always the usual one; `memo gui`
++/// knows it and starts the window with it (cli_system.go). Empty anywhere else.
++String get memoHere =>
++    debugMemoHere ?? (partOfSystem ? platform.environment('MEMO_BACKEND_URL') : '');
+diff --git a/frontend/lib/core/system_install_io.dart b/frontend/lib/core/system_install_io.dart
+index 8b4d270d..0f227afe 100644
+--- a/frontend/lib/core/system_install_io.dart
++++ b/frontend/lib/core/system_install_io.dart
+@@ -6,3 +6,13 @@ bool hasSystemMarker() =>
+     Platform.isLinux &&
+     File(p.join(p.dirname(Platform.resolvedExecutable), 'updated-by-system'))
+         .existsSync();
++
++String environment(String name) => (Platform.environment[name] ?? '').trim();
++
++/// Opens Memo again the way the menu does it: that also starts a Memo in the
++/// background that has stopped. The port of this run may not be the next one's.
++Future<void> openMemoAgain() => Process.start(
++      p.join(p.dirname(Platform.resolvedExecutable), 'memo-backend'),
++      ['gui'],
++      mode: ProcessStartMode.detached,
++    );
+diff --git a/frontend/lib/core/system_install_stub.dart b/frontend/lib/core/system_install_stub.dart
+index 02adb9df..ea7e5706 100644
+--- a/frontend/lib/core/system_install_stub.dart
++++ b/frontend/lib/core/system_install_stub.dart
+@@ -1 +1,3 @@
+ bool hasSystemMarker() => false;
++
++String environment(String name) => '';
+diff --git a/frontend/lib/main.dart b/frontend/lib/main.dart
+index a3bfcdc6..cff406d5 100644
+--- a/frontend/lib/main.dart
++++ b/frontend/lib/main.dart
+@@ -7,6 +7,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import 'package:google_fonts/google_fonts.dart';
+ import 'package:shared_preferences/shared_preferences.dart';
+ 
++import 'core/desktop_link.dart';
+ import 'core/l10n.dart';
+ import 'core/local_session_state.dart';
+ import 'core/notification_service.dart';
+@@ -28,6 +29,7 @@ void main(List<String> args) async {
+   if (isMascotSubWindow(args)) {
+     return runMascotWindow();
+   }
++  readDesktopArguments(args);
+ 
+   StartupTiming.instance.mark('dart_main');
+   WidgetsFlutterBinding.ensureInitialized();
+diff --git a/frontend/lib/providers/settings_provider.dart b/frontend/lib/providers/settings_provider.dart
+index 75da5484..58442022 100644
+--- a/frontend/lib/providers/settings_provider.dart
++++ b/frontend/lib/providers/settings_provider.dart
+@@ -12,6 +12,7 @@ import '../core/backend_url.dart';
+ import '../core/l10n.dart';
+ import '../core/local_session_state.dart';
+ import '../core/platform_capabilities.dart';
++import '../core/system_install.dart';
+ import '../models/browser_install_progress.dart';
+ import '../models/dev_gateway.dart';
+ import '../models/live_mode_config.dart';
+@@ -236,7 +237,7 @@ class SetupCompleteNotifier extends StateNotifier<bool> {
+       // a single failed read (server still starting, a flaky mobile link)
+       // would leave it hidden for the whole session. Ask again; other
+       // platforms keep their one-shot behaviour.
+-      if ((isMobilePlatform || kIsWeb) && mounted) {
++      if ((isMobilePlatform || kIsWeb || partOfSystem) && mounted) {
+         _retry?.cancel();
+         _retry = Timer(const Duration(seconds: 5), _init);
+       }
+diff --git a/frontend/lib/screens/app_shell.dart b/frontend/lib/screens/app_shell.dart
+index e4426529..a14342e4 100644
+--- a/frontend/lib/screens/app_shell.dart
++++ b/frontend/lib/screens/app_shell.dart
+@@ -7,11 +7,13 @@ import 'package:flutter/services.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
+ import '../core/calendar_reminder_bridge.dart';
++import '../core/desktop_link.dart';
+ import '../core/friendly_error.dart';
+ import '../core/l10n.dart';
+ import '../core/notification_service.dart';
+ import '../core/platform_capabilities.dart';
+ import '../core/startup_timing.dart';
++import '../core/system_install.dart';
+ import '../core/theme.dart';
+ import '../core/top_messenger.dart';
+ import '../models/agent.dart';
+@@ -136,6 +138,7 @@ class _AppShellState extends ConsumerState<AppShell> {
+   @override
+   void dispose() {
+     HardwareKeyboard.instance.removeHandler(_handleKey);
++    onChatFromDesktop(null);
+     super.dispose();
+   }
+ 
+@@ -179,18 +182,42 @@ class _AppShellState extends ConsumerState<AppShell> {
+   void initState() {
+     super.initState();
+     HardwareKeyboard.instance.addHandler(_handleKey);
++    onChatFromDesktop((id) async {
++      if (mounted) await _openChat(id);
++    });
+     WidgetsBinding.instance.addPostFrameCallback((_) {
+       StartupTiming.instance.mark('first_frame_rasterized');
+       StartupTiming.instance.reportOnce();
+       if (!mounted) return;
+-      final setupComplete = ref.read(setupCompleteProvider);
+-      if (setupComplete) {
+-        _checkOnboarding();
+-        _startFreshChatOnLaunch();
++      if (!ref.read(setupCompleteProvider)) return;
++      final chat = takeChatAtStart();
++      if (chat.isNotEmpty) {
++        unawaited(_openChat(chat));
++        return;
+       }
++      _checkOnboarding();
++      _startFreshChatOnLaunch();
+     });
+   }
+ 
++  /// Shows a chat the desktop asked for, where the person already wrote with Memo.
++  /// The first-run overview would cover it, so it is over.
++  Future<void> _openChat(String id) async {
++    _handleTabChange(0);
++    if (!ref.read(launchpadSeenProvider)) {
++      unawaited(ref.read(launchpadSeenProvider.notifier).markSeen());
++    }
++    try {
++      await ref.read(activeChatIdProvider.notifier).switchTo(id);
++      if (!mounted) return;
++      ref.invalidate(chatListProvider); // it may be newer than the list
++      ref.read(composerFocusRequestProvider.notifier).state++;
++    } catch (e) {
++      debugPrint('app_shell: could not open the chat of the desktop: '
++          '${FriendlyError.describeGeneric(e)}');
++    }
++  }
++
+   /// Every cold start opens a brand-new, empty chat instead of silently
+   /// resuming whatever chat — possibly still in Claude Code CLI / Codex CLI
+   /// mode — was last active. Mirrors internal/replcli's Run(), which already
+@@ -342,6 +369,9 @@ class _AppShellState extends ConsumerState<AppShell> {
+           _consecutiveBackendFailures = 0;
+         } else if (_hasEverConnectedToBackend) {
+           _consecutiveBackendFailures++;
++          // The system starts its Memo again, and the page that covers the app
++          // meanwhile offers to do it now.
++          if (partOfSystem) return;
+           if (_consecutiveBackendFailures >= 3 && !_backendDeadDialogShown && mounted) {
+             _backendDeadDialogShown = true;
+             WidgetsBinding.instance.addPostFrameCallback((_) {
+@@ -646,6 +676,11 @@ class _AppShellState extends ConsumerState<AppShell> {
+ 
+   void _afterSetup() {
+     if (!mounted) return;
++    final chat = takeChatAtStart();
++    if (chat.isNotEmpty) {
++      unawaited(_openChat(chat));
++      return;
++    }
+     final next = ref.read(afterSetupProvider);
+     ref.read(afterSetupProvider.notifier).state = AfterSetup.launchpad;
+     switch (next) {
+diff --git a/frontend/lib/widgets/backend_unreachable_view.dart b/frontend/lib/widgets/backend_unreachable_view.dart
+index 5eb36460..40e08516 100644
+--- a/frontend/lib/widgets/backend_unreachable_view.dart
++++ b/frontend/lib/widgets/backend_unreachable_view.dart
+@@ -4,9 +4,11 @@ import 'package:dio/dio.dart';
+ import 'package:flutter/material.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
++import '../core/backend_url.dart';
+ import '../core/l10n.dart';
+ import '../core/platform_capabilities.dart';
+ import '../core/scope_restart.dart';
++import '../core/system_install.dart';
+ import '../core/theme.dart';
+ import '../providers/auth_gate_provider.dart';
+ import '../providers/chat_provider.dart';
+@@ -80,12 +82,18 @@ class BackendUnreachableOverlay extends ConsumerWidget {
+ /// that needs the backend — previously that raw exception text, unfiltered,
+ /// was the *entire* error experience.
+ class BackendUnreachableView extends ConsumerWidget {
+-  const BackendUnreachableView({super.key});
++  const BackendUnreachableView({super.key, this.onRestart = restartApp});
++
++  /// What starting Memo again does, injectable for tests.
++  final void Function() onRestart;
+ 
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
+     final baseUrl = ref.watch(apiClientProvider).baseUrl;
+     final theme = MemoTheme.of(context);
++    // The Memo of this computer has stopped, and here it can be started from the
++    // window: there is no address to correct and no server to look for.
++    final stopped = partOfSystem && isThisDeviceUrl(baseUrl);
+ 
+     return Center(
+       child: SingleChildScrollView(
+@@ -123,7 +131,7 @@ class BackendUnreachableView extends ConsumerWidget {
+               ),
+               const SizedBox(height: 20),
+               Text(
+-                L10n.t('backend_unreachable_title'),
++                L10n.t(stopped ? 'memo_stopped_title' : 'backend_unreachable_title'),
+                 style: TextStyle(
+                   fontSize: 18,
+                   fontWeight: FontWeight.bold,
+@@ -132,7 +140,9 @@ class BackendUnreachableView extends ConsumerWidget {
+               ),
+               const SizedBox(height: 10),
+               Text(
+-                L10n.t('backend_unreachable_desc', {'url': baseUrl}),
++                stopped
++                    ? L10n.t('memo_stopped_desc')
++                    : L10n.t('backend_unreachable_desc', {'url': baseUrl}),
+                 textAlign: TextAlign.center,
+                 style: TextStyle(
+                   color: theme.textDim,
+@@ -145,10 +155,12 @@ class BackendUnreachableView extends ConsumerWidget {
+                 width: double.infinity,
+                 height: 44,
+                 child: ElevatedButton(
+-                  onPressed: () {
+-                    ref.invalidate(connectionStatusProvider);
+-                    ref.invalidate(messagesProvider);
+-                  },
++                  onPressed: stopped
++                      ? onRestart
++                      : () {
++                          ref.invalidate(connectionStatusProvider);
++                          ref.invalidate(messagesProvider);
++                        },
+                   style: ElevatedButton.styleFrom(
+                     backgroundColor: MemoTheme.accent,
+                     foregroundColor: theme.textInverse,
+@@ -157,53 +169,55 @@ class BackendUnreachableView extends ConsumerWidget {
+                     ),
+                   ),
+                   child: Text(
+-                    L10n.t('retry'),
++                    L10n.t(stopped ? 'backend_unreachable_restart' : 'retry'),
+                     style: const TextStyle(fontWeight: FontWeight.w600),
+                   ),
+                 ),
+               ),
+-              const SizedBox(height: 10),
+-              SizedBox(
+-                width: double.infinity,
+-                height: 40,
+-                child: OutlinedButton(
+-                  // Deliberately its own small dialog, not a hop into the full
+-                  // Settings dialog — a user stuck here can't do anything else
+-                  // in the app anyway, and shouldn't have to go find Remote
+-                  // Access among 20 settings tabs just to fix the one field
+-                  // that's actually blocking them right now.
+-                  onPressed: () => showDialog(
+-                    context: context,
+-                    builder: (context) => const ChangeServerDialog(),
+-                  ),
+-                  style: OutlinedButton.styleFrom(
+-                    foregroundColor: theme.textMain,
+-                    side: BorderSide(color: theme.borderSoft),
+-                    shape: RoundedRectangleBorder(
+-                      borderRadius: BorderRadius.circular(MemoTheme.radiusMd),
++              if (!stopped) ...[
++                const SizedBox(height: 10),
++                SizedBox(
++                  width: double.infinity,
++                  height: 40,
++                  child: OutlinedButton(
++                    // Deliberately its own small dialog, not a hop into the full
++                    // Settings dialog — a user stuck here can't do anything else
++                    // in the app anyway, and shouldn't have to go find Remote
++                    // Access among 20 settings tabs just to fix the one field
++                    // that's actually blocking them right now.
++                    onPressed: () => showDialog(
++                      context: context,
++                      builder: (context) => const ChangeServerDialog(),
++                    ),
++                    style: OutlinedButton.styleFrom(
++                      foregroundColor: theme.textMain,
++                      side: BorderSide(color: theme.borderSoft),
++                      shape: RoundedRectangleBorder(
++                        borderRadius: BorderRadius.circular(MemoTheme.radiusMd),
++                      ),
++                    ),
++                    child: Text(
++                      L10n.t('backend_unreachable_change_server'),
++                      style: const TextStyle(fontWeight: FontWeight.w500),
+                     ),
+-                  ),
+-                  child: Text(
+-                    L10n.t('backend_unreachable_change_server'),
+-                    style: const TextStyle(fontWeight: FontWeight.w500),
+                   ),
+                 ),
+-              ),
+-              const SizedBox(height: 10),
+-              TextButton(
+-                onPressed: () => _confirmRestart(context),
+-                child: Text(
+-                  L10n.t('backend_unreachable_restart'),
+-                  style: TextStyle(
+-                    color: theme.textDim,
+-                    fontWeight: FontWeight.w500,
++                const SizedBox(height: 10),
++                TextButton(
++                  onPressed: () => _confirmRestart(context),
++                  child: Text(
++                    L10n.t('backend_unreachable_restart'),
++                    style: TextStyle(
++                      color: theme.textDim,
++                      fontWeight: FontWeight.w500,
++                    ),
+                   ),
+                 ),
+-              ),
+-              // "Cannot reach the backend" is also what a client stuck on a
+-              // credential the server no longer honours can look like, so the
+-              // escape hatch belongs here too, not only on the auth gate.
+-              const ClearSavedSignInButton(),
++                // "Cannot reach the backend" is also what a client stuck on a
++                // credential the server no longer honours can look like, so the
++                // escape hatch belongs here too, not only on the auth gate.
++                const ClearSavedSignInButton(),
++              ],
+             ],
+           ),
+         ),
+diff --git a/frontend/lib/widgets/setup_wizard_view.dart b/frontend/lib/widgets/setup_wizard_view.dart
+index 573e7620..e17a246b 100644
+--- a/frontend/lib/widgets/setup_wizard_view.dart
++++ b/frontend/lib/widgets/setup_wizard_view.dart
+@@ -8,6 +8,7 @@ import '../core/l10n.dart';
+ import '../core/local_session_state.dart';
+ import '../core/notification_service.dart';
+ import '../core/platform_capabilities.dart';
++import '../core/system_install.dart';
+ import '../core/theme.dart';
+ import '../models/curated_models.dart';
+ import '../models/gpu_info.dart';
+@@ -53,13 +54,14 @@ class SetupWizardOverlay extends ConsumerWidget {
+       return SizedBox.shrink();
+     }
+ 
+-    if (isMobilePlatform || kIsWeb) {
++    if (isMobilePlatform || kIsWeb || partOfSystem) {
+       // A phone connects (MobileConnectScreen) and signs in (AuthGateOverlay)
+       // before anything else, and the wizard is only for a server that has
+       // never been set up. Until the server has actually answered "onboarding
+       // complete?", the local preference's `false` is just the default of a
+       // fresh install — acting on it is what showed the full wizard against
+-      // servers that were long since configured.
++      // servers that were long since configured. A Memo of the system may have
++      // been set up before its window opened for the first time (cli_setup.go).
+       final gate = ref.watch(authGateProvider).valueOrNull;
+       if ((isMobilePlatform && ref.watch(backendUrlProvider).isEmpty) ||
+           gate == null ||
+diff --git a/frontend/linux/runner/CMakeLists.txt b/frontend/linux/runner/CMakeLists.txt
+index e97dabc7..628b0c4f 100644
+--- a/frontend/linux/runner/CMakeLists.txt
++++ b/frontend/linux/runner/CMakeLists.txt
+@@ -9,6 +9,7 @@ project(runner LANGUAGES CXX)
+ add_executable(${BINARY_NAME}
+   "main.cc"
+   "my_application.cc"
++  "system_install.cc"
+   "${FLUTTER_MANAGED_DIR}/generated_plugin_registrant.cc"
+ )
+ 
+diff --git a/frontend/linux/runner/main.cc b/frontend/linux/runner/main.cc
+index c28bebe2..33b4082d 100644
+--- a/frontend/linux/runner/main.cc
++++ b/frontend/linux/runner/main.cc
+@@ -1,6 +1,7 @@
+ #include <stdlib.h>
+ 
+ #include "my_application.h"
++#include "system_install.h"
+ 
+ int main(int argc, char** argv) {
+   // Forces XWayland instead of native Wayland, even on a
+@@ -15,7 +16,10 @@ int main(int argc, char** argv) {
+   // setting it from Dart would be too late. setenv's overwrite=1: this
+   // must win over whatever GDK_BACKEND the launching shell already set,
+   // which is the whole point.
+-  setenv("GDK_BACKEND", "x11", 1);
++  //
++  // A Memo that belongs to the system has no mascot, so neither gap exists
++  // there, and a native window is sharp at every scale of the screen.
++  if (!part_of_system()) setenv("GDK_BACKEND", "x11", 1);
+ 
+   g_autoptr(MyApplication) app = my_application_new();
+   return g_application_run(G_APPLICATION(app), argc, argv);
+diff --git a/frontend/linux/runner/my_application.cc b/frontend/linux/runner/my_application.cc
+index cb878045..28c1dd96 100644
+--- a/frontend/linux/runner/my_application.cc
++++ b/frontend/linux/runner/my_application.cc
+@@ -7,14 +7,17 @@
+ 
+ #include "flutter/generated_plugin_registrant.h"
+ #include "gtk_clipboard_log_filter.h"
++#include "system_install.h"
+ 
+ #include <math.h>
++#include <string.h>
+ 
+ #include "desktop_multi_window/desktop_multi_window_plugin.h"
+ 
+ struct _MyApplication {
+   GtkApplication parent_instance;
+   char** dart_entrypoint_arguments;
++  FlMethodChannel* desktop_channel;  // to lib/core/desktop_link.dart
+ };
+ 
+ G_DEFINE_TYPE(MyApplication, my_application, GTK_TYPE_APPLICATION)
+@@ -66,6 +69,34 @@ static void set_mascot_input_shape(GtkWindow* window) {
+   cairo_region_destroy(region);
+ }
+ 
++// The argument that names the chat to show: `memo gui --chat ID`.
++static const char kChatArgument[] = "--chat=";
++
++// A second start of a Memo that runs once has a chat to show: the window that
++// is open shows it.
++static void open_chat_cb(GSimpleAction* action, GVariant* chat, gpointer data) {
++  MyApplication* self = MY_APPLICATION(data);
++  if (self->desktop_channel == nullptr) return;
++  g_autoptr(FlValue) id = fl_value_new_string(g_variant_get_string(chat, nullptr));
++  fl_method_channel_invoke_method(self->desktop_channel, "openChat", id,
++                                  nullptr, nullptr, nullptr);
++}
++
++// A first size that leaves the rest of the desktop visible on a small screen.
++static void set_first_size(GtkWindow* window) {
++  int width = 1280, height = 800;
++  GdkDisplay* display = gtk_widget_get_display(GTK_WIDGET(window));
++  GdkMonitor* monitor = gdk_display_get_primary_monitor(display);
++  if (monitor == nullptr) monitor = gdk_display_get_monitor(display, 0);
++  if (monitor != nullptr) {
++    GdkRectangle screen;
++    gdk_monitor_get_geometry(monitor, &screen);
++    width = MIN(width, screen.width * 84 / 100);
++    height = MIN(height, screen.height * 80 / 100);
++  }
++  gtk_window_set_default_size(window, width, height);
++}
++
+ // Called when first Flutter frame received.
+ static void first_frame_cb(MyApplication* self, FlView* view) {
+   gtk_widget_show(gtk_widget_get_toplevel(GTK_WIDGET(view)));
+@@ -74,6 +105,12 @@ static void first_frame_cb(MyApplication* self, FlView* view) {
+ // Implements GApplication::activate.
+ static void my_application_activate(GApplication* application) {
+   MyApplication* self = MY_APPLICATION(application);
++  // Started again while it runs (only a Memo of the system runs once).
++  GList* open = gtk_application_get_windows(GTK_APPLICATION(application));
++  if (open != nullptr) {
++    gtk_window_present(GTK_WINDOW(open->data));
++    return;
++  }
+   GtkWindow* window =
+       GTK_WINDOW(gtk_application_window_new(GTK_APPLICATION(application)));
+ 
+@@ -84,7 +121,8 @@ static void my_application_activate(GApplication* application) {
+   // in case the window manager does more exotic layout, e.g. tiling.
+   // If running on Wayland assume the header bar will work (may need changing
+   // if future cases occur).
+-  gboolean use_header_bar = TRUE;
++  // The desktop that brought Memo draws the frame of its windows itself.
++  gboolean use_header_bar = !part_of_system();
+ #ifdef GDK_WINDOWING_X11
+   GdkScreen* screen = gtk_window_get_screen(window);
+   if (GDK_IS_X11_SCREEN(screen)) {
+@@ -114,7 +152,11 @@ static void my_application_activate(GApplication* application) {
+     }
+   }
+ 
+-  gtk_window_set_default_size(window, 1280, 720);
++  if (part_of_system()) {
++    set_first_size(window);
++  } else {
++    gtk_window_set_default_size(window, 1280, 720);
++  }
+ 
+   g_autoptr(FlDartProject) project = fl_dart_project_new();
+   fl_dart_project_set_dart_entrypoint_arguments(
+@@ -138,6 +180,11 @@ static void my_application_activate(GApplication* application) {
+ 
+   fl_register_plugins(FL_PLUGIN_REGISTRY(view));
+ 
++  g_autoptr(FlStandardMethodCodec) codec = fl_standard_method_codec_new();
++  self->desktop_channel = fl_method_channel_new(
++      fl_engine_get_binary_messenger(fl_view_get_engine(view)), "memo/desktop",
++      FL_METHOD_CODEC(codec));
++
+   // Registers every plugin (window_manager included) for the desktop
+   // mascot's window too — desktop_multi_window gives each sub-window its
+   // own Flutter engine, so nothing is registered for it automatically.
+@@ -174,6 +221,16 @@ static gboolean my_application_local_command_line(GApplication* application,
+     return TRUE;
+   }
+ 
++  if (g_application_get_is_remote(application)) {
++    for (char** argument = self->dart_entrypoint_arguments;
++         *argument != nullptr; argument++) {
++      if (g_str_has_prefix(*argument, kChatArgument)) {
++        g_action_group_activate_action(
++            G_ACTION_GROUP(application), "open-chat",
++            g_variant_new_string(*argument + strlen(kChatArgument)));
++      }
++    }
++  }
+   g_application_activate(application);
+   *exit_status = 0;
+ 
+@@ -182,11 +239,12 @@ static gboolean my_application_local_command_line(GApplication* application,
+ 
+ // Implements GApplication::startup.
+ static void my_application_startup(GApplication* application) {
+-  // MyApplication* self = MY_APPLICATION(object);
+-
+-  // Perform any actions required at application startup.
+-
+   G_APPLICATION_CLASS(my_application_parent_class)->startup(application);
++
++  g_autoptr(GSimpleAction) open_chat =
++      g_simple_action_new("open-chat", G_VARIANT_TYPE_STRING);
++  g_signal_connect(open_chat, "activate", G_CALLBACK(open_chat_cb), application);
++  g_action_map_add_action(G_ACTION_MAP(application), G_ACTION(open_chat));
+ }
+ 
+ // Implements GApplication::shutdown.
+@@ -202,6 +260,7 @@ static void my_application_shutdown(GApplication* application) {
+ static void my_application_dispose(GObject* object) {
+   MyApplication* self = MY_APPLICATION(object);
+   g_clear_pointer(&self->dart_entrypoint_arguments, g_strfreev);
++  g_clear_object(&self->desktop_channel);
+   G_OBJECT_CLASS(my_application_parent_class)->dispose(object);
+ }
+ 
+@@ -224,7 +283,11 @@ MyApplication* my_application_new() {
+   g_set_prgname(APPLICATION_ID);
+   install_gtk_clipboard_log_filter();
+ 
++  // A Memo of the system has one window: started again, it comes to the front.
++  // Any other Memo may run several times beside each other.
++  GApplicationFlags flags = part_of_system() ? static_cast<GApplicationFlags>(0)
++                                             : G_APPLICATION_NON_UNIQUE;
+   return MY_APPLICATION(g_object_new(my_application_get_type(),
+                                      "application-id", APPLICATION_ID, "flags",
+-                                     G_APPLICATION_NON_UNIQUE, nullptr));
++                                     flags, nullptr));
+ }
+diff --git a/frontend/linux/runner/system_install.cc b/frontend/linux/runner/system_install.cc
+new file mode 100644
+index 00000000..9d8fa2d0
+--- /dev/null
++++ b/frontend/linux/runner/system_install.cc
+@@ -0,0 +1,10 @@
++#include "system_install.h"
++
++gboolean part_of_system() {
++  g_autofree gchar* program = g_file_read_link("/proc/self/exe", nullptr);
++  if (program == nullptr) return FALSE;
++  g_autofree gchar* folder = g_path_get_dirname(program);
++  g_autofree gchar* marker =
++      g_build_filename(folder, "updated-by-system", nullptr);
++  return g_file_test(marker, G_FILE_TEST_EXISTS);
++}
+diff --git a/frontend/linux/runner/system_install.h b/frontend/linux/runner/system_install.h
+new file mode 100644
+index 00000000..d12f96eb
+--- /dev/null
++++ b/frontend/linux/runner/system_install.h
+@@ -0,0 +1,14 @@
++#ifndef MEMO_SYSTEM_INSTALL_H_
++#define MEMO_SYSTEM_INSTALL_H_
++
++#include <glib.h>
++
++// Whether the operating system brought this Memo. It says so with an empty
++// file "updated-by-system" beside the program (internal/bysystem, and
++// lib/core/system_install.dart for the Dart side).
++//
++// Such a Memo has one window per person, no mascot and no tray icon, and it
++// leaves the frame of its window to the desktop.
++gboolean part_of_system();
++
++#endif  // MEMO_SYSTEM_INSTALL_H_
+diff --git a/frontend/test/core/backend_url_test.dart b/frontend/test/core/backend_url_test.dart
+index ca4051ec..9bfe5b69 100644
+--- a/frontend/test/core/backend_url_test.dart
++++ b/frontend/test/core/backend_url_test.dart
+@@ -3,8 +3,36 @@ import 'package:flutter/foundation.dart'
+ import 'package:flutter_test/flutter_test.dart';
+ 
+ import 'package:memo_flutter/core/backend_url.dart';
++import 'package:memo_flutter/core/system_install.dart';
+ 
+ void main() {
++  // Two people at one computer: the second one's Memo has another port, and the
++  // launcher says which.
++  group('a Memo of the system', () {
++    setUp(() {
++      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
++      debugMemoHere = 'http://127.0.0.1:8093';
++    });
++    tearDown(() {
++      debugDefaultTargetPlatformOverride = null;
++      debugMemoHere = null;
++    });
++
++    test('is found where the launcher says', () {
++      expect(configuredBackendUrl(''), 'http://127.0.0.1:8093');
++      expect(normalizeBackendUrl(''), 'http://127.0.0.1:8093');
++    });
++
++    test('is what an address of this computer means, whatever port was saved', () {
++      expect(configuredBackendUrl('http://127.0.0.1:8090'), 'http://127.0.0.1:8093');
++      expect(configuredBackendUrl('localhost'), 'http://127.0.0.1:8093');
++    });
++
++    test('does not replace a home server', () {
++      expect(configuredBackendUrl('192.168.1.106'), 'http://192.168.1.106:8090');
++    });
++  });
++
+   group('normalizeBackendUrl', () {
+     test('bare host with no scheme or port gets both defaults', () {
+       expect(normalizeBackendUrl('127.0.0.1'), 'http://127.0.0.1:8090');
+diff --git a/frontend/test/core/desktop_link_test.dart b/frontend/test/core/desktop_link_test.dart
+new file mode 100644
+index 00000000..5a6e0d5b
+--- /dev/null
++++ b/frontend/test/core/desktop_link_test.dart
+@@ -0,0 +1,55 @@
++import 'package:flutter/services.dart';
++import 'package:flutter_test/flutter_test.dart';
++
++import 'package:memo_flutter/core/desktop_link.dart';
++import 'package:memo_flutter/core/system_install.dart';
++
++void main() {
++  TestWidgetsFlutterBinding.ensureInitialized();
++
++  test('the chat of this start is given once', () {
++    readDesktopArguments(['--other', '--chat=', '--chat=a-1', '--chat=b-2']);
++    expect(takeChatAtStart(), 'a-1');
++    expect(takeChatAtStart(), isEmpty);
++    readDesktopArguments(const []);
++    expect(takeChatAtStart(), isEmpty);
++  });
++
++  group('while the window is open', () {
++    final messenger =
++        TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger;
++    const codec = StandardMethodCodec();
++    Future<void> send(MethodCall call) => messenger.handlePlatformMessage(
++          'memo/desktop',
++          codec.encodeMethodCall(call),
++          (_) {},
++        );
++
++    tearDown(() {
++      onChatFromDesktop(null);
++      debugPartOfSystem = null;
++    });
++
++    test('the desktop opens a chat', () async {
++      debugPartOfSystem = true;
++      final opened = <String>[];
++      onChatFromDesktop((id) async => opened.add(id));
++      await send(const MethodCall('openChat', 'a-1'));
++      await send(const MethodCall('openChat', ''));
++      await send(const MethodCall('openChat', 7));
++      await send(const MethodCall('somethingElse', 'b-2'));
++      expect(opened, ['a-1']);
++      onChatFromDesktop(null);
++      await send(const MethodCall('openChat', 'c-3'));
++      expect(opened, ['a-1']);
++    });
++
++    test('nobody else listens', () async {
++      debugPartOfSystem = false;
++      final opened = <String>[];
++      onChatFromDesktop((id) async => opened.add(id));
++      await send(const MethodCall('openChat', 'a-1'));
++      expect(opened, isEmpty);
++    });
++  });
++}
+diff --git a/frontend/test/widgets/backend_unreachable_view_test.dart b/frontend/test/widgets/backend_unreachable_view_test.dart
+index 33788d92..825bf56f 100644
+--- a/frontend/test/widgets/backend_unreachable_view_test.dart
++++ b/frontend/test/widgets/backend_unreachable_view_test.dart
+@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
+ import 'package:memo_flutter/core/api_client.dart';
+ import 'package:memo_flutter/core/l10n.dart';
+ import 'package:memo_flutter/core/scope_restart.dart';
++import 'package:memo_flutter/core/system_install.dart';
+ import 'package:memo_flutter/providers/auth_gate_provider.dart';
+ import 'package:memo_flutter/providers/chat_provider.dart';
+ import 'package:memo_flutter/providers/settings_provider.dart';
+@@ -108,6 +109,47 @@ void main() {
+       },
+     );
+ 
++    testWidgets('a Memo of the system that stopped can be started from here', (
++      tester,
++    ) async {
++      debugPartOfSystem = true;
++      addTearDown(() => debugPartOfSystem = null);
++      var restarts = 0;
++      Future<void> open(String url) async {
++        await tester.pumpWidget(
++          ProviderScope(
++            key: ValueKey(url),
++            overrides: [
++              prefsProvider.overrideWithValue(await SharedPreferences.getInstance()),
++              apiClientProvider.overrideWithValue(MemoApiClient(baseUrl: url)),
++            ],
++            child: MaterialApp(
++              home: Scaffold(
++                body: BackendUnreachableView(onRestart: () => restarts++),
++              ),
++            ),
++          ),
++        );
++        await tester.pump();
++      }
++
++      SharedPreferences.setMockInitialValues({});
++      for (final language in MemoLocale.values) {
++        L10n.setLocale(language);
++        await open('http://127.0.0.1:8091');
++        expect(find.text(L10n.t('memo_stopped_title')), findsOneWidget);
++        expect(find.textContaining('127.0.0.1'), findsNothing);
++        expect(find.text(L10n.t('backend_unreachable_change_server')), findsNothing);
++        await tester.tap(find.text(L10n.t('backend_unreachable_restart')));
++      }
++      expect(restarts, MemoLocale.values.length);
++
++      // A home server that does not answer is still a matter of its address.
++      await open('http://192.168.1.106:8090');
++      expect(find.textContaining('192.168.1.106:8090'), findsOneWidget);
++      expect(find.text(L10n.t('backend_unreachable_change_server')), findsOneWidget);
++    });
++
+     testWidgets(
+       'desktop address changes reconnect in place without closing the app',
+       (tester) async {
+diff --git a/frontend/test/widgets/setup_wizard_test.dart b/frontend/test/widgets/setup_wizard_test.dart
+index 66793952..e134c9aa 100644
+--- a/frontend/test/widgets/setup_wizard_test.dart
++++ b/frontend/test/widgets/setup_wizard_test.dart
+@@ -8,6 +8,7 @@ import 'package:shared_preferences/shared_preferences.dart';
+ import 'package:memo_flutter/core/api_client.dart';
+ import 'package:memo_flutter/core/l10n.dart';
+ import 'package:memo_flutter/core/local_session_state.dart';
++import 'package:memo_flutter/core/system_install.dart';
+ import 'package:memo_flutter/models/local_model.dart';
+ import 'package:memo_flutter/models/mail.dart';
+ import 'package:memo_flutter/models/twin.dart';
+@@ -249,6 +250,38 @@ void main() {
+     variant: TargetPlatformVariant({TargetPlatform.android}),
+   );
+ 
++  // A system can have set its Memo up before the window opened for the first time.
++  testWidgets('a Memo of the system shows the wizard only when it is not set up', (
++    tester,
++  ) async {
++    debugPartOfSystem = true;
++    addTearDown(() => debugPartOfSystem = null);
++    final done = _Api()..completed = true;
++    SharedPreferences.setMockInitialValues({});
++    final prefs = await SharedPreferences.getInstance();
++    await tester.pumpWidget(
++      ProviderScope(
++        overrides: [
++          prefsProvider.overrideWithValue(prefs),
++          apiClientProvider.overrideWithValue(done),
++          authGateProvider.overrideWith(
++            (ref) => Stream.value(const AuthGateInfo(AuthGateState.ok)),
++          ),
++        ],
++        child: const MaterialApp(home: Scaffold(body: SetupWizardOverlay())),
++      ),
++    );
++    for (var frame = 0; frame < 5; frame++) {
++      expect(find.byKey(const Key('setup_next')), findsNothing, reason: 'frame $frame');
++      await tester.pump(const Duration(milliseconds: 20));
++    }
++    await tester.pumpWidget(const SizedBox.shrink());
++
++    await pumpMobileWizard(tester, api: _Api());
++    expect(find.byKey(const Key('setup_next')), findsOneWidget);
++    await tester.pumpWidget(const SizedBox.shrink());
++  });
++
+   testWidgets(
+     'phone: the wizard waits for a saved server address and for sign-in',
+     (tester) async {
+diff --git a/frontend/third_party/README.md b/frontend/third_party/README.md
+index 768ebb7c..624f3941 100644
+--- a/frontend/third_party/README.md
++++ b/frontend/third_party/README.md
+@@ -96,7 +96,9 @@ the result, not an assertion that those upstream warnings disappeared.
+ ## tray_manager (0.2.4, MIT)
+ 
+ Vendored from the pub.dev 0.2.4 archive; LICENSE and upstream CHANGELOG retained.
+-Dart/Linux/macOS sources are unchanged. Memo patches in the Windows plugin and
++Dart/Linux/macOS sources are unchanged; on Linux `MEMO_WITHOUT_TRAY=1` builds
++`tray_manager_plugin_none.cc` instead of them, for a system without a tray
++library. Memo patches in the Windows plugin and
+ `notification_icon.h`:
+ 
+ - Zero-initialize shell structures, retain one fixed window/icon identity, check
+diff --git a/frontend/third_party/tray_manager/linux/CMakeLists.txt b/frontend/third_party/tray_manager/linux/CMakeLists.txt
+index f6850e08..dc6adf5d 100644
+--- a/frontend/third_party/tray_manager/linux/CMakeLists.txt
++++ b/frontend/third_party/tray_manager/linux/CMakeLists.txt
+@@ -8,8 +8,16 @@ set(PLUGIN_NAME "tray_manager_plugin")
+ 
+ find_package(PkgConfig REQUIRED)
+ 
++# Memo: MEMO_WITHOUT_TRAY=1 builds for a system without a tray library, where
++# Memo offers no tray icon (partOfSystem in lib/core/system_install.dart).
++if("$ENV{MEMO_WITHOUT_TRAY}")
++  set(TRAY_SOURCE "tray_manager_plugin_none.cc")
++else()
++  set(TRAY_SOURCE "tray_manager_plugin.cc")
++endif()
++
+ add_library(${PLUGIN_NAME} SHARED
+-  "tray_manager_plugin.cc"
++  "${TRAY_SOURCE}"
+ )
+ apply_standard_settings(${PLUGIN_NAME})
+ set_target_properties(${PLUGIN_NAME} PROPERTIES
+@@ -20,20 +28,22 @@ target_include_directories(${PLUGIN_NAME} INTERFACE
+ target_link_libraries(${PLUGIN_NAME} PRIVATE flutter)
+ target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::GTK)
+ 
+-pkg_check_modules(APPINDICATOR IMPORTED_TARGET ayatana-appindicator3-0.1)
+-if(APPINDICATOR_FOUND)
+-  target_compile_definitions(${PLUGIN_NAME} PRIVATE HAVE_AYATANA)
+-else()
+-  pkg_check_modules(APPINDICATOR IMPORTED_TARGET appindicator3-0.1)
+-endif()
+-if(APPINDICATOR_FOUND)
+-  target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::APPINDICATOR)
+-else() 
+-  message(
+-    FATAL_ERROR
+-    "\n"
+-    "The `tray_manager` package requires ayatana-appindicator3-0.1 or appindicator3-0.1. See https://github.com/leanflutter/tray_manager#linux-requirements"
+-  )
++if(NOT "$ENV{MEMO_WITHOUT_TRAY}")
++  pkg_check_modules(APPINDICATOR IMPORTED_TARGET ayatana-appindicator3-0.1)
++  if(APPINDICATOR_FOUND)
++    target_compile_definitions(${PLUGIN_NAME} PRIVATE HAVE_AYATANA)
++  else()
++    pkg_check_modules(APPINDICATOR IMPORTED_TARGET appindicator3-0.1)
++  endif()
++  if(APPINDICATOR_FOUND)
++    target_link_libraries(${PLUGIN_NAME} PRIVATE PkgConfig::APPINDICATOR)
++  else()
++    message(
++      FATAL_ERROR
++      "\n"
++      "The `tray_manager` package requires ayatana-appindicator3-0.1 or appindicator3-0.1. See https://github.com/leanflutter/tray_manager#linux-requirements"
++    )
++  endif()
+ endif()
+ 
+ # List of absolute paths to libraries that should be bundled with the plugin
+diff --git a/frontend/third_party/tray_manager/linux/tray_manager_plugin_none.cc b/frontend/third_party/tray_manager/linux/tray_manager_plugin_none.cc
+new file mode 100644
+index 00000000..7e2671af
+--- /dev/null
++++ b/frontend/third_party/tray_manager/linux/tray_manager_plugin_none.cc
+@@ -0,0 +1,8 @@
++// Memo: the plugin of a build without a tray library (MEMO_WITHOUT_TRAY, see
++// CMakeLists.txt). It opens no channel, so a call from Dart ends in a
++// MissingPluginException, which lib/core/tray_controller.dart takes for "there
++// is no tray here".
++
++#include "include/tray_manager/tray_manager_plugin.h"
++
++void tray_manager_plugin_register_with_registrar(FlPluginRegistrar* registrar) {}
+diff --git a/internal/replcli/commands.go b/internal/replcli/commands.go
+index b53ab091..5d084b19 100644
+--- a/internal/replcli/commands.go
++++ b/internal/replcli/commands.go
+@@ -899,12 +899,12 @@ func (s *session) cmdGui() {
+ // window. Exported because `memo --gui` (main.go) needs exactly the same
+ // binary-discovery rules as the REPL's own /gui command, and having two
+ // copies of them is how they drift apart.
+-func LaunchGUI() error {
++func LaunchGUI(args ...string) error {
+ 	guiPath, err := GUIPath()
+ 	if err != nil {
+ 		return err
+ 	}
+-	cmd := exec.Command(guiPath)
++	cmd := exec.Command(guiPath, args...)
+ 	// The Flutter build's lib/ and flutter_assets/ live next to the binary
+ 	// itself, not next to the CLI — run from guiPath's own directory.
+ 	cmd.Dir = filepath.Dir(guiPath)
+diff --git a/main.go b/main.go
+index ba4d0a6e..f0cb73ec 100644
+--- a/main.go
++++ b/main.go
+@@ -60,7 +60,7 @@ var subcommandDispatch = map[string]func([]string) int{
+ 	"status":  portCommand("status", runStatus),
+ 	"kill":    portCommand("kill", runKill),
+ 	"update":  wordCommand(runUpdate),
+-	"gui":     wordCommand(runGUI),
++	"gui":     runGUICommand,
+ 	"docs":    wordCommand(func() int { return runOpenURL("Kılavuz / guide", guideURL) }),
+ 	"doctor":  runDoctorCommand, // is everything there, and what to do if not (cli_doctor.go)
+ 	"setup":   runSetupCommand,  // before the first start, for a system that brings Memo (cli_setup.go)
+@@ -154,7 +154,7 @@ func main() {
+ 	case *doUpdate:
+ 		os.Exit(runUpdate())
+ 	case *doGUI:
+-		os.Exit(runGUI())
++		os.Exit(runGUI(""))
+ 	case *openGitHub:
+ 		os.Exit(runOpenURL("GitHub", githubURL))
+ 	case *openBugReport || *openBugRep:
+diff --git a/main_unix.go b/main_unix.go
+index 8f335a34..719d4066 100644
+--- a/main_unix.go
++++ b/main_unix.go
+@@ -12,6 +12,6 @@ func detachAttr() *syscall.SysProcAttr {
+ }
+ 
+ // execProgram replaces this process with the program at path.
+-func execProgram(path string, env []string) error {
+-	return syscall.Exec(path, []string{path}, env)
++func execProgram(path string, args, env []string) error {
++	return syscall.Exec(path, append([]string{path}, args...), env)
+ }
+diff --git a/main_windows.go b/main_windows.go
+index 74596c1e..c10a112b 100644
+--- a/main_windows.go
++++ b/main_windows.go
+@@ -16,8 +16,8 @@ func detachAttr() *syscall.SysProcAttr {
+ }
+ 
+ // execProgram runs the program at path; Windows cannot replace a process.
+-func execProgram(path string, env []string) error {
+-	cmd := exec.Command(path)
++func execProgram(path string, args, env []string) error {
++	cmd := exec.Command(path, args...)
+ 	cmd.Env, cmd.Stdout, cmd.Stderr = env, os.Stdout, os.Stderr
+ 	return cmd.Run()
+ }

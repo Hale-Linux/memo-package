@@ -1,0 +1,243 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 01:52:58 +0300
+Subject: [PATCH] feat(os): Memo knows that it looks after a Hale computer
+
+In OS mode the agent prompt now says where Memo runs: which tool groups look
+after the computer, that /usr is read-only, where apps and developer tools
+come from, and that changes to the system are approved on the approval screen
+and nowhere else. The block replaces the general rule on narrating, because
+the desktop shows each step by name; the model is asked for the finding
+instead, which the desktop puts next to the step.
+
+- The one "os" tool group becomes two (os, os_apps), so each fits the tool
+  share of an 8k window, and small local models are offered them as well.
+  Until now a model below 10k tokens had no system tools at all.
+- On such a window an agent turn gets these rules instead of the general
+  agent prompt, which takes about 3,300 of its 8,192 tokens.
+
+Nothing changes outside OS mode.
+---
+ internal/agent/compact_tools.go         | 29 ++++++++++++++++++++-----
+ internal/agent/compact_tools_test.go    | 25 +++++++++++++++++++++
+ internal/app/agent_chat_context_test.go | 19 ++++++++++++++++
+ internal/app/chat.go                    | 11 ++++++----
+ internal/app/os_prompt.go               | 29 +++++++++++++++++++++++++
+ 5 files changed, 103 insertions(+), 10 deletions(-)
+ create mode 100644 internal/app/os_prompt.go
+
+diff --git a/internal/agent/compact_tools.go b/internal/agent/compact_tools.go
+index 3a21d620..12a4d71c 100644
+--- a/internal/agent/compact_tools.go
++++ b/internal/agent/compact_tools.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"fmt"
++	"slices"
+ 	"sort"
+ 	"strings"
+ 	"sync"
+@@ -52,13 +53,29 @@ var ExtendedToolGroups = []ToolGroup{
+ 	{"skills", "list, load or install skills", []string{"use_skill", "install_project_skill"}},
+ 	{"system", "working dir, provider config, clone", []string{"change_directory", "configure_provider", "self_clone"}},
+ 	{"browser", "open apps and interactive browser", []string{"open_app", "browser_navigate", "browser_click", "browser_type", "browser_scroll", "browser_screenshot", "browser_get_text", "browser_close"}},
+-	{"os", "system snapshots, services, packages, GPU", []string{"sys_btrfs_snapshot", "sys_systemd_manage", "sys_package_env", "sys_kde_control", "sys_gpu_model_orchestrator", "sys_network_security"}},
+ }
+ 
+-var allToolGroups = append(append([]ToolGroup(nil), ToolGroups...), ExtendedToolGroups...)
++// osToolGroups are the system tools (tools_os.go). Looking after the computer is
++// the reason Memo is there at all when it runs as the assistant of the system, so
++// a small window gets them too: two groups, each of which fits the tool space of
++// an 8k window together with load_tools.
++var osToolGroups = []ToolGroup{
++	{"os", "THIS COMPUTER: services and their logs, open ports, firewall, restore points, graphics card", []string{"sys_systemd_manage", "sys_network_security", "sys_btrfs_snapshot", "sys_gpu_model_orchestrator"}},
++	{"os_apps", "THIS COMPUTER: install or remove apps, system version and update, sound, display, power, look", []string{"sys_package_env", "sys_kde_control"}},
++}
++
++var allToolGroups = slices.Concat(ToolGroups, ExtendedToolGroups, osToolGroups)
++
++// compactGroups are the groups of a small window.
++func compactGroups() []ToolGroup {
++	if OSMode() {
++		return slices.Concat(ToolGroups, osToolGroups)
++	}
++	return ToolGroups
++}
+ 
+ func toolGroupByName(name string) (ToolGroup, bool) {
+-	return groupByNameIn(ToolGroups, name)
++	return groupByNameIn(compactGroups(), name)
+ }
+ 
+ func groupByNameIn(groups []ToolGroup, name string) (ToolGroup, bool) {
+@@ -127,7 +144,7 @@ func (c *CompactTools) groups() []ToolGroup {
+ 	if c.Extended {
+ 		return allToolGroups
+ 	}
+-	return ToolGroups
++	return compactGroups()
+ }
+ 
+ // Loaded returns the loaded group names, sorted.
+@@ -165,7 +182,7 @@ func (c *CompactTools) offers(tool string) bool {
+ 
+ // groupOf names the group a tool belongs to ("" if none).
+ func groupOf(tool string) string {
+-	return groupOfIn(ToolGroups, tool)
++	return groupOfIn(compactGroups(), tool)
+ }
+ 
+ func groupOfIn(groups []ToolGroup, tool string) string {
+@@ -182,7 +199,7 @@ func groupOfIn(groups []ToolGroup, tool string) string {
+ // LoadToolsDefinition is load_tools as the model sees it on a small window.
+ // Static text so the definition itself never changes the prompt.
+ func LoadToolsDefinition() provider.ToolDefinition {
+-	return buildLoadToolsDef(ToolGroups)
++	return buildLoadToolsDef(compactGroups())
+ }
+ 
+ // LoadToolsDefinitionFor builds load_tools advertising only groups from
+diff --git a/internal/agent/compact_tools_test.go b/internal/agent/compact_tools_test.go
+index ac169506..6e816658 100644
+--- a/internal/agent/compact_tools_test.go
++++ b/internal/agent/compact_tools_test.go
+@@ -128,6 +128,31 @@ func TestCompactTools_LoadToolsDefinitionIsSmall(t *testing.T) {
+ 	}
+ }
+ 
++// As the assistant of the system, Memo reaches the system tools on a small window
++// as well: each group fits the tool share of an 8k window (a fifth of it).
++func TestCompactTools_SystemToolsOnASmallWindow(t *testing.T) {
++	if _, ok := toolGroupByName("os"); ok && !OSMode() {
++		t.Error("the system group is offered on an ordinary computer")
++	}
++	t.Setenv("KORTEKS_OS_MODE", "1")
++	all := NewRegistry().ToOpenAITools(nil)
++	seen := map[string]bool{}
++	for _, g := range osToolGroups {
++		c := NewCompactTools(8192/5, nil, nil)
++		if got := c.Load([]byte(`{"groups":["`+g.Name+`"]}`), all, nil); !strings.HasPrefix(got, "Loaded "+g.Name+": ") {
++			t.Errorf("group %s: %s", g.Name, got)
++		}
++		for _, name := range g.Tools {
++			seen[name] = c.offers(name)
++		}
++	}
++	for _, name := range OSToolNames {
++		if !seen[name] {
++			t.Errorf("%s cannot be reached on a small window", name)
++		}
++	}
++}
++
+ func TestCompactTools_BuiltInGroupToolsExist(t *testing.T) {
+ 	reg := NewRegistry()
+ 	for _, g := range ToolGroups {
+diff --git a/internal/app/agent_chat_context_test.go b/internal/app/agent_chat_context_test.go
+index 7d87ce2e..f8cbb227 100644
+--- a/internal/app/agent_chat_context_test.go
++++ b/internal/app/agent_chat_context_test.go
+@@ -5,7 +5,9 @@ import (
+ 	"strings"
+ 	"testing"
+ 
++	"memo/internal/agent"
+ 	"memo/internal/config"
++	"memo/internal/truncate"
+ )
+ 
+ func TestCodeSubModeDirective_DefaultsPerSubMode(t *testing.T) {
+@@ -94,3 +96,20 @@ func TestAgentPrompts_AskTheModelToNarrate(t *testing.T) {
+ 		}
+ 	}
+ }
++
++// As the assistant of the system Memo has to know where it runs, and the desktop
++// announces the tools itself.
++func TestAgentPrompts_OnHale(t *testing.T) {
++	if !agent.OSMode() && strings.Contains(buildAgentSystemPrompt(), "Hale") {
++		t.Error("an ordinary computer is described as Hale")
++	}
++	t.Setenv("KORTEKS_OS_MODE", "1")
++	for name, p := range map[string]string{"agent": buildAgentSystemPrompt(), "code": buildCodeAgentSystemPrompt()} {
++		if strings.Count(p, osPrompt) != 1 || strings.Contains(p, agentPromptNarration) {
++			t.Errorf("%s prompt: the rules of the system must replace the general narration rule", name)
++		}
++	}
++	if n := truncate.EstimateTokens(osPrompt); n > 480 {
++		t.Errorf("the rules of the system cost ~%d tokens, too much for a small window", n)
++	}
++}
+diff --git a/internal/app/chat.go b/internal/app/chat.go
+index 93a0d425..95f7f6f7 100644
+--- a/internal/app/chat.go
++++ b/internal/app/chat.go
+@@ -408,9 +408,12 @@ func (a *App) routeStreamInner(ctx context.Context, messages []api.Message, user
+ 		for i, msg := range messages {
+ 			if msg.Role == "system" {
+ 				if content, ok := msg.Content.(string); ok {
+-					if code {
++					switch {
++					case code:
+ 						messages[i].Content = content + buildCodeAgentSystemPrompt()
+-					} else {
++					case agent.OSMode() && a.compactTurnWindow(ctx) > 0:
++						messages[i].Content = content + "\n\n" + osPrompt
++					default:
+ 						messages[i].Content = content + buildAgentSystemPrompt()
+ 					}
+ 					if onDemand {
+@@ -913,7 +916,7 @@ func agentPromptTasks() string {
+ // buildAgentSystemPrompt returns agent-specific instructions that guide the
+ // model to behave as an efficient coding agent with proper tool usage.
+ func buildAgentSystemPrompt() string {
+-	return agentPromptHead + agentPromptDelegation + agentPromptWork + agentPromptEfficiency + agentPromptNarration + agentPromptToolFormat + agentPromptMemoryCalendar + agentPromptTasks()
++	return agentPromptHead + agentPromptDelegation + agentPromptWork + agentPromptEfficiency + narrationPrompt() + agentPromptToolFormat + agentPromptMemoryCalendar + agentPromptTasks()
+ }
+ 
+ // codeAgentPromptWork replaces agentPromptWork in Code Mode: the same five
+@@ -936,7 +939,7 @@ const codeAgentPromptWork = `### Çalışma Sırası
+ // memory or calendar rules (Code Mode has neither the memory block nor the
+ // calendar tool), code-specific work rules instead.
+ func buildCodeAgentSystemPrompt() string {
+-	return agentPromptHead + agentPromptDelegation + codeAgentPromptWork + agentPromptEfficiency + agentPromptNarration + agentPromptToolFormat + agentPromptTasks()
++	return agentPromptHead + agentPromptDelegation + codeAgentPromptWork + agentPromptEfficiency + narrationPrompt() + agentPromptToolFormat + agentPromptTasks()
+ }
+ 
+ // Normal chat delegation is asynchronous: yielding ends this model turn without
+diff --git a/internal/app/os_prompt.go b/internal/app/os_prompt.go
+new file mode 100644
+index 00000000..5f092f61
+--- /dev/null
++++ b/internal/app/os_prompt.go
+@@ -0,0 +1,29 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import "memo/internal/agent"
++
++// osPrompt is what an agent turn has to know when Memo is the assistant of the
++// operating system (Hale). It takes the place of the general rule on telling the
++// person about progress: the desktop shows every step by name while it runs, and
++// puts the sentence that follows a result next to it as what was found.
++//
++// A small window gets this instead of the general agent prompt: that one is about
++// 3,300 tokens long, half of what such a model can see.
++const osPrompt = `### This computer runs Hale and you are its assistant
++- Services and logs, apps, updates, restore points, sound, display, power and the firewall go through the sys_* tools: load the group "os" or "os_apps" with load_tools. Do not do the same with terminal commands.
++- /usr is read-only; sudo, dnf and rpm install nothing here. Apps come from Flathub (sys_package_env), developer tools go into a workspace (distrobox_create).
++- What changes the system is approved by the person on the approval screen, which opens with Ctrl+Alt+Shift+Esc, never in this chat. There is no way around it; do not look for one.
++- The desktop already shows which tool is running, so do not announce it. After each result write one short sentence that says what you found, in the language of the person, then go on.
++- Look before you change anything, and say plainly what you did and what you could not do.
++
++`
++
++// narrationPrompt is the rule on what to tell the person while working.
++func narrationPrompt() string {
++	if agent.OSMode() {
++		return osPrompt
++	}
++	return agentPromptNarration
++}
