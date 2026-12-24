@@ -1,0 +1,148 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 12:03:34 +0300
+Subject: [PATCH] fix(agent): name every tool in the permission window, in both
+ languages
+
+Fourteen tools showed their internal id, such as change_directory, and the sentence about the new folder was English only.
+---
+ frontend/lib/core/l10n.dart            | 56 ++++++++++++++++++++++++++
+ frontend/lib/utils/tool_names.dart     | 14 +++++++
+ internal/agent/tools/changedir.go      |  4 +-
+ internal/agent/tools/changedir_test.go |  2 +-
+ 4 files changed, 73 insertions(+), 3 deletions(-)
+
+diff --git a/frontend/lib/core/l10n.dart b/frontend/lib/core/l10n.dart
+index f1850392..6c2cef6a 100644
+--- a/frontend/lib/core/l10n.dart
++++ b/frontend/lib/core/l10n.dart
+@@ -3876,6 +3876,34 @@ class L10n {
+         'Değiştirmek ve çalıştırmak için bu hesaba şu izin de gerekir: \${perm}',
+ 
+     // Agent tool display names
++    'tool_change_directory': 'Klasör Değiştir',
++    'tool_change_directory_desc': 'Çalıştığı klasörü değiştirir',
++    'tool_search_content': 'Dosya İçinde Ara',
++    'tool_search_content_desc': 'Dosyaların içinde metin arar',
++    'tool_run_command_readonly': 'Komutla Bak',
++    'tool_run_command_readonly_desc': 'Hiçbir şeyi değiştirmeyen bir komut çalıştırır',
++    'tool_web_search': 'Web\'de Ara',
++    'tool_web_search_desc': 'İnternette arama yapar',
++    'tool_fetch_page': 'Sayfa Oku',
++    'tool_fetch_page_desc': 'Bir web sayfasını okur',
++    'tool_share_file': 'Dosya Paylaş',
++    'tool_share_file_desc': 'Bir dosyayı sohbete ekler',
++    'tool_self_clone': 'Kendini Kopyala',
++    'tool_self_clone_desc': 'Memo\'nun bir kopyasını bir klasöre yazar',
++    'tool_configure_provider': 'Model Ayarla',
++    'tool_configure_provider_desc': 'Yapay zekâ sağlayıcısını ayarlar',
++    'tool_get_calendar_events': 'Takvime Bak',
++    'tool_get_calendar_events_desc': 'Takvimdeki etkinlikleri okur',
++    'tool_remember_fact': 'Aklında Tut',
++    'tool_remember_fact_desc': 'Bir bilgiyi hafızaya yazar',
++    'tool_forget_memory': 'Unut',
++    'tool_forget_memory_desc': 'Bir bilgiyi hafızadan siler',
++    'tool_create_routine': 'Rutin Kur',
++    'tool_create_routine_desc': 'Düzenli tekrarlanan bir iş kurar',
++    'tool_list_routines': 'Rutinlere Bak',
++    'tool_list_routines_desc': 'Kurulu rutinleri okur',
++    'tool_cancel_routine': 'Rutini Kaldır',
++    'tool_cancel_routine_desc': 'Kurulu bir rutini kaldırır',
+     'tool_read_file': 'Dosya Oku',
+     'tool_read_file_desc': 'Dosya içeriğini okur',
+     'tool_write_file': 'Dosya Yaz',
+@@ -7987,6 +8015,34 @@ class L10n {
+         'To change or run it, this account also needs this permission: \${perm}',
+ 
+     // Agent tool display names
++    'tool_change_directory': 'Change Folder',
++    'tool_change_directory_desc': 'Works in another folder',
++    'tool_search_content': 'Search in Files',
++    'tool_search_content_desc': 'Looks for text inside files',
++    'tool_run_command_readonly': 'Look with a Command',
++    'tool_run_command_readonly_desc': 'Runs a command that changes nothing',
++    'tool_web_search': 'Search the Web',
++    'tool_web_search_desc': 'Searches the internet',
++    'tool_fetch_page': 'Read a Page',
++    'tool_fetch_page_desc': 'Reads a web page',
++    'tool_share_file': 'Share a File',
++    'tool_share_file_desc': 'Adds a file to the chat',
++    'tool_self_clone': 'Copy Itself',
++    'tool_self_clone_desc': 'Writes a copy of Memo to a folder',
++    'tool_configure_provider': 'Set Up a Model',
++    'tool_configure_provider_desc': 'Sets up an AI provider',
++    'tool_get_calendar_events': 'Look at the Calendar',
++    'tool_get_calendar_events_desc': 'Reads the events in the calendar',
++    'tool_remember_fact': 'Remember',
++    'tool_remember_fact_desc': 'Writes something to memory',
++    'tool_forget_memory': 'Forget',
++    'tool_forget_memory_desc': 'Removes something from memory',
++    'tool_create_routine': 'Set Up a Routine',
++    'tool_create_routine_desc': 'Sets up a task that repeats',
++    'tool_list_routines': 'Look at Routines',
++    'tool_list_routines_desc': 'Reads the routines there are',
++    'tool_cancel_routine': 'Remove a Routine',
++    'tool_cancel_routine_desc': 'Removes a routine',
+     'tool_read_file': 'Read File',
+     'tool_read_file_desc': 'Reads file contents',
+     'tool_write_file': 'Write File',
+diff --git a/frontend/lib/utils/tool_names.dart b/frontend/lib/utils/tool_names.dart
+index bad90044..fb267b77 100644
+--- a/frontend/lib/utils/tool_names.dart
++++ b/frontend/lib/utils/tool_names.dart
+@@ -43,6 +43,20 @@ class ToolNames {
+     'browser_screenshot': _ToolMeta('tool_browser_screenshot', 'tool_browser_screenshot_desc', Icons.photo_camera_outlined),
+     'browser_get_text': _ToolMeta('tool_browser_get_text', 'tool_browser_get_text_desc', Icons.article_outlined),
+     'browser_close': _ToolMeta('tool_browser_close', 'tool_browser_close_desc', Icons.close),
++    'change_directory': _ToolMeta('tool_change_directory', 'tool_change_directory_desc', Icons.drive_file_move_outline),
++    'search_content': _ToolMeta('tool_search_content', 'tool_search_content_desc', Icons.manage_search),
++    'run_command_readonly': _ToolMeta('tool_run_command_readonly', 'tool_run_command_readonly_desc', Icons.terminal),
++    'web_search': _ToolMeta('tool_web_search', 'tool_web_search_desc', Icons.travel_explore),
++    'fetch_page': _ToolMeta('tool_fetch_page', 'tool_fetch_page_desc', Icons.public),
++    'share_file': _ToolMeta('tool_share_file', 'tool_share_file_desc', Icons.ios_share),
++    'self_clone': _ToolMeta('tool_self_clone', 'tool_self_clone_desc', Icons.copy_all_outlined),
++    'configure_provider': _ToolMeta('tool_configure_provider', 'tool_configure_provider_desc', Icons.tune),
++    'get_calendar_events': _ToolMeta('tool_get_calendar_events', 'tool_get_calendar_events_desc', Icons.calendar_month_outlined),
++    'remember_fact': _ToolMeta('tool_remember_fact', 'tool_remember_fact_desc', Icons.bookmark_add_outlined),
++    'forget_memory': _ToolMeta('tool_forget_memory', 'tool_forget_memory_desc', Icons.bookmark_remove_outlined),
++    'create_routine': _ToolMeta('tool_create_routine', 'tool_create_routine_desc', Icons.event_repeat),
++    'list_routines': _ToolMeta('tool_list_routines', 'tool_list_routines_desc', Icons.event_note),
++    'cancel_routine': _ToolMeta('tool_cancel_routine', 'tool_cancel_routine_desc', Icons.event_busy),
+     'sys_btrfs_snapshot': _ToolMeta('tool_sys_btrfs_snapshot', 'tool_sys_btrfs_snapshot_desc', Icons.restore),
+     'sys_systemd_manage': _ToolMeta('tool_sys_systemd_manage', 'tool_sys_systemd_manage_desc', Icons.miscellaneous_services_outlined),
+     'sys_package_env': _ToolMeta('tool_sys_package_env', 'tool_sys_package_env_desc', Icons.apps),
+diff --git a/internal/agent/tools/changedir.go b/internal/agent/tools/changedir.go
+index db6947ba..d75bc6e9 100644
+--- a/internal/agent/tools/changedir.go
++++ b/internal/agent/tools/changedir.go
+@@ -128,7 +128,7 @@ func ChangeDirectoryPreview(argsJSON json.RawMessage, basePath string) (string,
+ 	}
+ 	target, err := resolveChangeDirectoryTarget(args.Path, basePath)
+ 	if err == nil {
+-		return fmt.Sprintf("Change working directory to: %s", target), nil
++		return fmt.Sprintf(T("Memo artık şu klasörde çalışacak: %s", "Memo will work in this folder from now on: %s"), target), nil
+ 	}
+ 	if args.CreateIfMissing {
+ 		fullPath, pathErr := expandChangeDirectoryPath(args.Path, basePath)
+@@ -138,7 +138,7 @@ func ChangeDirectoryPreview(argsJSON json.RawMessage, basePath string) (string,
+ 		if denyErr := checkNotHardDenylistedRoot(fullPath); denyErr != nil {
+ 			return "", denyErr
+ 		}
+-		return fmt.Sprintf("Create and switch working directory to: %s", fullPath), nil
++		return fmt.Sprintf(T("Klasör oluşturulacak, Memo artık orada çalışacak: %s", "Creates this folder, and Memo works in it from now on: %s"), fullPath), nil
+ 	}
+ 	return "", err
+ }
+diff --git a/internal/agent/tools/changedir_test.go b/internal/agent/tools/changedir_test.go
+index ad38c94e..2ac93d84 100644
+--- a/internal/agent/tools/changedir_test.go
++++ b/internal/agent/tools/changedir_test.go
+@@ -241,7 +241,7 @@ func TestChangeDirectory_CreateIfMissing(t *testing.T) {
+ 	if err != nil {
+ 		t.Fatalf("ChangeDirectoryPreview() error = %v", err)
+ 	}
+-	if !strings.Contains(preview, "Create and switch working directory to:") {
++	if !strings.Contains(preview, "Creates this folder") {
+ 		t.Errorf("unexpected preview %q", preview)
+ 	}
+ 	if _, err := ChangeDirectory(ctx, args, base, nil); err != nil {
