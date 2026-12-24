@@ -6,7 +6,9 @@ Subject: [PATCH] Giving up a sign-in stops the fetching of its program
 Cancelling only closed the question in the window: the program was fetched and
 installed all the same. Now the agent comes off the list, whoever fetches it
 sees that at once, ends the maker's installer with everything it started and
-removes what it had written. What the person had there before stays.
+removes what it had written. What the person had there before stays. It counts
+too when the page is closed before Memo has answered, and it is no word about
+the program of an earlier sign-in that was left to come.
 
 The list has two writers, so both change it under a lock now; one of them wrote
 back an older list before.
@@ -14,24 +16,24 @@ back an older list before.
 Whether a service brings a program of its own along is said by Memo and no
 longer by a line in setup.json, which was easy to lose.
 ---
- .../lib/widgets/subscriptions/sign_in.dart    |   8 +-
+ .../lib/widgets/subscriptions/sign_in.dart    |  11 +-
  internal/app/app.go                           |   1 +
  internal/app/assistants_signin.go             |   3 +-
  internal/app/first_subscription.go            |  11 +-
- internal/app/subs.go                          |   1 +
+ internal/app/subs.go                          |   2 +
  internal/app/subs_claude.go                   |  32 +++--
  internal/app/welcome.go                       |  33 +++++-
  internal/mcpinstall/follow.go                 |  28 +++--
  internal/mcpinstall/proc_unix.go              |  35 ++++++
  internal/mcpinstall/proc_windows.go           |  13 +++
  internal/mcpinstall/wanted.go                 | 110 ++++++++++++++++++
- 11 files changed, 246 insertions(+), 29 deletions(-)
+ 11 files changed, 249 insertions(+), 30 deletions(-)
  create mode 100644 internal/mcpinstall/proc_unix.go
  create mode 100644 internal/mcpinstall/proc_windows.go
  create mode 100644 internal/mcpinstall/wanted.go
 
 diff --git a/frontend/lib/widgets/subscriptions/sign_in.dart b/frontend/lib/widgets/subscriptions/sign_in.dart
-index 265237ee..d66e15c9 100644
+index 265237ee..30b6de37 100644
 --- a/frontend/lib/widgets/subscriptions/sign_in.dart
 +++ b/frontend/lib/widgets/subscriptions/sign_in.dart
 @@ -47,6 +47,7 @@ class SubscriptionSignIn extends ChangeNotifier {
@@ -60,18 +62,21 @@ index 265237ee..d66e15c9 100644
          return;
        }
        preparing = '';
-@@ -136,8 +137,11 @@ class SubscriptionSignIn extends ChangeNotifier {
+@@ -136,9 +137,13 @@ class SubscriptionSignIn extends ChangeNotifier {
    }
  
    Future<void> cancel() async {
 +    final asking = preparing.isEmpty ? null : _asking;
      _reset();
      try {
+-      await cancelLogin();
++      final memo = api(); // whoever shows this may be gone when the question is answered
 +      // A question that is still on its way would have the program fetched again.
 +      await asking?.timeout(const Duration(seconds: 3), onTimeout: () {});
-       await cancelLogin();
++      await (_disposed ? memo.cancelSubscriptionLogin() : cancelLogin());
      } catch (e) {
        debugPrint('sign_in: cancel failed: $e');
+     }
 diff --git a/internal/app/app.go b/internal/app/app.go
 index a26188dd..1bab767c 100644
 --- a/internal/app/app.go
@@ -135,10 +140,18 @@ index 582f5bf0..1cb5ef76 100644
  
  // subscriptionStatus fills in a subscription that is used, or that waits for the
 diff --git a/internal/app/subs.go b/internal/app/subs.go
-index a6760d3b..0243ce68 100644
+index a6760d3b..c45fc650 100644
 --- a/internal/app/subs.go
 +++ b/internal/app/subs.go
-@@ -342,6 +342,7 @@ func (a *App) awaitSubscriptionLogin(provider string) {
+@@ -297,6 +297,7 @@ func (a *App) startSubscriptionLogin(provider string, open bool) (string, error)
+ 	if provider == cliproxy.ProviderClaude && claudeCodeOnly() {
+ 		return a.startClaudeLogin(provider, open)
+ 	}
++	a.signInFetches.Store(nil) // what an earlier one was left with comes, whatever becomes of this one
+ 	m := a.subsManager()
+ 	ctx, cancel := context.WithTimeout(a.lifecycle(), 40*time.Second)
+ 	defer cancel()
+@@ -342,6 +343,7 @@ func (a *App) awaitSubscriptionLogin(provider string) {
  
  // CancelSubscriptionLogin abandons a sign-in in flight.
  func (a *App) CancelSubscriptionLogin() {

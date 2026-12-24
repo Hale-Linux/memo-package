@@ -6,7 +6,9 @@ Subject: [PATCH] Giving up a sign-in stops the fetching of its program
 Cancelling only closed the question in the window: the program was fetched and
 installed all the same. Now the agent comes off the list, whoever fetches it
 sees that at once, ends the maker's installer with everything it started and
-removes what it had written. What the person had there before stays.
+removes what it had written. What the person had there before stays. It counts
+too when the page is closed before Memo has answered, and it is no word about
+the program of an earlier sign-in that was left to come.
 
 The list has two writers, so both change it under a lock now; one of them wrote
 back an older list before.
@@ -15,10 +17,11 @@ Whether a service brings a program of its own along is said by Memo and no
 longer by a line in setup.json, which was easy to lose.
 ---
  .../widgets/subscription_sign_in_test.dart    |  12 ++
- internal/app/claude_models_test.go            |  33 ++++
+ .../test/widgets/system_welcome_test.dart     |  27 +++-
+ internal/app/claude_models_test.go            |  49 ++++++
  internal/app/welcome_test.go                  |  19 +++
  internal/mcpinstall/wanted_test.go            | 151 ++++++++++++++++++
- 4 files changed, 215 insertions(+)
+ 5 files changed, 257 insertions(+), 1 deletion(-)
  create mode 100644 internal/mcpinstall/wanted_test.go
 
 diff --git a/frontend/test/widgets/subscription_sign_in_test.dart b/frontend/test/widgets/subscription_sign_in_test.dart
@@ -44,8 +47,70 @@ index a2b2d6ec..ea2c9cfc 100644
    testWidgets('a page that ends with a code asks for that code', (tester) async {
      final memo = _Memo([{'auth_url': _page}]);
      memo.login = {'provider': 'claude', 'running': true, 'needs_paste': true, 'paste_code': true};
+diff --git a/frontend/test/widgets/system_welcome_test.dart b/frontend/test/widgets/system_welcome_test.dart
+index e1b002da..1ba2fa84 100644
+--- a/frontend/test/widgets/system_welcome_test.dart
++++ b/frontend/test/widgets/system_welcome_test.dart
+@@ -1,3 +1,4 @@
++import 'dart:async';
+ import 'dart:convert';
+ 
+ import 'package:dio/dio.dart';
+@@ -59,6 +60,9 @@ class _Memo implements HttpClientAdapter {
+   Map<String, Object?> login = {};
+   List<String> toInstall = ['claude'];
+   final signIns = <Object?>[];
++  bool fetching = false; // the program of a sign-in
++  Completer<void>? slow; // what the answer to a sign-in waits for
++  int givenUp = 0;
+   int ended = 0;
+ 
+   @override
+@@ -76,13 +80,16 @@ class _Memo implements HttpClientAdapter {
+         out = answer;
+       case '/api/subscriptions':
+         if (data['action'] == 'login') signIns.add(data['provider']);
++        if (data['action'] == 'login') await slow?.future;
++        if (data['action'] == 'cancel_login') givenUp++;
+         out = {
+           'bundled': true,
+           'providers': ['claude', 'codex'],
+           'through_own_program': ['claude'],
+           'to_install': toInstall,
+           'login': login,
+-          if (data['action'] == 'login') 'auth_url': 'https://sign-in.example/x',
++          if (data['action'] == 'login') 'auth_url': fetching ? '' : 'https://sign-in.example/x',
++          if (data['action'] == 'login' && fetching) 'preparing': 'is being fetched',
+         };
+       case '/api/assistants':
+         out = [
+@@ -347,6 +354,24 @@ void main() {
+     expect(find.byKey(const Key('system_welcome')), findsNothing);
+   });
+ 
++  testWidgets('later stops the fetching too, however late Memo answers', (tester) async {
++    debugDefaultTargetPlatformOverride = TargetPlatform.linux;
++    final memo = await pump(tester, {'mode': 'subscription', 'service': 'claude'});
++    memo.fetching = true;
++    await tap(tester, 'own_program_sign_in');
++    expect(find.text(L10n.t('subs_program_coming')), findsOneWidget);
++    memo.slow = Completer<void>();
++    await tester.pump(const Duration(seconds: 5));
++    expect(memo.signIns, hasLength(2), reason: 'it is just asking again');
++    await tester.tap(find.byKey(const Key('welcome_later')));
++    await _settle(tester);
++    expect(find.byKey(const Key('system_welcome')), findsNothing);
++    memo.slow!.complete();
++    await _settle(tester);
++    expect(memo.givenUp, 1);
++    debugDefaultTargetPlatformOverride = null;
++  });
++
+   testWidgets('a chat that the desktop opens is not covered', (tester) async {
+     final memo = await pump(tester, {});
+     container.read(welcomePutOffProvider.notifier).state = true;
 diff --git a/internal/app/claude_models_test.go b/internal/app/claude_models_test.go
-index 02aea675..ad866a0c 100644
+index 02aea675..08b55a51 100644
 --- a/internal/app/claude_models_test.go
 +++ b/internal/app/claude_models_test.go
 @@ -4,6 +4,7 @@ package app
@@ -56,7 +121,7 @@ index 02aea675..ad866a0c 100644
  	"os"
  	"path/filepath"
  	"strings"
-@@ -235,3 +236,35 @@ func TestClaude_DoesNotAnswerBeforeTheYes(t *testing.T) {
+@@ -235,3 +236,51 @@ func TestClaude_DoesNotAnswerBeforeTheYes(t *testing.T) {
  		t.Errorf("after the yes %q answers", a.GetActiveProvider())
  	}
  }
@@ -90,6 +155,22 @@ index 02aea675..ad866a0c 100644
 +	a.CancelSubscriptionLogin()
 +	if len(agentsToFetch(t)) != 2 {
 +		t.Errorf("the list is the business of the one who fetches: %v", agentsToFetch(t))
++	}
++}
++
++// Somebody leaves a sign-in and lets its program come. Giving up another one is no word about it.
++func TestSignIn_GivingUpAnotherOneLetsItCome(t *testing.T) {
++	a, _, _ := assistantHome(t)
++	a.lifecycleCtx = t.Context()
++	onlyClaudeCode(t)
++	var preparing *models.SubscriptionPreparing
++	if _, err := a.StartSubscriptionLoginPage(cliproxy.ProviderClaude); !errors.As(err, &preparing) {
++		t.Fatal(err)
++	}
++	_, _ = a.StartSubscriptionLoginPage(cliproxy.ProviderAntigravity)
++	a.CancelSubscriptionLogin()
++	if got := strings.Join(agentsToFetch(t), " "); got != "claude-code" {
++		t.Errorf("to fetch: %q", got)
 +	}
 +}
 diff --git a/internal/app/welcome_test.go b/internal/app/welcome_test.go
