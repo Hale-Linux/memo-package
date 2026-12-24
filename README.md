@@ -30,8 +30,8 @@ seconds after login, for people who have set Memo up; the image enables it. Whil
 Memo shows reminders and finished routines on the desktop itself. The file `updated-by-system` tells Memo
 that it is a part of the system: it does not update itself and reports nothing about its use.
 
-Not in the image, fetched by Memo when somebody wants it: engine and models for this computer (the engine
-needs `openssl3-libs`), speech, browser control. A model is loaded with the first question, not at login,
+Not in the image: the engine for models on this computer and for speech, see [The engine](#the-engine), the
+models themselves and browser control. A model is loaded with the first question, not at login,
 and let go after a quarter of an hour without one.
 
 `/usr/lib/memo/setup` sets Memo up before its first start, as the person it is for:
@@ -50,7 +50,7 @@ problem `network` the key was saved without having been tried; `too_small` means
 runs on this computer.
 
 * **subscription**: with `state` (below) the person is signed in. Without it the answer is `ok` with
-  `"pending":"sign_in"`, and Memo opens the sign-in page once after the first login.
+  `"pending":"sign_in"`, and Memo opens its welcome once after the first login, which begins with the sign-in.
 * **agents**: no model, no account. Memo runs when an agent needs it and answers no questions itself; that
   is why `status` says `"configured":false,"mode":"agents"`. At least one agent has to be named.
 
@@ -68,7 +68,42 @@ code is 0 after `done`, 1 after `failed`, 2 for a wrong call.
 The folder has to be in memory. After `done` it holds one file, `sign-in.json`, mode 0600. Its content, a
 JSON object, goes into the choice as `state`, and is as secret as a password.
 
-`make install-medium DESTDIR=… PREFIX=/usr` installs only what this needs, for the installation medium.
+`make install-medium DESTDIR=… PREFIX=/usr` installs only what this and `setup engine` need, for the
+installation medium.
+
+### The engine
+
+    /usr/lib/memo/setup engine --data TARGET/var/lib/memo
+
+fetches the engine for models on this computer and for speech (llama.cpp and whisper.cpp) from Memo's own
+server, as root, on the medium or in the installed system. `TARGET` is the root of the installed system and
+the path has to be absolute. It is about 500 MB to download and needs three times as much free space for a
+moment. The signature of the manifest and the checksum of the archive are checked before anything is unpacked.
+The files end up in `components/binaries/linux/cpu` below the folder, readable for everybody; every Memo of
+the computer uses them from `/var/lib/memo`. One JSON object per line:
+
+    {"event":"progress","step":"downloading","percent":40,"done":198000000,"total":496000000}
+    {"event":"progress","step":"unpacking"}
+    {"event":"done","version":"b12359","already":true}        # already: it was there, nothing was fetched
+    {"event":"failed","code":"offline","text":{"tr","en"}}    # or disk_full, unavailable, stopped, failed
+
+The exit code is 0 after `done`, 1 after `failed`, 2 for a wrong call. SIGTERM ends it. What was downloaded
+until then stays, and the next call goes on from there. It says nothing for a while at the start (the manifest)
+and while it unpacks. **A failure is no reason to stop an installation:** a Memo without an engine fetches it by
+itself in the home folder of the person: at once when a model on this computer was chosen, otherwise ten
+minutes after its start, not over a metered connection and not with less than 8 GB free. Its window shows how
+far that is. Do not wait for it when the person is ready to restart either.
+
+The engine needs `libgomp`, `libstdc++`, `openssl3-libs` and `vulkan-loader` in the image.
+
+## The welcome
+
+The first time Memo's window opens it covers itself with a short welcome: how Memo should think, the sign-in or
+the key, what it does alone and what it asks for, a first question. It starts where `setup` ended: with the
+sign-in when that is still to be done, with what Memo may do when everything is there, with the choice after
+`later`. It never comes again after its end or `Later`; the settings of Memo bring it back. The words of the
+choices are those of `setup.json`. `memo gui --page welcome` opens it while it is still to come, `memo gui --page
+subscriptions` the page of the settings. Opening a chat with `memo gui --chat ID` puts it off.
 
 ## A newer Memo without a new image
 
@@ -125,9 +160,12 @@ the job is done (about half a second). To show Memo's window run `memo gui`, for
 
 | Call | |
 |---|---|
-| `GET /api/mascot/activity?stream=1` | server-sent events: the state at once and on every change, `{"state","tool_name","action","since"}`. States: `idle`, `thinking`, `generating`, `tool`, `writing`, `speaking`, `waiting` (for the person), `done`. Without `stream=1` one answer. |
+| `GET /api/mascot/activity?stream=1` | server-sent events: the state at once and on every change, `{"state","tool_name","action","since","chats"}`. States: `idle`, `thinking`, `generating`, `tool`, `writing`, `speaking`, `waiting` (for the person), `done`. `chats` is another number after a chat was deleted or got another name: read the list again. Without `stream=1` one answer. |
 | `POST /api/chats/new` `{"activate":false}` | `{"id"}`: a chat for one question; the window keeps showing what it shows. The title comes from the first message. |
+| `GET /api/chats` | `[{"id","title","updated_at","updated_ms","msg_count"}]`, `updated_ms` in milliseconds since 1970. A chat in which nothing was said is not in it (`?empty=1` lists those too). They go away by themselves. |
+| `GET /api/messages?chat_id=ID` | the messages. A picture is in `image_path`, further ones of the same message in `more_images`; `GET /api/image?path=` answers `{"data":"data:…"}`. |
 | `POST /api/send/stream` `{"message","chat_id"}` | server-sent events, see below. Closing the connection does not stop the work. |
+| `POST /api/send_file/stream` multipart | the same with files: `chat_id`, `message` and **up to 4 parts that are all called `file`**, all of them pictures when there is more than one, 20 MB each. Memo tells `design_palette` where they are, with the number of the picture in `picture`. |
 | `POST /api/chats/stop` `{"chat_id"}` | stops it: `{"stopped"}` |
 | `POST /api/agent/permission` `{"request_id","policy"}` | answers a question Memo asks itself: `allow_once`, `allow_session`, `deny_once` |
 
@@ -154,5 +192,10 @@ event without a step (loading tools) is nothing a person needs to see.
 | `narration` | all of it: the pieces so far were said on the way and are not the answer |
 | `final_response` | the answer in one piece, the same text as the pieces |
 | `file_changes` | the files this turn changed |
+
+The design of the desktop (contract 8) goes through the tool `sys_kde_control` like every other setting. The
+schema is read from `hale-design schema` when it is needed, by the action `design_help`, which Memo answers
+itself. Memo sends `design_reset` without fields only with `confirmed` `yes`, after the person has said yes in a
+message of their own.
 
 `/api/events` belongs to Memo's window: reading it takes the entries away from there.

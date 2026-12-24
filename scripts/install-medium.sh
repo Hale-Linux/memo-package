@@ -1,5 +1,5 @@
 #!/bin/bash
-# install-medium.sh PREFIX   what the installation medium needs to sign in to a subscription.
+# install-medium.sh PREFIX   what the installation medium needs to sign in to a subscription and to fetch the engine.
 set -euo pipefail
 prefix=${1:?install-medium.sh PREFIX}
 [[ $prefix == /* ]] || prefix=$PWD/$prefix
