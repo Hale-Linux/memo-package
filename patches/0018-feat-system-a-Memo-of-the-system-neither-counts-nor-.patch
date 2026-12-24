@@ -1,0 +1,335 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 04:53:16 +0300
+Subject: [PATCH] feat(system): a Memo of the system neither counts nor sends
+ how it is used
+
+The daily summary is off in a build like this one until somebody turns it on,
+but it still made a random id and offered the switch in the first steps and in
+the settings. An operating system that promises to report nothing cannot have
+that in one of its parts: no id, no switch, and `memo telemetry` says so.
+---
+ cli_telemetry.go                              |   4 +
+ .../widgets/settings/tabs/privacy_tab.dart    | 135 +++++++++---------
+ .../lib/widgets/setup/telemetry_toggle.dart   |   5 +-
+ frontend/test/widgets/privacy_tab_test.dart   |  19 +++
+ internal/app/telemetry.go                     |   7 +
+ internal/app/telemetry_test.go                |  20 +++
+ 6 files changed, 125 insertions(+), 65 deletions(-)
+
+diff --git a/cli_telemetry.go b/cli_telemetry.go
+index 1d64e13b..9c4ff194 100644
+--- a/cli_telemetry.go
++++ b/cli_telemetry.go
+@@ -21,6 +21,10 @@ import (
+ // Same shape as `memo agent` / `memo remote`. Nothing is ever sent without an
+ // explicit `on`.
+ func runTelemetryCommand(args []string) int {
++	if bysystem.Installed() {
++		fmt.Println("Sistemle gelen Memo, nasıl kullanıldığını saymaz ve kimseye göndermez / a Memo that came with the system neither counts nor sends how it is used.")
++		return 0
++	}
+ 	if len(args) < 1 {
+ 		printTelemetryUsage()
+ 		return 1
+diff --git a/frontend/lib/widgets/settings/tabs/privacy_tab.dart b/frontend/lib/widgets/settings/tabs/privacy_tab.dart
+index 3cef3b7d..80f1218e 100644
+--- a/frontend/lib/widgets/settings/tabs/privacy_tab.dart
++++ b/frontend/lib/widgets/settings/tabs/privacy_tab.dart
+@@ -3,6 +3,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
+ import '../../../core/friendly_error.dart';
+ import '../../../core/l10n.dart';
++import '../../../core/system_install.dart';
+ import '../../../core/theme.dart';
+ import '../../../providers/telemetry_provider.dart';
+ import '../only_this_computer_switch.dart';
+@@ -43,11 +44,6 @@ class _PrivacyTabState extends ConsumerState<PrivacyTab> {
+   @override
+   Widget build(BuildContext context) {
+     final theme = MemoTheme.of(context);
+-    final answer = ref.watch(telemetryStatusProvider);
+-    final status = answer.valueOrNull;
+-    // Not knowing is not "off": sharing may well be on.
+-    final loading = status == null && answer.isLoading;
+-
+     return ListView(
+       padding: const EdgeInsets.all(32),
+       children: [
+@@ -60,71 +56,82 @@ class _PrivacyTabState extends ConsumerState<PrivacyTab> {
+         ),
+         const SizedBox(height: 24),
+         const OnlyThisComputerSwitch(),
+-        Row(
+-          children: [
+-            Expanded(
+-              child: Column(
+-                crossAxisAlignment: CrossAxisAlignment.start,
+-                children: [
+-                  Text(
+-                    L10n.t('privacy_share_usage_title'),
+-                    style: TextStyle(
+-                      fontWeight: FontWeight.w600,
+-                      color: theme.textMain,
+-                    ),
+-                  ),
+-                  const SizedBox(height: 6),
+-                  Text(
+-                    L10n.t('privacy_share_usage_desc'),
+-                    style: TextStyle(height: 1.5, color: theme.textMuted),
++        // A Memo that the operating system brought has no summary to share.
++        if (!partOfSystem) ..._sharing(theme),
++      ],
++    );
++  }
++
++  List<Widget> _sharing(ThemeColors theme) {
++    final answer = ref.watch(telemetryStatusProvider);
++    final status = answer.valueOrNull;
++    // Not knowing is not "off": sharing may well be on.
++    final loading = status == null && answer.isLoading;
++    return [
++      Row(
++        children: [
++          Expanded(
++            child: Column(
++              crossAxisAlignment: CrossAxisAlignment.start,
++              children: [
++                Text(
++                  L10n.t('privacy_share_usage_title'),
++                  style: TextStyle(
++                    fontWeight: FontWeight.w600,
++                    color: theme.textMain,
+                   ),
+-                ],
+-              ),
+-            ),
+-            const SizedBox(width: 16),
+-            if (loading)
+-              const SizedBox(
+-                width: 22,
+-                height: 22,
+-                child: CircularProgressIndicator(strokeWidth: 2.5),
+-              )
+-            else if (status != null)
+-              Semantics(
+-                label: L10n.t('privacy_share_usage_title'),
+-                child: Switch.adaptive(
+-                  key: const Key('telemetrySharingToggle'),
+-                  value: status.sharing,
+-                  onChanged: _busy || status.envOff ? null : _setSharing,
+                 ),
+-              ),
+-          ],
+-        ),
+-        if (status == null && !loading) ...[
+-          const SizedBox(height: 12),
+-          Text(
+-            L10n.t('privacy_status_unknown'),
+-            style: TextStyle(color: MemoTheme.red),
+-          ),
+-          Align(
+-            alignment: Alignment.centerLeft,
+-            child: TextButton(
+-              onPressed: () => ref.invalidate(telemetryStatusProvider),
+-              child: Text(L10n.t('retry')),
++                const SizedBox(height: 6),
++                Text(
++                  L10n.t('privacy_share_usage_desc'),
++                  style: TextStyle(height: 1.5, color: theme.textMuted),
++                ),
++              ],
+             ),
+           ),
++          const SizedBox(width: 16),
++          if (loading)
++            const SizedBox(
++              width: 22,
++              height: 22,
++              child: CircularProgressIndicator(strokeWidth: 2.5),
++            )
++          else if (status != null)
++            Semantics(
++              label: L10n.t('privacy_share_usage_title'),
++              child: Switch.adaptive(
++                key: const Key('telemetrySharingToggle'),
++                value: status.sharing,
++                onChanged: _busy || status.envOff ? null : _setSharing,
++              ),
++            ),
+         ],
+-        if (status != null && status.envOff) ...[
+-          const SizedBox(height: 12),
+-          Text(
+-            L10n.t('telemetry_env_off'),
+-            style: TextStyle(height: 1.5, color: theme.textMuted),
++      ),
++      if (status == null && !loading) ...[
++        const SizedBox(height: 12),
++        Text(
++          L10n.t('privacy_status_unknown'),
++          style: TextStyle(color: MemoTheme.red),
++        ),
++        Align(
++          alignment: Alignment.centerLeft,
++          child: TextButton(
++            onPressed: () => ref.invalidate(telemetryStatusProvider),
++            child: Text(L10n.t('retry')),
+           ),
+-        ],
+-        if (_error != null) ...[
+-          const SizedBox(height: 12),
+-          Text(_error!, style: TextStyle(color: MemoTheme.red)),
+-        ],
++        ),
+       ],
+-    );
++      if (status != null && status.envOff) ...[
++        const SizedBox(height: 12),
++        Text(
++          L10n.t('telemetry_env_off'),
++          style: TextStyle(height: 1.5, color: theme.textMuted),
++        ),
++      ],
++      if (_error != null) ...[
++        const SizedBox(height: 12),
++        Text(_error!, style: TextStyle(color: MemoTheme.red)),
++      ],
++    ];
+   }
+ }
+diff --git a/frontend/lib/widgets/setup/telemetry_toggle.dart b/frontend/lib/widgets/setup/telemetry_toggle.dart
+index 19162aca..541850ca 100644
+--- a/frontend/lib/widgets/setup/telemetry_toggle.dart
++++ b/frontend/lib/widgets/setup/telemetry_toggle.dart
+@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
+ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ 
+ import '../../core/l10n.dart';
++import '../../core/system_install.dart';
+ import '../../core/theme.dart';
+ import '../../providers/telemetry_provider.dart';
+ import '../telemetry_details.dart';
+@@ -14,12 +15,14 @@ import 'setup_widgets.dart';
+ /// The setup wizard's switch for the anonymous daily summary: on by default in
+ /// an official build, switched off right here or later in Settings › Privacy.
+ /// Hidden while the backend cannot be asked (null status) - a switch that cannot
+-/// save would lie about its state.
++/// save would lie about its state - and in a Memo that the operating system
++/// brought, which has no summary.
+ class SetupTelemetryToggle extends ConsumerWidget {
+   const SetupTelemetryToggle({super.key});
+ 
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
++    if (partOfSystem) return const SizedBox.shrink();
+     final tel = ref.watch(telemetryStatusProvider).valueOrNull;
+     if (tel == null) return const SizedBox.shrink();
+     final c = MemoTheme.of(context);
+diff --git a/frontend/test/widgets/privacy_tab_test.dart b/frontend/test/widgets/privacy_tab_test.dart
+index 0c1d434e..668bfab6 100644
+--- a/frontend/test/widgets/privacy_tab_test.dart
++++ b/frontend/test/widgets/privacy_tab_test.dart
+@@ -9,6 +9,7 @@ import 'package:shared_preferences/shared_preferences.dart';
+ 
+ import 'package:memo_flutter/core/api_client.dart';
+ import 'package:memo_flutter/core/l10n.dart';
++import 'package:memo_flutter/core/system_install.dart';
+ import 'package:memo_flutter/providers/auth_gate_provider.dart';
+ import 'package:memo_flutter/providers/chat_provider.dart';
+ import 'package:memo_flutter/providers/settings_provider.dart';
+@@ -220,6 +221,24 @@ void main() {
+     expect(find.text(L10n.t('privacy_status_unknown')), findsNothing);
+   });
+ 
++  testWidgets('A Memo of the operating system neither asks nor offers to share', (
++    tester,
++  ) async {
++    debugPartOfSystem = true;
++    addTearDown(() => debugPartOfSystem = null);
++    final backend = _FakeTelemetryBackend();
++    await pumpApp(
++      tester,
++      backend,
++      const Column(children: [SetupTelemetryToggle(), Expanded(child: PrivacyTab())]),
++    );
++    expect(find.text(L10n.t('tab_privacy')), findsOneWidget);
++    expect(find.byKey(const Key('telemetrySharingToggle')), findsNothing);
++    expect(find.text(L10n.t('setup_pref_telemetry_title')), findsNothing);
++    expect(find.text(L10n.t('telemetry_env_off')), findsNothing);
++    expect(backend.requests.where((r) => r.contains('/telemetry/')), isEmpty);
++  });
++
+   testWidgets('Privacy tab: a source build starts with the switch off', (
+     tester,
+   ) async {
+diff --git a/internal/app/telemetry.go b/internal/app/telemetry.go
+index fa3131e5..33a32fe5 100644
+--- a/internal/app/telemetry.go
++++ b/internal/app/telemetry.go
+@@ -12,6 +12,7 @@ import (
+ 	"sync"
+ 	"time"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/components"
+ 	"memo/internal/config"
+ 	"memo/internal/llama"
+@@ -120,7 +121,13 @@ func subscriptionVendor(model string) string {
+ 
+ // initTelemetry installs the telemetry manager and starts its background cycle.
+ // It runs after initStats (the usage store) and never blocks startup.
++//
++// A Memo that is a part of the operating system has no summary at all, not even a
++// switch or a random id: such a system does not report how it is used.
+ func (a *App) initTelemetry() {
++	if bysystem.Installed() {
++		return
++	}
+ 	statePath := config.DataPath("telemetry_state.json")
+ 	_, statErr := os.Stat(statePath)
+ 	brandNew := errors.Is(statErr, os.ErrNotExist) && a.GetUsageStats(0).TotalRequests == 0
+diff --git a/internal/app/telemetry_test.go b/internal/app/telemetry_test.go
+index a6af280f..2dcbdb6f 100644
+--- a/internal/app/telemetry_test.go
++++ b/internal/app/telemetry_test.go
+@@ -9,12 +9,14 @@ import (
+ 	"io"
+ 	"net/http"
+ 	"net/http/httptest"
++	"os"
+ 	"path/filepath"
+ 	"strings"
+ 	"sync"
+ 	"testing"
+ 	"time"
+ 
++	"memo/internal/bysystem"
+ 	"memo/internal/config"
+ 	"memo/internal/identity"
+ 	"memo/internal/provider"
+@@ -42,6 +44,24 @@ func newTelemetryApp(t *testing.T) *App {
+ 	return &App{statsStore: st, providerCfgMgr: cfgMgr, cfg: cfg, identity: identity.New("Test", "Memo", "casual", "", false), version: "5.0.0"}
+ }
+ 
++// Nothing about the use of a computer whose system brought Memo is counted, kept
++// or sent, and nobody can switch it on.
++func TestTelemetry_NoneInAMemoOfTheSystem(t *testing.T) {
++	installed := bysystem.Installed
++	t.Cleanup(func() { bysystem.Installed = installed })
++	bysystem.Installed = func() bool { return true }
++	t.Setenv("MEMO_DATA_DIR", t.TempDir())
++
++	a := newTelemetryApp(t)
++	a.initTelemetry()
++	if a.telemetry != nil || a.TelemetryStatus().Enabled || a.SetTelemetryConsent(true) == nil {
++		t.Errorf("the summary can be used: %+v", a.TelemetryStatus())
++	}
++	if _, err := os.Stat(config.DataPath("telemetry_state.json")); !errors.Is(err, os.ErrNotExist) {
++		t.Errorf("a random id was made: %v", err)
++	}
++}
++
+ func TestTelemetrySources_ProviderOfSendsTheTypeNeverThePersonsName(t *testing.T) {
+ 	a := newTelemetryApp(t)
+ 	s := &telemetrySources{a: a}

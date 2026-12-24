@@ -14,7 +14,7 @@ the changes are kept here as patches.
 ## Build
 
     make build                 # fetches Memo and applies the patches; needs Go, a C compiler, GTK 3 and Flutter
-    make check                 # starts the Memo that was built; no root, no network
+    make check                 # starts the Memo that was built; no root, no network, no other Memo running
     make install DESTDIR=/path/to/tree PREFIX=/usr
 
 `make build MEMO_SRC=/path/to/memo` takes a folder with the changes in it instead, `make patches
@@ -24,10 +24,13 @@ an installed tree.
 ## In the image
 
 `/usr/lib/memo` is read-only; everything of a person is in `~/.memo`. `memo.timer` starts `memo.service` 15
-seconds after login, for people who have set Memo up; the image enables it. Memo's own updates are off
-because of the file `updated-by-system`. While its window is closed, Memo shows reminders and finished
-routines on the desktop itself. Not in the image, fetched by Memo when somebody wants it: engine
-and models for this computer (the engine needs `openssl3-libs`), speech, browser control.
+seconds after login, for people who have set Memo up; the image enables it. While its window is closed,
+Memo shows reminders and finished routines on the desktop itself. The file `updated-by-system` tells Memo
+that it is a part of the system: it does not update itself and reports nothing about its use.
+
+Not in the image, fetched by Memo when somebody wants it: engine and models for this computer (the engine
+needs `openssl3-libs`), speech, browser control. A model is loaded with the first question, not at login,
+and let go after a quarter of an hour without one.
 
 `/usr/lib/memo/setup` sets Memo up before its first start, as the person it is for:
 
@@ -36,10 +39,11 @@ and models for this computer (the engine needs `openssl3-libs`), speech, browser
     /usr/lib/memo/setup status                              # is it set up, and how
 
 It reads `{"mode","provider","api_key","model"}`; provider and model are ids from `setup.json`, an empty
-model means the one that suits. It answers with
+model means the one that suits this computer. It answers with
 `{"ok","configured","mode","provider","model","key_checked","problem":{"code","tr","en"}}` and ends with 0
 when it is done, 1 when not (the problem says why), 2 when the input is unusable. With `ok` and the
-problem `network` the key was saved without having been tried.
+problem `network` the key was saved without having been tried; `too_small` means that no model of the list
+runs on this computer.
 
 ## For the desktop: talking to Memo
 

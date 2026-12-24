@@ -27,13 +27,13 @@ size of the package Memo publishes.
  internal/app/app.go                    |   1 +
  internal/app/chosen_model.go           | 158 +++++++++++
  internal/app/engine_install.go         |  29 +-
- internal/app/first_setup.go            | 361 +++++++++++++++++++++++++
- internal/app/first_setup_test.go       | 309 +++++++++++++++++++++
+ internal/app/first_setup.go            | 370 +++++++++++++++++++++++++
+ internal/app/first_setup_test.go       | 320 +++++++++++++++++++++
  internal/app/local_model.go            |   6 +-
  internal/llama/gpu.go                  |   3 +
  internal/webserver/handlers_flutter.go |  51 ++--
  main.go                                |   5 +
- 12 files changed, 1023 insertions(+), 33 deletions(-)
+ 12 files changed, 1043 insertions(+), 33 deletions(-)
  create mode 100644 cli_setup.go
  create mode 100644 cli_setup_test.go
  create mode 100644 internal/app/chosen_model.go
@@ -443,10 +443,10 @@ index f4f09040..001e0872 100644
  		code, text = "engine_update_running", a.t(
 diff --git a/internal/app/first_setup.go b/internal/app/first_setup.go
 new file mode 100644
-index 00000000..21d4ed21
+index 00000000..722e69a7
 --- /dev/null
 +++ b/internal/app/first_setup.go
-@@ -0,0 +1,361 @@
+@@ -0,0 +1,370 @@
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
 +package app
@@ -460,6 +460,7 @@ index 00000000..21d4ed21
 +	"path/filepath"
 +	"slices"
 +	"strings"
++	"sync"
 +
 +	"memo/internal/config"
 +	"memo/internal/llama"
@@ -523,6 +524,9 @@ index 00000000..21d4ed21
 +	File     string `json:"file"`
 +	Bytes    int64  `json:"bytes"`
 +	MemoryMB int    `json:"memory_mb"` // the smallest computer it is meant for
++	// GraphicsMB is the memory of the graphics card that makes it quick enough. On a
++	// computer without one it is there to be chosen, but not chosen by itself.
++	GraphicsMB int `json:"graphics_mb"`
 +}
 +
 +// LoadSetupCatalogue reads the catalogue.
@@ -650,12 +654,17 @@ index 00000000..21d4ed21
 +// is the slice of main memory that the graphics of a processor reserve.
 +const graphicsCardMB = 2048
 +
-+// modelForThisComputer is the largest model that this computer's memory carries, ""
-+// when there is none. A computer that does not tell its memory gets the smallest.
++// modelForThisComputer is the largest model that this computer's memory carries and
++// that answers in good time, "" when there is none. A computer that does not tell
++// its memory gets the smallest.
 +func (c SetupCatalogue) modelForThisComputer() string {
 +	memory := computerMemoryMB()
++	graphics := sync.OnceValue(computerGraphicsMB)
 +	best := SetupModel{}
 +	for _, m := range c.Models {
++		if m.GraphicsMB > 0 && graphics() < m.GraphicsMB {
++			continue
++		}
 +		switch {
 +		case memory <= 0 && (best.ID == "" || m.Bytes < best.Bytes), m.MemoryMB <= memory && m.Bytes > best.Bytes:
 +			best = m
@@ -810,10 +819,10 @@ index 00000000..21d4ed21
 +}
 diff --git a/internal/app/first_setup_test.go b/internal/app/first_setup_test.go
 new file mode 100644
-index 00000000..bd98de8d
+index 00000000..23c69fd5
 --- /dev/null
 +++ b/internal/app/first_setup_test.go
-@@ -0,0 +1,309 @@
+@@ -0,0 +1,320 @@
 +// SPDX-License-Identifier: AGPL-3.0-or-later
 +
 +package app
@@ -844,7 +853,7 @@ index 00000000..bd98de8d
 +    {"id": "openai", "name": "OpenAI", "key_prefixes": ["sk-proj-"], "model": "gpt-4o"}
 +  ],
 +  "models": [
-+    {"id": "large", "repo": "maker/large-GGUF", "file": "large-Q4_K_M.gguf", "bytes": 5000, "memory_mb": 14500},
++    {"id": "large", "repo": "maker/large-GGUF", "file": "large-Q4_K_M.gguf", "bytes": 5000, "memory_mb": 14500, "graphics_mb": 7500},
 +    {"id": "small", "repo": "maker/small-GGUF", "file": "small-Q4_K_M.gguf", "bytes": 1000, "memory_mb": 3500},
 +    {"id": "middle", "repo": "maker/middle-GGUF", "file": "middle-Q4_K_M.gguf", "bytes": 2500, "memory_mb": 7000}
 +  ]
@@ -1023,12 +1032,23 @@ index 00000000..bd98de8d
 +
 +func TestSetUp_LocalModelForThisComputer(t *testing.T) {
 +	c := setupHome(t)
-+	defer func(was func() int) { computerMemoryMB = was }(computerMemoryMB)
-+	for memory, want := range map[int]string{0: "small", 3800: "small", 7700: "middle", 14500: "large", 64000: "large"} {
-+		computerMemoryMB = func() int { return memory }
-+		if res := CheckSetup(context.Background(), c, SetupChoice{Mode: "local"}); !res.OK || res.Model != want {
-+			t.Errorf("%d MB: %+v, want %s", memory, res, want)
++	defer func(memory, graphics func() int) { computerMemoryMB, computerGraphicsMB = memory, graphics }(computerMemoryMB, computerGraphicsMB)
++	for _, test := range []struct {
++		memory, graphics int
++		want             string
++	}{
++		{0, 0, "small"}, {3800, 0, "small"}, {7700, 8188, "middle"}, {14500, 8188, "large"}, {64000, 24564, "large"},
++		{64000, 512, "middle"}, // it would fit, but the processor alone takes minutes
++	} {
++		computerMemoryMB = func() int { return test.memory }
++		computerGraphicsMB = func() int { return test.graphics }
++		if res := CheckSetup(context.Background(), c, SetupChoice{Mode: "local"}); !res.OK || res.Model != test.want {
++			t.Errorf("%d MB, graphics %d MB: %+v, want %s", test.memory, test.graphics, res, test.want)
 +		}
++	}
++	computerGraphicsMB = func() int { return 0 }
++	if res := CheckSetup(context.Background(), c, SetupChoice{Mode: "local", Model: "large"}); !res.OK || res.Model != "large" {
++		t.Errorf("chosen by the person: %+v", res)
 +	}
 +	computerMemoryMB = func() int { return 1900 }
 +	res := SetUp(context.Background(), c, SetupChoice{Mode: "local"})

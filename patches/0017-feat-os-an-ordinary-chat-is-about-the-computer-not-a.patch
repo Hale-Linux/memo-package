@@ -1,0 +1,106 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 04:40:17 +0300
+Subject: [PATCH] feat(os): an ordinary chat is about the computer, not about
+ programming
+
+The rules for an agent turn are written for work in a project folder: the
+order of work on code, child agents, lists of tasks. On Hale every question
+about the computer carried them too, and a small model asked which operating
+system it was on. An ordinary chat now gets the rules of the system, of tool
+calls, of memory and of the calendar; a project folder and a task list keep
+the general ones.
+---
+ internal/app/agent_chat_context_test.go | 27 +++++++++++++++++++++++++
+ internal/app/chat.go                    |  2 ++
+ internal/app/os_prompt.go               | 22 +++++++++++++++++++-
+ 3 files changed, 50 insertions(+), 1 deletion(-)
+
+diff --git a/internal/app/agent_chat_context_test.go b/internal/app/agent_chat_context_test.go
+index f8cbb227..afe5362b 100644
+--- a/internal/app/agent_chat_context_test.go
++++ b/internal/app/agent_chat_context_test.go
+@@ -113,3 +113,30 @@ func TestAgentPrompts_OnHale(t *testing.T) {
+ 		t.Errorf("the rules of the system cost ~%d tokens, too much for a small window", n)
+ 	}
+ }
++
++// An ordinary chat of the system's assistant is about the computer, not about
++// programming; a chat with a project folder keeps the rules for that.
++func TestSendMessage_OnHale_AsksAboutTheComputer(t *testing.T) {
++	t.Setenv("KORTEKS_OS_MODE", "1")
++	const coding = "Kodlama Ajanı"
++	reqs := &capturedRequests{}
++	a := newSendMessageTestApp(t, reqs)
++	if err := a.SetAgentEnabled(true); err != nil {
++		t.Fatal(err)
++	}
++	a.SendMessage("Bluetooth hizmetini yeniden başlat")
++	if !reqs.containsAny("This computer runs Hale") || reqs.containsAny(coding) || !reqs.containsAny("get_calendar_events") {
++		t.Errorf("an ordinary chat got the wrong rules: %s", reqs)
++	}
++	general, own := truncate.EstimateTokens(buildAgentSystemPrompt()), truncate.EstimateTokens(systemAgentPrompt())
++	t.Logf("general rules ~%d tokens, rules of the system ~%d", general, own)
++	if own > general/2 {
++		t.Errorf("the rules of the system cost ~%d tokens, the general ones ~%d", own, general)
++	}
++
++	a.sessions.NewAgentChat(t.TempDir())
++	a.SendMessage("Testleri çalıştır")
++	if !reqs.containsAny(coding) {
++		t.Error("a chat with a project folder lost the rules for work on code")
++	}
++}
+diff --git a/internal/app/chat.go b/internal/app/chat.go
+index 622a168b..dbc5e902 100644
+--- a/internal/app/chat.go
++++ b/internal/app/chat.go
+@@ -413,6 +413,8 @@ func (a *App) routeStreamInner(ctx context.Context, messages []api.Message, user
+ 						messages[i].Content = content + buildCodeAgentSystemPrompt()
+ 					case agent.OSMode() && a.compactTurnWindow(ctx) > 0:
+ 						messages[i].Content = content + "\n\n" + osPrompt
++					case a.aboutTheComputer(ctx, sessionID):
++						messages[i].Content = content + systemAgentPrompt()
+ 					default:
+ 						messages[i].Content = content + buildAgentSystemPrompt()
+ 					}
+diff --git a/internal/app/os_prompt.go b/internal/app/os_prompt.go
+index a2c532fe..fbd43a04 100644
+--- a/internal/app/os_prompt.go
++++ b/internal/app/os_prompt.go
+@@ -2,7 +2,11 @@
+ 
+ package app
+ 
+-import "memo/internal/agent"
++import (
++	"context"
++
++	"memo/internal/agent"
++)
+ 
+ // osPrompt is what an agent turn has to know when Memo is the assistant of the
+ // operating system (Hale). It takes the place of the general rule on telling the
+@@ -20,6 +24,22 @@ const osPrompt = `### This computer runs Hale and you are its assistant
+ 
+ `
+ 
++// systemAgentPrompt guides a turn in an ordinary chat of the system's assistant. The
++// general agent prompt is about programming in a project folder: the order of work
++// on code, child agents, files with tasks. Before a question about the computer that
++// is twice as much to read, for every request, and it took small models off the
++// subject. The rules of the system come last, where such models heed them most.
++func systemAgentPrompt() string {
++	return "\n\n" + agentPromptToolFormat + agentPromptMemoryCalendar + osPrompt
++}
++
++// aboutTheComputer reports whether a turn belongs to an ordinary chat of the system's
++// assistant: no project folder and no step of a task list, which are work on files.
++func (a *App) aboutTheComputer(ctx context.Context, chatID string) bool {
++	sm := a.getSessionManager()
++	return agent.OSMode() && sm != nil && sm.GetProjectPath(chatID) == "" && taskRunConfigFromCtx(ctx) == nil
++}
++
+ // narrationPrompt is the rule on what to tell the person while working.
+ func narrationPrompt() string {
+ 	if agent.OSMode() {

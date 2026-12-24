@@ -29,14 +29,14 @@ only guess what an unfinished answer means.
  internal/agent/pipeline.go             |   5 +-
  internal/agent/tools.go                |  17 +-
  internal/agent/tools_os.go             | 281 ++++++++++++++++++-------
- internal/agent/tools_os_test.go        | 208 ++++++++++++++----
+ internal/agent/tools_os_test.go        | 211 +++++++++++++++----
  internal/app/llm.go                    |   2 +
  internal/app/mcp.go                    |   2 +-
- internal/osbridge/client.go            |  62 ++++--
+ internal/osbridge/client.go            |  64 ++++--
  internal/osbridge/client_test.go       |  19 +-
  internal/webserver/handlers_os.go      |   9 +-
  internal/webserver/handlers_os_test.go |   5 +-
- 12 files changed, 466 insertions(+), 151 deletions(-)
+ 12 files changed, 471 insertions(+), 151 deletions(-)
 
 diff --git a/internal/agent/execute_tool_call.go b/internal/agent/execute_tool_call.go
 index 09637192..e2dc6ff2 100644
@@ -140,7 +140,7 @@ index 02cfdbb3..27df01c3 100644
  	}
  	return r
 diff --git a/internal/agent/tools_os.go b/internal/agent/tools_os.go
-index 3a454485..17e5441c 100644
+index 3a454485..c8337bf6 100644
 --- a/internal/agent/tools_os.go
 +++ b/internal/agent/tools_os.go
 @@ -3,93 +3,230 @@ package agent
@@ -174,23 +174,23 @@ index 3a454485..17e5441c 100644
 +var osToolSpecs = map[string]struct{ description, parameters string }{
 +	"sys_systemd_manage": {
 +		"Background services of this computer. status and logs only read. start, stop, restart, enable and disable change the system and need the person's approval." + osApprovalHint,
-+		`{"type":"object","properties":{"action":{"type":"string","enum":["status","logs","start","stop","restart","enable","disable"]},"unit":{"type":"string","description":"for example NetworkManager.service"},"lines":{"type":"integer","description":"logs: how many of the latest lines"}},"required":["action","unit"]}`,
++		`{"type":"object","properties":{"action":{"type":"string","enum":["status","logs","start","stop","restart","enable","disable"]},"unit":{"type":"string","description":"a service, socket, timer or path, for example NetworkManager.service"},"lines":{"type":"integer","description":"logs: how many of the latest lines"}},"required":["action","unit"]}`,
 +	},
 +	"sys_package_env": {
 +		"Apps, developer environments and the version of the system. flatpak_install and flatpak_remove take app_id. distrobox_create (name, template) and distrobox_exec (name, command) are for developer tools. bootc_status shows the system version, bootc_upgrade fetches the next one, bootc_rollback goes back to the previous one. Nothing can be installed with dnf or rpm here." + osApprovalHint,
 +		`{"type":"object","properties":{"action":{"type":"string","enum":["flatpak_install","flatpak_remove","distrobox_create","distrobox_exec","bootc_status","bootc_upgrade","bootc_rollback"]},"app_id":{"type":"string","description":"Flathub id, for example org.mozilla.firefox"},"name":{"type":"string"},"template":{"type":"string","enum":["go","rust","python-ai","node","flutter"]},"command":{"type":"string"}},"required":["action"]}`,
 +	},
 +	"sys_btrfs_snapshot": {
-+		"Restore points of this computer: create one, list them, see what changed between two (diff: base_id, target_id), go back to one (rollback: snapshot_id)." + osApprovalHint,
-+		`{"type":"object","properties":{"action":{"type":"string","enum":["create","list","diff","rollback"]},"label":{"type":"string","description":"create: a short name"},"snapshot_id":{"type":"string"},"base_id":{"type":"string"},"target_id":{"type":"string"},"target_subvol":{"type":"string"}},"required":["action"]}`,
++		"Restore points of the person's home folder, that is their files and the settings of their apps: create one, list them, see what changed since one (diff: base_id) or between two (and target_id), go back to one with the next restart (rollback: snapshot_id). The system itself goes back with bootc_rollback of sys_package_env." + osApprovalHint,
++		`{"type":"object","properties":{"action":{"type":"string","enum":["create","list","diff","rollback"]},"label":{"type":"string","description":"create: a short name"},"snapshot_id":{"type":"string"},"base_id":{"type":"string"},"target_id":{"type":"string"}},"required":["action"]}`,
 +	},
 +	"sys_kde_control": {
-+		"Desktop settings, applied at once: display_set (output, mode such as 1920x1080@60, scale, hdr, vrr), audio_route (node_id), power_profile (profile), theme_apply (scheme), kwin_tile (layout).",
-+		`{"type":"object","properties":{"action":{"type":"string","enum":["display_set","audio_route","power_profile","theme_apply","kwin_tile"]},"output":{"type":"string"},"mode":{"type":"string"},"hdr":{"type":"string","enum":["true","false"]},"vrr":{"type":"string"},"scale":{"type":"string"},"node_id":{"type":"string"},"profile":{"type":"string","enum":["power-saver","balanced","performance"]},"scheme":{"type":"string"},"layout":{"type":"string"}},"required":["action"]}`,
++		"Desktop settings, applied at once: display_set (output, mode, scale, hdr, vrr), audio_route (node_id), power_profile (profile), theme_apply (scheme), kwin_tile (layout: the window in front, or all of them with columns and grid).",
++		`{"type":"object","properties":{"action":{"type":"string","enum":["display_set","audio_route","power_profile","theme_apply","kwin_tile"]},"output":{"type":"string","description":"a display, for example DP-1"},"mode":{"type":"string","description":"for example 2560x1440@144"},"hdr":{"type":"string","enum":["true","false"]},"vrr":{"type":"string","enum":["never","always","automatic"]},"scale":{"type":"string","description":"0.5 to 4"},"node_id":{"type":"string","description":"a sound device or a part of its name; leave it out to see the list"},"profile":{"type":"string","enum":["power-saver","balanced","performance"]},"scheme":{"type":"string","description":"night, day, auto or the name of a colour scheme"},"layout":{"type":"string","enum":["left","right","top","bottom","top-left","top-right","bottom-left","bottom-right","maximize","center","columns","grid"]}},"required":["action"]}`,
 +	},
 +	"sys_network_security": {
-+		"audit lists what is reachable from the network and only reads. firewall_add_port opens a port and needs the person's approval. sandbox_run runs a command that cannot touch the person's files (work_dir, command, allow_net)." + osApprovalHint,
-+		`{"type":"object","properties":{"action":{"type":"string","enum":["audit","firewall_add_port","sandbox_run"]},"port":{"type":"string","description":"for example 8080/tcp"},"work_dir":{"type":"string"},"command":{"type":"string"},"allow_net":{"type":"string","enum":["true","false"]}},"required":["action"]}`,
++		"audit lists what is reachable from the network and only reads. firewall_add_port opens a port and needs the person's approval. sandbox_run runs a command that cannot touch the person's files, except those in work_dir (command, work_dir, allow_net)." + osApprovalHint,
++		`{"type":"object","properties":{"action":{"type":"string","enum":["audit","firewall_add_port","sandbox_run"]},"port":{"type":"string","description":"for example 8080/tcp or 6881-6889/udp"},"work_dir":{"type":"string"},"command":{"type":"string"},"allow_net":{"type":"string","enum":["true","false"]}},"required":["action"]}`,
 +	},
 +	"sys_gpu_model_orchestrator": {
 +		"Reads the graphics card, its memory and how much of it is in use. Changes nothing.",
@@ -447,10 +447,10 @@ index 3a454485..17e5441c 100644
  		return true
  	}
 diff --git a/internal/agent/tools_os_test.go b/internal/agent/tools_os_test.go
-index 2e92c431..c91f0642 100644
+index 2e92c431..8c311789 100644
 --- a/internal/agent/tools_os_test.go
 +++ b/internal/agent/tools_os_test.go
-@@ -7,63 +7,193 @@ import (
+@@ -7,63 +7,196 @@ import (
  	"net/http"
  	"path/filepath"
  	"strings"
@@ -563,13 +563,7 @@ index 2e92c431..c91f0642 100644
 +		t.Error("system tools are offered on an ordinary computer")
 +	}
 +}
- 
--	out, err := reg.Execute(
--		context.Background(),
--		"sys_systemd_manage",
--		json.RawMessage(`{"action":"restart","unit":"pipewire.service"}`),
--		t.TempDir(),
--		nil,
++
 +// What the service receives: no claim of approval, text values, the action not
 +// repeated inside args, and the person's own words.
 +func TestOSTools_Request(t *testing.T) {
@@ -585,7 +579,13 @@ index 2e92c431..c91f0642 100644
 +		len(args) != 2 || args["lines"] != "50" || args["unit"] != "NetworkManager.service" {
 +		t.Errorf("request = %v", got)
 +	}
-+
+ 
+-	out, err := reg.Execute(
+-		context.Background(),
+-		"sys_systemd_manage",
+-		json.RawMessage(`{"action":"restart","unit":"pipewire.service"}`),
+-		t.TempDir(),
+-		nil,
 +	long := WithAskedFor(context.Background(), strings.Repeat("ğ", 1000))
 +	callOSTool(t, reg, long, "sys_gpu_model_orchestrator", `{"action":"gpu_telemetry"}`)
 +	if r, _ := f.got[1]["reason"].(string); len([]rune(r)) != maxAskedFor || !strings.HasSuffix(r, "ğ…") {
@@ -599,7 +599,7 @@ index 2e92c431..c91f0642 100644
 +	reg, f := osRegistry(t,
 +		osbridge.ActionResult{Status: osbridge.StatusPendingApproval, Ring: 1, SnapshotID: "01J"},
 +		osbridge.ActionResult{Status: osbridge.StatusRunning},
-+		osbridge.ActionResult{Status: osbridge.StatusDenied, Reason: "refused"},
++		osbridge.ActionResult{Status: osbridge.StatusDenied, Reason: "refused", Text: map[string]string{"tr": "Buna izin verilmedi.", "en": "This was not allowed."}},
 +		osbridge.ActionResult{Status: osbridge.StatusFailed},
 +		osbridge.ActionResult{Status: "something new"},
  	)
@@ -620,6 +620,9 @@ index 2e92c431..c91f0642 100644
 +	denied := callOSTool(t, reg, later, "sys_systemd_manage", restart)
 +	if next, _ := denied["next"].(string); !strings.Contains(next, "do not look for another way") || denied["reason"] != "refused" {
 +		t.Errorf("denied = %v", denied)
++	}
++	if said, _ := denied["text"].(map[string]any); said["tr"] != "Buna izin verilmedi." || pending["text"] != nil {
++		t.Errorf("the words for the person: %v, %v", denied["text"], pending["text"])
 +	}
 +	for i := 1; i < 3; i++ {
 +		a, _ := json.Marshal(f.got[0])
@@ -710,7 +713,7 @@ index bda65ee5..9fc5f918 100644
  	}
  	b.a.noteFeature("mcp_server")
 diff --git a/internal/osbridge/client.go b/internal/osbridge/client.go
-index 2fee2821..4360add5 100644
+index 2fee2821..54b86641 100644
 --- a/internal/osbridge/client.go
 +++ b/internal/osbridge/client.go
 @@ -4,6 +4,7 @@ import (
@@ -765,8 +768,12 @@ index 2fee2821..4360add5 100644
  type ActionResult struct {
  	Status        string `json:"status"`
  	Ring          int    `json:"ring"`
-@@ -33,7 +55,7 @@ type ActionResult struct {
+@@ -31,9 +53,11 @@ type ActionResult struct {
+ 	Output        string `json:"output,omitempty"`
+ 	Reason        string `json:"reason,omitempty"`
  	UndoAvailable bool   `json:"undo_available"`
++	// Text says it in words for the person, by language ("tr", "en").
++	Text map[string]string `json:"text,omitempty"`
  }
  
 -// Client communicates with the Ring-1 memo-sysd root daemon over Unix Domain Socket.
@@ -774,7 +781,7 @@ index 2fee2821..4360add5 100644
  type Client struct {
  	SocketPath string
  	HTTP       *http.Client
-@@ -51,6 +73,7 @@ func NewClient(socketPath string) *Client {
+@@ -51,6 +75,7 @@ func NewClient(socketPath string) *Client {
  	return &Client{
  		SocketPath: socketPath,
  		HTTP: &http.Client{
@@ -782,7 +789,7 @@ index 2fee2821..4360add5 100644
  			Timeout: 60 * time.Second,
  			Transport: &http.Transport{
  				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-@@ -61,7 +84,7 @@ func NewClient(socketPath string) *Client {
+@@ -61,7 +86,7 @@ func NewClient(socketPath string) *Client {
  	}
  }
  
@@ -791,7 +798,7 @@ index 2fee2821..4360add5 100644
  func (c *Client) Execute(ctx context.Context, req ActionRequest) (*ActionResult, error) {
  	raw, err := json.Marshal(req)
  	if err != nil {
-@@ -74,22 +97,22 @@ func (c *Client) Execute(ctx context.Context, req ActionRequest) (*ActionResult,
+@@ -74,22 +99,22 @@ func (c *Client) Execute(ctx context.Context, req ActionRequest) (*ActionResult,
  	httpReq.Header.Set("Content-Type", "application/json")
  	resp, err := c.HTTP.Do(httpReq)
  	if err != nil {
@@ -819,7 +826,7 @@ index 2fee2821..4360add5 100644
  func (c *Client) Health(ctx context.Context) (string, error) {
  	httpReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://unix/v1/health", nil)
  	if err != nil {
-@@ -100,14 +123,14 @@ func (c *Client) Health(ctx context.Context) (string, error) {
+@@ -100,14 +125,14 @@ func (c *Client) Health(ctx context.Context) (string, error) {
  		return "", err
  	}
  	defer resp.Body.Close()
@@ -837,7 +844,7 @@ index 2fee2821..4360add5 100644
  func (c *Client) Rollback(ctx context.Context, snapshotID string) (string, error) {
  	raw, _ := json.Marshal(map[string]string{"snapshot_id": snapshotID})
  	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/rollback", bytes.NewReader(raw))
-@@ -120,14 +143,15 @@ func (c *Client) Rollback(ctx context.Context, snapshotID string) (string, error
+@@ -120,14 +145,15 @@ func (c *Client) Rollback(ctx context.Context, snapshotID string) (string, error
  		return "", err
  	}
  	defer resp.Body.Close()
@@ -856,7 +863,7 @@ index 2fee2821..4360add5 100644
  func (c *Client) SetMode(ctx context.Context, mode string) (string, error) {
  	raw, _ := json.Marshal(map[string]string{"mode": mode})
  	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/v1/mode", bytes.NewReader(raw))
-@@ -140,9 +164,9 @@ func (c *Client) SetMode(ctx context.Context, mode string) (string, error) {
+@@ -140,9 +166,9 @@ func (c *Client) SetMode(ctx context.Context, mode string) (string, error) {
  		return "", err
  	}
  	defer resp.Body.Close()
