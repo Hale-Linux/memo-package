@@ -258,3 +258,7 @@ assistants get the same text. After a put Memo asks `design_widget_show` for up 
 (`state`, `error`) to the answer, and `next` allows two repairs and then has the widget taken back.
 
 `/api/events` belongs to Memo's window: reading it takes the entries away from there.
+
+## Licence
+
+AGPL-3.0-or-later, see `LICENSE`.
