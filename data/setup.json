@@ -133,7 +133,7 @@
   ],
   "models": [
     {
-      "id": "qwen35-4b",
+      "id": "Qwen-3.5-4B",
       "name": "Qwen 3.5 4B",
       "repo": "ggml-org/Qwen3.5-4B-GGUF",
       "file": "Qwen3.5-4B-Q4_K_M.gguf",
@@ -146,7 +146,7 @@
       }
     },
     {
-      "id": "qwen35-9b",
+      "id": "Qwen-3.5-9B",
       "name": "Qwen 3.5 9B",
       "repo": "unsloth/Qwen3.5-9B-GGUF",
       "file": "Qwen3.5-9B-Q4_K_M.gguf",
@@ -160,7 +160,7 @@
       }
     },
     {
-      "id": "gemma4-12b",
+      "id": "Gemma-4-12B",
       "name": "Gemma 4 12B",
       "repo": "ggml-org/gemma-4-12B-it-GGUF",
       "file": "gemma-4-12B-it-Q4_0.gguf",

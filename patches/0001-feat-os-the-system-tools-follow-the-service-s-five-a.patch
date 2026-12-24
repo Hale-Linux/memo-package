@@ -140,7 +140,7 @@ index 02cfdbb3..27df01c3 100644
  	}
  	return r
 diff --git a/internal/agent/tools_os.go b/internal/agent/tools_os.go
-index 3a454485..c8337bf6 100644
+index 3a454485..7944d9ed 100644
 --- a/internal/agent/tools_os.go
 +++ b/internal/agent/tools_os.go
 @@ -3,93 +3,230 @@ package agent
@@ -177,8 +177,8 @@ index 3a454485..c8337bf6 100644
 +		`{"type":"object","properties":{"action":{"type":"string","enum":["status","logs","start","stop","restart","enable","disable"]},"unit":{"type":"string","description":"a service, socket, timer or path, for example NetworkManager.service"},"lines":{"type":"integer","description":"logs: how many of the latest lines"}},"required":["action","unit"]}`,
 +	},
 +	"sys_package_env": {
-+		"Apps, developer environments and the version of the system. flatpak_install and flatpak_remove take app_id. distrobox_create (name, template) and distrobox_exec (name, command) are for developer tools. bootc_status shows the system version, bootc_upgrade fetches the next one, bootc_rollback goes back to the previous one. Nothing can be installed with dnf or rpm here." + osApprovalHint,
-+		`{"type":"object","properties":{"action":{"type":"string","enum":["flatpak_install","flatpak_remove","distrobox_create","distrobox_exec","bootc_status","bootc_upgrade","bootc_rollback"]},"app_id":{"type":"string","description":"Flathub id, for example org.mozilla.firefox"},"name":{"type":"string"},"template":{"type":"string","enum":["go","rust","python-ai","node","flutter"]},"command":{"type":"string"}},"required":["action"]}`,
++		"Apps, developer environments and the version of the system. flatpak_install and flatpak_remove take app_id. distrobox_create (name, template) and distrobox_exec (name, command) are for developer tools. bootc_status shows the system version, bootc_check looks for a newer one, bootc_upgrade fetches it for the next restart, bootc_rollback goes back to the previous one. Nothing can be installed with dnf or rpm here." + osApprovalHint,
++		`{"type":"object","properties":{"action":{"type":"string","enum":["flatpak_install","flatpak_remove","distrobox_create","distrobox_exec","bootc_status","bootc_check","bootc_upgrade","bootc_rollback"]},"app_id":{"type":"string","description":"Flathub id, for example org.mozilla.firefox"},"name":{"type":"string"},"template":{"type":"string","enum":["go","rust","python-ai","node","flutter"]},"command":{"type":"string"}},"required":["action"]}`,
 +	},
 +	"sys_btrfs_snapshot": {
 +		"Restore points of the person's home folder, that is their files and the settings of their apps: create one, list them, see what changed since one (diff: base_id) or between two (and target_id), go back to one with the next restart (rollback: snapshot_id). The system itself goes back with bootc_rollback of sys_package_env." + osApprovalHint,

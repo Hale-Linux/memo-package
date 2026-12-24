@@ -38,8 +38,9 @@ and let go after a quarter of an hour without one.
     /usr/lib/memo/setup check  < choice.json                # tries the same and saves nothing
     /usr/lib/memo/setup status                              # is it set up, and how
 
-It reads `{"mode","provider","api_key","model"}`; provider and model are ids from `setup.json`, an empty
-model means the one that suits this computer. It answers with
+It reads `{"mode","provider","api_key","model"}`; provider and model are ids from `setup.json`. An empty
+model means the largest one that suits this computer: `memory_mb` is what it needs to run at all,
+`graphics_mb` the graphics card that makes it quick enough. It answers with
 `{"ok","configured","mode","provider","model","key_checked","problem":{"code","tr","en"}}` and ends with 0
 when it is done, 1 when not (the problem says why), 2 when the input is unusable. With `ok` and the
 problem `network` the key was saved without having been tried; `too_small` means that no model of the list
