@@ -51,6 +51,8 @@ runs on this computer.
 
 * **subscription**: with `state` (below) the person is signed in. Without it the answer is `ok` with
   `"pending":"sign_in"`, and Memo opens its welcome once after the first login, which begins with the sign-in.
+  A service with an `agent` works through its maker's own program. The choice alone does not fetch it: the
+  welcome says so first, and its button brings it.
 * **agents**: no model, no account. Memo runs when an agent needs it and answers no questions itself; that
   is why `status` says `"configured":false,"mode":"agents"`. At least one agent has to be named.
 
@@ -173,6 +175,16 @@ sent. Signing in to Claude is no such choice. Choosing the Claude subscription i
 then called `Memo (Claude)` in the list of assistants, and its chats say `claude-code`. A subscription that ends
 or is signed out of is not replaced by one of another company, for pictures neither. A chat with Claude or
 Codex gets its title from its first words, and these assistants have no tool that asks another model.
+
+Under subscription ChatGPT stands first and is the one that is chosen beforehand: it works inside Memo. Claude
+works only through Claude Code. That program is installed, and its sign-in opened, after the person has chosen
+Claude and pressed the button that names it; where it is there already it can be chosen, and answers nothing by
+itself. The same page leads to a key for Claude, for which nothing is installed. To take Claude out of the
+welcome, remove its entry from `services` in `setup.json`. An account for Claude that somebody signed in to by
+hand in CLIProxyAPI is neither read nor used, and the page of the subscriptions says so.
+
+The models of Claude in the model selector and in `/model` are those that the installed Claude Code names. A
+choice holds for the chat and for the next ones with Claude.
 
 Several companies can see a message only through a setting that says so: Auto Route, Orchestra, a task list
 with `provider: automatic`, a model for pictures, for decisions or for speech.

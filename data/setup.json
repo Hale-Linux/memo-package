@@ -92,8 +92,8 @@
       "name": "Claude",
       "agent": "claude-code",
       "text": {
-        "tr": "Anthropic, aboneliğin yalnızca kendi programlarında kullanılmasına izin verir. Bu yüzden ilk girişten sonra Claude Code iner ve hesabına onun içinden girersin; Memo onunla çalışır.",
-        "en": "Anthropic allows the subscription in its own programs only. So Claude Code is downloaded after the first login and you sign in inside it; Memo works through it."
+        "tr": "Anthropic'in kendi programı Claude Code üzerinden çalışır. Memo onu sana sormadan kurmaz; sen yine Memo ile konuşursun.",
+        "en": "Works through Claude Code, Anthropic's own program. Memo does not install it without asking you, and you still talk to Memo."
       }
     }
   ],

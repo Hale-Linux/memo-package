@@ -1,0 +1,2859 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 18:15:45 +0300
+Subject: [PATCH] Claude only after a yes that names Claude Code, and its
+ models by name
+
+Choosing the Claude subscription fetched Anthropic's program and opened its
+sign-in without saying so. Now ChatGPT, which works inside Memo, stands first
+and is the one chosen beforehand; Claude says what it installs, and nothing is
+fetched, signed in to or answering before the button that names the program.
+A key for Claude is offered on the same page and installs nothing.
+
+The model selector had one entry for Claude. It now has the models that the
+installed program names itself, remembered for the chat and for the next ones;
+/model works in a chat with Claude too. A model that the account may not use
+ends with a sentence.
+
+An account for Claude in CLIProxyAPI was ignored without a word. The page of
+the subscriptions says so now, and the account is neither read nor used.
+---
+ frontend/lib/core/l10n.dart                   |  22 +-
+ frontend/lib/models/provider_models.dart      |   5 +
+ frontend/lib/models/subscriptions.dart        |  13 +
+ frontend/lib/models/welcome.dart              |  14 +
+ frontend/lib/screens/chat_screen.dart         |  47 ++-
+ frontend/lib/widgets/chat_input.dart          |  38 ++-
+ .../lib/widgets/chat_model_selection.dart     | 104 +++++++
+ frontend/lib/widgets/failed_answer_card.dart  |  34 ++-
+ .../settings/tabs/subscriptions_tab.dart      |  38 ++-
+ .../widgets/subscriptions/own_program.dart    |  75 +++++
+ .../lib/widgets/welcome/connect_step.dart     |  46 ++-
+ frontend/lib/widgets/welcome/ready_steps.dart |  13 +-
+ .../lib/widgets/welcome/system_welcome.dart   |  23 +-
+ .../widgets/chat_model_selection_test.dart    |  68 +++++
+ .../test/widgets/failed_answer_card_test.dart |  45 ++-
+ .../subscriptions_login_copy_test.dart        |  64 ++++
+ .../test/widgets/subscriptions_tab_test.dart  |  32 +-
+ .../test/widgets/system_welcome_test.dart     |  99 ++++++-
+ handoff.md                                    |   1 +
+ internal/agentcli/claude_code.go              |   4 +-
+ internal/agentcli/claude_models.go            | 123 ++++++++
+ internal/agentcli/claude_models_test.go       |  46 +++
+ internal/app/app.go                           |   4 +-
+ internal/app/claude_models.go                 | 274 ++++++++++++++++++
+ internal/app/claude_models_test.go            | 237 +++++++++++++++
+ internal/app/cli_stream.go                    |  33 ++-
+ internal/app/first_setup.go                   |   3 +-
+ internal/app/first_subscription.go            |  24 +-
+ internal/app/first_subscription_test.go       |  27 +-
+ internal/app/model_switch.go                  |   7 +
+ internal/app/only_chosen.go                   |   2 +-
+ internal/app/subs.go                          |  15 +
+ internal/app/subs_claude.go                   |  41 ++-
+ internal/app/welcome.go                       |   6 +-
+ internal/app/welcome_test.go                  |   6 +-
+ internal/cliproxy/accounts.go                 |  30 +-
+ internal/cliproxy/cliproxy.go                 |   4 +
+ internal/cliproxy/cliproxy_test.go            |  29 ++
+ internal/cliproxy/entitlement.go              |   2 +-
+ internal/cliproxy/run.go                      |  17 +-
+ internal/models/providermodels.go             |   4 +-
+ internal/models/subscriptions.go              |   6 +
+ internal/replcli/commands.go                  |  33 ++-
+ internal/replcli/models_client.go             |   8 +-
+ internal/sessions/sessions.go                 |   3 +
+ 45 files changed, 1690 insertions(+), 79 deletions(-)
+ create mode 100644 frontend/lib/widgets/subscriptions/own_program.dart
+ create mode 100644 internal/agentcli/claude_models.go
+ create mode 100644 internal/agentcli/claude_models_test.go
+ create mode 100644 internal/app/claude_models.go
+ create mode 100644 internal/app/claude_models_test.go
+
+diff --git a/frontend/lib/core/l10n.dart b/frontend/lib/core/l10n.dart
+index e8b479a4..3514df5b 100644
+--- a/frontend/lib/core/l10n.dart
++++ b/frontend/lib/core/l10n.dart
+@@ -1446,7 +1446,15 @@ class L10n {
+     'subs_not_bundled': 'Bu Memo sürümü aboneliklerle çalışamıyor: bunun için gereken program içinde yok.',
+     'subs_unverified': 'Aboneliklerle çalışan program değişmiş ya da bozulmuş; bu yüzden başlatılmadı.',
+     'subs_own_program': "Claude Code ile çalışır: Anthropic'in kendi programına giriş yaparsın, yanıtları da o verir.",
+-    'subs_own_program_ready': 'Başka bir model seçmediysen yeni sohbetleri Claude Code yanıtlar. Var olan bir sohbette model seçiciden seçebilirsin.',
++    'subs_own_program_ready': "Claude hazır. Memo ile yine bu pencerede ya da yan panelde konuşursun, Claude Code'u ayrıca açman gerekmez. Hangi sohbeti Claude'un yanıtlayacağını model seçiciden belirlersin.",
++    'subs_own_install': "Claude aboneliği yalnızca Anthropic'in kendi programıyla kullanılabiliyor. Devam edersen Claude Code kurulur ve girişini orada yaparsın. Sonra Memo ile yine bu pencerede konuşursun.",
++    'subs_own_install_yes': "Claude Code'u kur ve giriş yap",
++    'subs_own_sign_in': 'Claude Code ile giriş yap',
++    'subs_own_use_key': 'API anahtarıyla kullan',
++    'subs_own_not_used': "Bu bilgisayarda Claude, Anthropic'in kendi programı üzerinden yanıt verir. Memo'yla gelen giriş programında (CLIProxyAPI) elle açılmış Claude hesabı bu yüzden kullanılmıyor.",
++    'claude_model_default': 'Varsayılan',
++    'claude_model_default_now': 'Varsayılan (\${name})',
++    'subs_own_install_no': 'Vazgeç',
+     'subs_sidecar_version': 'CLIProxyAPI {version}',
+     'subs_running': 'çalışıyor',
+     'subs_stopped': 'durdu',
+@@ -3799,6 +3807,7 @@ class L10n {
+     'greet_sign_in': 'Giriş yap',
+     'greet_sign_in_with': '\${service} ile giriş yap',
+     'greet_signed_in': 'Giriş yapıldı.',
++    'greet_own_ready': "Claude hazır. Benimle yine bu pencerede ya da Super + M ile açılan yan panelde konuşursun. Claude Code'u ayrıca açman gerekmez.",
+     'greet_key_title': 'Anahtarını yapıştır',
+     'greet_key_text': 'Kimin anahtarı olduğunu çoğu zaman kendisinden anlarım. Anahtarın bu bilgisayarda şifreli durur.',
+     'greet_key_field': 'API anahtarı',
+@@ -5679,7 +5688,15 @@ class L10n {
+     'subs_not_bundled': 'This version of Memo cannot use subscriptions: the program for it is not included.',
+     'subs_unverified': 'The program that works with subscriptions was changed or damaged, so it was not started.',
+     'subs_own_program': "Works with Claude Code: you sign in to Anthropic's own program, and it gives the answers.",
+-    'subs_own_program_ready': 'Claude Code answers new chats unless you chose another model. In an existing chat you can pick it in the model selector.',
++    'subs_own_program_ready': 'Claude is ready. You still talk to Memo in this window or in the side panel, and never need to open Claude Code yourself. In the model selector you decide which chats Claude answers.',
++    'subs_own_install': "A Claude subscription can only be used through Anthropic's own program. If you go on, Claude Code is installed and you sign in there. After that you still talk to Memo in this window.",
++    'subs_own_install_yes': 'Install Claude Code and sign in',
++    'subs_own_sign_in': 'Sign in with Claude Code',
++    'subs_own_use_key': 'Use an API key',
++    'subs_own_not_used': "On this computer Claude answers through Anthropic's own program. The Claude account that was signed in by hand in CLIProxyAPI, the sign-in program that comes with Memo, is therefore not used.",
++    'claude_model_default': 'Default',
++    'claude_model_default_now': 'Default (\${name})',
++    'subs_own_install_no': 'Cancel',
+     'subs_sidecar_version': 'CLIProxyAPI {version}',
+     'subs_running': 'running',
+     'subs_stopped': 'stopped',
+@@ -8003,6 +8020,7 @@ class L10n {
+     'greet_sign_in': 'Sign in',
+     'greet_sign_in_with': 'Sign in with \${service}',
+     'greet_signed_in': 'You are signed in.',
++    'greet_own_ready': 'Claude is ready. You still talk to me in this window or in the side panel that Super + M opens. You never need to open Claude Code yourself.',
+     'greet_key_title': 'Paste your key',
+     'greet_key_text': 'I can usually tell from the key whose it is. It is kept encrypted on this computer.',
+     'greet_key_field': 'API key',
+diff --git a/frontend/lib/models/provider_models.dart b/frontend/lib/models/provider_models.dart
+index 7ecc407a..953505c1 100644
+--- a/frontend/lib/models/provider_models.dart
++++ b/frontend/lib/models/provider_models.dart
+@@ -4,6 +4,9 @@
+ /// codex …) — and lets a selector group a long list.
+ class ProviderModel {
+   final String id;
++
++  /// What a person knows it by, where the id does not say it.
++  final String name;
+   final String ownedBy;
+ 
+   /// Published per-model capabilities; zero/empty means unavailable.
+@@ -23,6 +26,7 @@ class ProviderModel {
+ 
+   const ProviderModel({
+     required this.id,
++    this.name = '',
+     this.ownedBy = '',
+     this.contextLength = 0,
+     this.effortLevels = const [],
+@@ -33,6 +37,7 @@ class ProviderModel {
+ 
+   factory ProviderModel.fromJson(Map<String, dynamic> json) => ProviderModel(
+         id: json['id'] as String? ?? '',
++        name: json['name'] as String? ?? '',
+         ownedBy: json['owned_by'] as String? ?? '',
+         contextLength: (json['context_length'] as num?)?.toInt() ?? 0,
+         effortLevels: (json['effort_levels'] as List? ?? []).whereType<String>().toList(),
+diff --git a/frontend/lib/models/subscriptions.dart b/frontend/lib/models/subscriptions.dart
+index 14e0b139..8a1e6b76 100644
+--- a/frontend/lib/models/subscriptions.dart
++++ b/frontend/lib/models/subscriptions.dart
+@@ -79,6 +79,13 @@ class SubscriptionsState {
+   /// Providers that answer through their maker's own program, chat by chat. They
+   /// have no models in [models].
+   final List<String> throughOwnProgram;
++
++  /// Those of [throughOwnProgram] whose program a sign-in would install first.
++  final List<String> toInstall;
++
++  /// Those of [throughOwnProgram] that somebody signed in to the bundled program by
++  /// hand; Memo leaves that sign-in alone.
++  final List<String> notUsed;
+   final bool running;
+   final List<String> providers;
+   final List<SubscriptionAccount> accounts;
+@@ -92,6 +99,8 @@ class SubscriptionsState {
+     this.problem = '',
+     this.problemCode = '',
+     this.throughOwnProgram = const [],
++    this.toInstall = const [],
++    this.notUsed = const [],
+     this.running = false,
+     this.providers = const [],
+     this.accounts = const [],
+@@ -109,12 +118,16 @@ class SubscriptionsState {
+     final rawProviders = json['providers'];
+     final login = json['login'];
+     final own = json['through_own_program'];
++    final toInstall = json['to_install'];
++    final notUsed = json['not_used'];
+     return SubscriptionsState(
+       bundled: json['bundled'] as bool? ?? false,
+       version: json['version'] as String? ?? '',
+       problem: json['problem'] as String? ?? '',
+       problemCode: json['problem_code'] as String? ?? '',
+       throughOwnProgram: own is List ? own.whereType<String>().toList() : const [],
++      toInstall: toInstall is List ? toInstall.whereType<String>().toList() : const [],
++      notUsed: notUsed is List ? notUsed.whereType<String>().toList() : const [],
+       running: json['running'] as bool? ?? false,
+       providers: rawProviders is List ? rawProviders.whereType<String>().toList() : const [],
+       accounts: list('accounts', SubscriptionAccount.fromJson),
+diff --git a/frontend/lib/models/welcome.dart b/frontend/lib/models/welcome.dart
+index 69ad0c43..01ea2779 100644
+--- a/frontend/lib/models/welcome.dart
++++ b/frontend/lib/models/welcome.dart
+@@ -52,6 +52,17 @@ class WelcomeCatalogue {
+     this.agents = const [],
+   });
+ 
++  /// The services, those that work inside Memo first.
++  List<WelcomeItem> get subscriptions => [
++    ...services.where((s) => s.agent.isEmpty),
++    ...services.where((s) => s.agent.isNotEmpty),
++  ];
++
++  /// The one that is chosen until the person chooses. Never one that needs a program
++  /// of its maker: that takes a person who asks for it.
++  String get firstService =>
++      services.where((s) => s.agent.isEmpty).firstOrNull?.id ?? '';
++
+   factory WelcomeCatalogue.fromJson(Object? json) {
+     List<WelcomeItem> list(String key) {
+       final raw = json is Map ? json[key] : null;
+@@ -83,6 +94,9 @@ class WelcomeItem {
+   String get text => _words('text');
+   String get detail => _words('detail');
+   String get keyUrl => _text(_json['key_url']);
++
++  /// The maker's own program, where a subscription works in no other.
++  String get agent => _text(_json['agent']);
+   bool get free => _json['free'] == true;
+   int get bytes => switch (_json['download_bytes'] ?? _json['bytes']) {
+     final num n => n.toInt(),
+diff --git a/frontend/lib/screens/chat_screen.dart b/frontend/lib/screens/chat_screen.dart
+index 3f22e13c..c720b1a5 100644
+--- a/frontend/lib/screens/chat_screen.dart
++++ b/frontend/lib/screens/chat_screen.dart
+@@ -599,6 +599,9 @@ class _CLIModelBadge extends ConsumerWidget {
+     final cliType = ref.watch(activeChatCLIProviderProvider).valueOrNull ?? '';
+     final chatId = ref.watch(activeChatIdProvider).valueOrNull ?? '';
+     if (cliType.isEmpty || chatId.isEmpty) return const SizedBox.shrink();
++    // The model selector beside it has Claude's models by name.
++    final claude = ref.watch(activeClaudeModelsProvider).valueOrNull;
++    if (claude != null && claude.models.length > 1) return const SizedBox.shrink();
+     final model = ref.watch(activeChatCLIModelProvider).valueOrNull ?? '';
+     final c = MemoTheme.of(context);
+     final label = model.isEmpty ? L10n.t('cli_model_default') : model;
+@@ -650,11 +653,13 @@ class _PickerData {
+   final List<ProviderConfig> providers;
+   final String cliType;
+   final List<ProviderModel> subsModels;
++  final ProviderModelList claude;
+   const _PickerData({
+     required this.activeType,
+     required this.providers,
+     required this.cliType,
+     required this.subsModels,
++    required this.claude,
+   });
+ }
+ 
+@@ -701,17 +706,21 @@ class QuickModelDropdown extends ConsumerWidget {
+           return const <ProviderModel>[];
+         }),
+       ]);
++      final providers = results[1] as List<ProviderConfig>;
++      final cliType = results[2] as String;
+       return _PickerData(
+         activeType: results[0] as String,
+-        providers: results[1] as List<ProviderConfig>,
+-        cliType: results[2] as String,
++        providers: providers,
++        cliType: cliType,
+         subsModels: results[3] as List<ProviderModel>,
++        claude: await loadClaudeModels(api, providers,
++            chatId: chatId, cliType: cliType, fresh: fresh),
+       );
+     }
+ 
+     List<ModelPickerEntry> entriesFor(_PickerData d) => chatModelPickerEntries(
+       providers: d.providers, subscriptionModels: d.subsModels,
+-      activeProvider: d.activeType, cliType: d.cliType, mutedColor: c.textMuted,
++      activeProvider: d.activeType, cliType: d.cliType, claude: d.claude, mutedColor: c.textMuted,
+     );
+ 
+     final _PickerData first;
+@@ -781,6 +790,33 @@ class QuickModelDropdown extends ConsumerWidget {
+       selected = added;
+     }
+ 
++    final claude = claudeOfSelection(selected, enabledProviders);
++    if (claude != null) {
++      final chatId = ref.read(activeChatIdProvider).valueOrNull ?? '';
++      if (chatId.isEmpty) return;
++      try {
++        await selectClaudeChatModel(api, selected, claude, chatId: chatId);
++        if (context.mounted) await setupCLIChat(context, ref, chatId);
++        ref.invalidate(activeChatCLIProviderProvider);
++        ref.invalidate(activeChatCLIModelProvider);
++        ref.invalidate(providerListProvider);
++        if (context.mounted) {
++          ScaffoldMessenger.of(context).showSnackBar(
++            SnackBar(
++              content: Text(L10n.t('switched_to', {
++                'name': claudeModelTitle(first.claude, decodeModelSelection(selected)!.model),
++              })),
++              duration: const Duration(seconds: 2),
++            ),
++          );
++        }
++      } catch (e) {
++        ref.read(errorMessageProvider.notifier).state =
++            L10n.t('switch_failed', {'e': FriendlyError.describeGeneric(e)});
++      }
++      return;
++    }
++
+     final pickedModel = decodeModelSelection(selected);
+     if (pickedModel != null) {
+       try {
+@@ -872,7 +908,10 @@ class QuickModelDropdown extends ConsumerWidget {
+     final Widget leadingIcon;
+     if (cliType.isNotEmpty) {
+       final match = providers.where((p) => p.type == cliType);
+-      label = match.isNotEmpty ? match.first.name : cliType;
++      final claude = ref.watch(activeClaudeModelsProvider).valueOrNull;
++      label = claude != null && claude.models.length > 1
++          ? '${vendorLabel('claude')} · ${claudeModelTitle(claude, claude.current)}'
++          : (match.isNotEmpty ? match.first.name : cliType);
+       leadingIcon = Icon(Icons.terminal_rounded, size: 15, color: MemoTheme.accent);
+     } else if (ref.watch(orchestraConfigProvider).valueOrNull?.enabled == true) {
+       // Its own models answer, whatever is picked here.
+diff --git a/frontend/lib/widgets/chat_input.dart b/frontend/lib/widgets/chat_input.dart
+index 2888562b..26d2dad1 100644
+--- a/frontend/lib/widgets/chat_input.dart
++++ b/frontend/lib/widgets/chat_input.dart
+@@ -1125,6 +1125,7 @@ class _ChatInputState extends ConsumerState<ChatInput> {
+ 
+     final chatId = ref.read(activeChatIdProvider).valueOrNull;
+     final mutedColor = MemoTheme.of(context).textMuted;
++    var claudeModels = const ProviderModelList();
+     Future<List<ModelPickerEntry>> entries({bool fresh = false}) async {
+       final results = await Future.wait<Object>([
+         api
+@@ -1138,11 +1139,20 @@ class _ChatInputState extends ConsumerState<ChatInput> {
+             ? Future<String>.value('')
+             : api.getChatCLIProvider(chatId),
+       ]);
++      final cliType = results[1] as String;
++      claudeModels = await loadClaudeModels(
++        api,
++        providers,
++        chatId: chatId,
++        cliType: cliType,
++        fresh: fresh,
++      );
+       return chatModelPickerEntries(
+         providers: providers,
++        claude: claudeModels,
+         subscriptionModels: results[0] as List<ProviderModel>,
+         activeProvider: activeProvider,
+-        cliType: results[1] as String,
++        cliType: cliType,
+         mutedColor: mutedColor,
+       );
+     }
+@@ -1195,7 +1205,16 @@ class _ChatInputState extends ConsumerState<ChatInput> {
+       final selectedProvider = providers
+           .where((p) => p.name == selected)
+           .firstOrNull;
+-      if (selectedProvider != null &&
++      final claude = claudeOfSelection(selected, providers);
++      if (claude != null) {
++        if (chatId == null || chatId.isEmpty) return;
++        await selectClaudeChatModel(api, selected, claude, chatId: chatId);
++        if (!mounted) return;
++        await setupCLIChat(context, ref, chatId);
++        ref.invalidate(activeChatCLIProviderProvider);
++        ref.invalidate(activeChatCLIModelProvider);
++        ref.invalidate(providerListProvider);
++      } else if (selectedProvider != null &&
+           ProviderDefaults.isCLIType(selectedProvider.type)) {
+         if (chatId == null) return;
+         await api.setChatCLIProvider(chatId, selectedProvider.type);
+@@ -1213,11 +1232,16 @@ class _ChatInputState extends ConsumerState<ChatInput> {
+         ref.invalidate(providerListProvider);
+       }
+       if (selected == 'local') ref.invalidate(modelStatusProvider);
+-      final name = initial
+-          .firstWhere((entry) => entry.value == selected)
+-          .title;
+-      final forCLI = selectedProvider != null &&
+-          ProviderDefaults.isCLIType(selectedProvider.type);
++      // A list that came while the menu was open has more than the first one.
++      final name = claude != null
++          ? claudeModelTitle(
++              claudeModels,
++              decodeModelSelection(selected)!.model,
++            )
++          : initial.firstWhere((entry) => entry.value == selected).title;
++      final forCLI = claude != null ||
++          selectedProvider != null &&
++              ProviderDefaults.isCLIType(selectedProvider.type);
+       if (!forCLI && mounted && await orchestraStaysOn(context, ref, name)) return;
+       final switched = selected == 'local'
+           ? await localModelSwitchMessage(api)
+diff --git a/frontend/lib/widgets/chat_model_selection.dart b/frontend/lib/widgets/chat_model_selection.dart
+index c437fa50..ae14bae5 100644
+--- a/frontend/lib/widgets/chat_model_selection.dart
++++ b/frontend/lib/widgets/chat_model_selection.dart
+@@ -4,6 +4,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
+ import '../core/api_client.dart';
+ import '../core/friendly_error.dart';
+ import '../core/l10n.dart';
++import '../core/system_install.dart';
+ import '../core/theme.dart';
+ import '../models/model_display.dart';
+ import '../models/provider_config.dart';
+@@ -20,6 +21,7 @@ List<ModelPickerEntry> chatModelPickerEntries({
+   required List<ProviderModel> subscriptionModels,
+   required String activeProvider,
+   String cliType = '',
++  ProviderModelList claude = const ProviderModelList(),
+   Color? mutedColor,
+ }) {
+   final cliName = cliType.isEmpty
+@@ -61,6 +63,8 @@ List<ModelPickerEntry> chatModelPickerEntries({
+           ),
+       ] else if (!ProviderDefaults.isCLIType(p.type))
+         ...providerModelPickerEntries(p, isActive: effective == p.name)
++      else if (p.type == kClaudeCodeType && claude.models.length > 1)
++        ...claudeModelPickerEntries(p, claude, effective == p.name)
+       else
+         ModelPickerEntry.item(
+           value: p.name,
+@@ -71,6 +75,104 @@ List<ModelPickerEntry> chatModelPickerEntries({
+   ];
+ }
+ 
++const String kClaudeCodeType = 'claude-code-cli';
++
++/// The models of Claude Code as the program lists them, and the one that answers the
++/// chat. Empty where there is no Claude Code or it has not said them yet.
++Future<ProviderModelList> loadClaudeModels(
++  MemoApiClient api,
++  List<ProviderConfig> providers, {
++  String? chatId,
++  String cliType = '',
++  bool fresh = false,
++}) async {
++  final claude = providers
++      .where((p) => p.enabled && p.type == kClaudeCodeType)
++      .firstOrNull;
++  if (claude == null) return const ProviderModelList();
++  try {
++    final list = await api.listProviderModels(claude.name, fresh: fresh);
++    final here =
++        cliType == kClaudeCodeType && chatId != null && chatId.isNotEmpty
++        ? await api.getChatCLIModel(chatId)
++        : '';
++    return ProviderModelList(
++      models: list.models,
++      current: here.isEmpty ? list.current : here,
++    );
++  } catch (e) {
++    debugPrint('claude: model list unavailable, showing one row: $e');
++    return const ProviderModelList();
++  }
++}
++
++/// The models of Claude Code and the one that answers the active chat, for the button
++/// that names it. Empty while another service answers.
++final activeClaudeModelsProvider =
++    FutureProvider.autoDispose<ProviderModelList>((ref) async {
++  final type = await ref.watch(activeChatCLIProviderProvider.future);
++  final chatId = await ref.watch(activeChatIdProvider.future);
++  if (type != kClaudeCodeType) return const ProviderModelList();
++  // Read again after another choice.
++  await ref.watch(activeChatCLIModelProvider.future);
++  final providers = await ref.watch(providerListProvider.future);
++  return loadClaudeModels(ref.watch(apiClientProvider), providers,
++      chatId: chatId, cliType: type);
++});
++
++/// What Claude's model is called: "Opus 5.6", or "Default (Opus 5.6)".
++String claudeModelTitle(ProviderModelList claude, String id) {
++  final name = claude.models.where((m) => m.id == id).firstOrNull?.name ?? '';
++  if (id != 'default') return name.isEmpty ? id : name;
++  return name.isEmpty
++      ? L10n.t('claude_model_default')
++      : L10n.t('claude_model_default_now', {'name': name});
++}
++
++List<ModelPickerEntry> claudeModelPickerEntries(
++  ProviderConfig provider,
++  ProviderModelList claude,
++  bool isActive,
++) => [
++  ModelPickerEntry.header(
++    vendorLabel('claude'),
++    leading: vendorLogo('claude', size: 14),
++  ),
++  for (final m in claude.models)
++    ModelPickerEntry.item(
++      value: encodeModelSelection(provider.name, m.id),
++      title: claudeModelTitle(claude, m.id),
++      leading: providerLogoWidget(provider.type, size: 16),
++      active: isActive && m.id == claude.current,
++    ),
++];
++
++/// Whether [selection] is one of Claude Code's models.
++ProviderConfig? claudeOfSelection(
++  String selection,
++  List<ProviderConfig> providers,
++) {
++  final name = decodeModelSelection(selection)?.provider;
++  return providers
++      .where((p) => p.type == kClaudeCodeType && p.name == name)
++      .firstOrNull;
++}
++
++/// Lets a model of Claude Code answer this chat, and the next ones with Claude. Which
++/// service answers the other chats does not change.
++Future<void> selectClaudeChatModel(
++  MemoApiClient api,
++  String selection,
++  ProviderConfig claude, {
++  required String chatId,
++}) async {
++  final model = decodeModelSelection(selection)!.model;
++  // First, because it refuses a model that Claude does not have.
++  await api.setProviderModel(claude.name, model);
++  await api.setChatCLIProvider(chatId, claude.type);
++  await api.setChatCLIModel(chatId, model);
++}
++
+ /// Explicit model choices apply to this chat too, even if it was using a CLI.
+ Future<String> selectNonCLIChatModel(
+   MemoApiClient api,
+@@ -177,6 +279,8 @@ Future<void> setupCLIChat(
+   WidgetRef ref,
+   String chatId,
+ ) async {
++  // Where the system brought Memo, these programs have a place of their own.
++  if (partOfSystem) return;
+   final api = ref.read(apiClientProvider);
+   final existing = await api.getChatCLIWorkdir(chatId);
+   if (existing.isNotEmpty || !context.mounted) return;
+diff --git a/frontend/lib/widgets/failed_answer_card.dart b/frontend/lib/widgets/failed_answer_card.dart
+index c25ecaa1..11dd232b 100644
+--- a/frontend/lib/widgets/failed_answer_card.dart
++++ b/frontend/lib/widgets/failed_answer_card.dart
+@@ -105,11 +105,21 @@ class FailedAnswerCard extends ConsumerWidget {
+     final errors = ref.read(errorMessageProvider.notifier);
+     try {
+       final active = await api.getActiveProvider();
++      final all = await api.getProviders();
++      // Claude's other models are, for a chat that Claude answers.
++      final cliType = all.any((p) => p.enabled && p.type == kClaudeCodeType)
++          ? await api.getChatCLIProvider(chatId)
++          : '';
++      final claude = cliType == kClaudeCodeType && !onlyHere
++          ? await loadClaudeModels(api, all, chatId: chatId, cliType: cliType)
++          : const ProviderModelList();
+       final providers = [
+-        for (final p in await api.getProviders())
++        for (final p in all)
+           // An agent on the computer is not another model for the same question.
+-          if (!ProviderDefaults.isCLIType(p.type) &&
+-              (!onlyHere || p.onThisComputer))
++          if (p.type == kClaudeCodeType
++              ? claude.models.length > 1
++              : !ProviderDefaults.isCLIType(p.type) &&
++                    (!onlyHere || p.onThisComputer))
+             p,
+       ];
+       var subscriptionModels = const <ProviderModel>[];
+@@ -129,15 +139,27 @@ class FailedAnswerCard extends ConsumerWidget {
+           providers: providers,
+           subscriptionModels: subscriptionModels,
+           activeProvider: active,
++          cliType: claude.models.length > 1 ? cliType : '',
++          claude: claude,
+           mutedColor: muted,
+         ),
+       );
+       if (picked == null || !context.mounted) return;
+-      final provider = await selectNonCLIChatModel(api, picked, chatId: chatId);
+-      if (!context.mounted) return;
+-      await ref.read(activeProviderTypeProvider.notifier).setActive(provider);
++      final asClaude = claudeOfSelection(picked, providers);
++      if (asClaude != null) {
++        await selectClaudeChatModel(api, picked, asClaude, chatId: chatId);
++      } else {
++        final provider = await selectNonCLIChatModel(
++          api,
++          picked,
++          chatId: chatId,
++        );
++        if (!context.mounted) return;
++        await ref.read(activeProviderTypeProvider.notifier).setActive(provider);
++      }
+       if (!context.mounted) return;
+       ref.invalidate(activeChatCLIProviderProvider);
++      ref.invalidate(activeChatCLIModelProvider);
+       ref.invalidate(providerListProvider);
+ 
+       // The person may have gone to another chat or written on meanwhile.
+diff --git a/frontend/lib/widgets/settings/tabs/subscriptions_tab.dart b/frontend/lib/widgets/settings/tabs/subscriptions_tab.dart
+index fbe75c5b..f55d7ba6 100644
+--- a/frontend/lib/widgets/settings/tabs/subscriptions_tab.dart
++++ b/frontend/lib/widgets/settings/tabs/subscriptions_tab.dart
+@@ -10,7 +10,9 @@ import '../../../core/theme.dart';
+ import '../../../models/provider_models.dart';
+ import '../../../models/subscriptions.dart';
+ import '../../model_sources_card.dart';
++import '../../provider_config_dialog.dart';
+ import '../../quota_badge.dart';
++import '../../subscriptions/own_program.dart';
+ import '../../subscriptions/sign_in.dart';
+ import '../../subscriptions/sign_in_progress.dart';
+ import '../../../providers/chat_provider.dart';
+@@ -123,6 +125,21 @@ class _SubscriptionsTabState extends ConsumerState<SubscriptionsTab> {
+     ref.invalidate(gatewayModelsProvider);
+   }
+ 
++  Future<void> _start(SubscriptionsState st, String provider) async {
++    if (st.toInstall.contains(provider) && !await confirmOwnProgram(context)) {
++      return;
++    }
++    if (mounted && !_signIn.busy) await _signIn.start(provider);
++  }
++
++  Future<void> _useKey(String provider) async {
++    await showDialog<Object?>(
++      context: context,
++      builder: (_) => ProviderConfigDialog(initialType: provider),
++    );
++    if (mounted) _refreshModelSelectors();
++  }
++
+   Future<void> _signOut(String provider) async {
+     try {
+       await ref.read(subscriptionsProvider.notifier).logout(provider);
+@@ -305,6 +322,7 @@ class _SubscriptionsTabState extends ConsumerState<SubscriptionsTab> {
+     final ended =
+         signedIn && accounts.every((a) => a.entitlementEnded || a.disabled);
+     final rechecking = _rechecking == provider;
++    final ownProgram = st.throughOwnProgram.contains(provider);
+ 
+     return _Panel(
+       child: Column(
+@@ -380,22 +398,36 @@ class _SubscriptionsTabState extends ConsumerState<SubscriptionsTab> {
+                   icon: const Icon(Icons.logout_rounded, size: 16),
+                   label: Text(L10n.t('subs_sign_out')),
+                 )
+-              else
++              else if (!ownProgram)
+                 FilledButton.icon(
+                   onPressed: _signIn.busy
+                       ? null
+-                      : () => _signIn.start(provider),
++                      : () => _start(st, provider),
+                   icon: const Icon(Icons.link_rounded, size: 16),
+                   label: Text(L10n.t('subs_sign_in')),
+                 ),
+             ],
+           ),
+-          if (st.throughOwnProgram.contains(provider)) ...[
++          if (ownProgram) ...[
+             const SizedBox(height: 10),
+             Text(
+               L10n.t(signedIn ? 'subs_own_program_ready' : 'subs_own_program'),
+               style: TextStyle(fontSize: 12, height: 1.4, color: theme.textDim),
+             ),
++            if (st.notUsed.contains(provider)) ...[
++              const SizedBox(height: 8),
++              Text(
++                L10n.t('subs_own_not_used'),
++                style: TextStyle(fontSize: 12, height: 1.4, color: theme.textMain),
++              ),
++            ],
++            if (!signedIn && !waiting) ...[
++              const SizedBox(height: 10),
++              OwnProgramButtons(
++                onSignIn: _signIn.busy ? null : () => _start(st, provider),
++                onKey: _signIn.busy ? null : () => _useKey(provider),
++              ),
++            ],
+           ],
+           if (ended && !waiting) ...[
+             const SizedBox(height: 10),
+diff --git a/frontend/lib/widgets/subscriptions/own_program.dart b/frontend/lib/widgets/subscriptions/own_program.dart
+new file mode 100644
+index 00000000..a4e1d37e
+--- /dev/null
++++ b/frontend/lib/widgets/subscriptions/own_program.dart
+@@ -0,0 +1,75 @@
++import 'package:flutter/material.dart';
++
++import '../../core/l10n.dart';
++
++/// The two ways to a maker whose subscription works only in a program of its own: that
++/// program, by its name, or a key, for which nothing is installed.
++class OwnProgramButtons extends StatelessWidget {
++  final VoidCallback? onSignIn, onKey;
++
++  /// The words before an installation; the sign-in alone otherwise.
++  final bool installs;
++  final VoidCallback? onCancel;
++  const OwnProgramButtons({
++    super.key,
++    required this.onSignIn,
++    required this.onKey,
++    this.installs = false,
++    this.onCancel,
++  });
++
++  @override
++  Widget build(BuildContext context) => Wrap(
++    spacing: 8,
++    runSpacing: 8,
++    children: [
++      FilledButton(
++        key: const Key('own_program_sign_in'),
++        onPressed: onSignIn,
++        child: Text(
++          L10n.t(installs ? 'subs_own_install_yes' : 'subs_own_sign_in'),
++        ),
++      ),
++      OutlinedButton(
++        key: const Key('own_program_key'),
++        onPressed: onKey,
++        child: Text(L10n.t('subs_own_use_key')),
++      ),
++      if (onCancel != null)
++        TextButton(
++          key: const Key('own_program_no'),
++          onPressed: onCancel,
++          child: Text(L10n.t('subs_own_install_no')),
++        ),
++    ],
++  );
++}
++
++/// Asks before a sign-in that first installs the program of the subscription's maker.
++/// Nothing is fetched without a yes.
++Future<bool> confirmOwnProgram(BuildContext context) async =>
++    await showDialog<bool>(
++      context: context,
++      builder: (context) => AlertDialog(
++        content: SizedBox(
++          width: 420,
++          child: Text(
++            L10n.t('subs_own_install'),
++            style: const TextStyle(fontSize: 14, height: 1.5),
++          ),
++        ),
++        actions: [
++          TextButton(
++            key: const Key('own_program_no'),
++            onPressed: () => Navigator.of(context).pop(false),
++            child: Text(L10n.t('subs_own_install_no')),
++          ),
++          FilledButton(
++            key: const Key('own_program_yes'),
++            onPressed: () => Navigator.of(context).pop(true),
++            child: Text(L10n.t('subs_own_install_yes')),
++          ),
++        ],
++      ),
++    ) ??
++    false;
+diff --git a/frontend/lib/widgets/welcome/connect_step.dart b/frontend/lib/widgets/welcome/connect_step.dart
+index 3761f4b7..40b4233a 100644
+--- a/frontend/lib/widgets/welcome/connect_step.dart
++++ b/frontend/lib/widgets/welcome/connect_step.dart
+@@ -7,6 +7,7 @@ import '../../core/theme.dart';
+ import '../../models/subscriptions.dart';
+ import '../../models/welcome.dart';
+ import '../../providers/settings_provider.dart';
++import '../subscriptions/own_program.dart';
+ import '../subscriptions/sign_in.dart';
+ import '../subscriptions/sign_in_progress.dart';
+ import 'system_welcome.dart';
+@@ -45,11 +46,33 @@ class ConnectStep extends ConsumerWidget {
+   );
+ 
+   List<Widget> _subscription(BuildContext context, WidgetRef ref) {
+-    final services = welcome.catalogue.services;
++    final services = welcome.catalogue.subscriptions;
+     final chosen = services.where((s) => s.id == draft.service).firstOrNull;
+-    final login =
+-        ref.watch(subscriptionsProvider).valueOrNull?.login ??
+-        const SubscriptionLogin();
++    final state = ref.watch(subscriptionsProvider).valueOrNull;
++    final login = state?.login ?? const SubscriptionLogin();
++    // Said as long as Memo has not answered that the program is there.
++    final installs =
++        chosen != null &&
++        chosen.agent.isNotEmpty &&
++        (state?.toInstall.contains(chosen.id) ?? true);
++    Widget ownButtons({bool installs = false}) => OwnProgramButtons(
++      installs: installs,
++      onSignIn: busy ? null : onSignIn,
++      onKey:
++          busy || !welcome.catalogue.providers.any((p) => p.id == chosen?.id)
++          ? null
++          : () {
++              draft.mode = 'key';
++              draft.provider = chosen!.id;
++              onChanged();
++            },
++      onCancel: busy
++          ? null
++          : () {
++              draft.service = welcome.catalogue.firstService;
++              onChanged();
++            },
++    );
+     return [
+       WelcomeTitle(
+         L10n.t('greet_sub_title'),
+@@ -83,7 +106,20 @@ class ConnectStep extends ConsumerWidget {
+             child: Text(L10n.t('cancel')),
+           ),
+         ),
+-      ] else
++      ] else if (installs) ...[
++        Text(
++          L10n.t('subs_own_install'),
++          style: TextStyle(
++            fontSize: 14,
++            height: 1.5,
++            color: MemoTheme.of(context).textMain,
++          ),
++        ),
++        const SizedBox(height: 14),
++        ownButtons(installs: true),
++      ] else if (chosen != null && chosen.agent.isNotEmpty)
++        ownButtons()
++      else
+         Align(
+           alignment: Alignment.centerLeft,
+           child: FilledButton(
+diff --git a/frontend/lib/widgets/welcome/ready_steps.dart b/frontend/lib/widgets/welcome/ready_steps.dart
+index df9a70ff..6f18593a 100644
+--- a/frontend/lib/widgets/welcome/ready_steps.dart
++++ b/frontend/lib/widgets/welcome/ready_steps.dart
+@@ -9,7 +9,10 @@ import 'welcome_parts.dart';
+ /// What Memo does by itself, what it asks for, and whether it remembers.
+ class AllowedStep extends ConsumerWidget {
+   final String mode;
+-  const AllowedStep({super.key, required this.mode});
++
++  /// The subscription that was just signed in to answers through its maker's program.
++  final bool ownProgram;
++  const AllowedStep({super.key, required this.mode, this.ownProgram = false});
+ 
+   @override
+   Widget build(BuildContext context, WidgetRef ref) {
+@@ -18,6 +21,14 @@ class AllowedStep extends ConsumerWidget {
+     return Column(
+       crossAxisAlignment: CrossAxisAlignment.stretch,
+       children: [
++        if (ownProgram)
++          Padding(
++            padding: const EdgeInsets.only(bottom: 20),
++            child: Text(
++              L10n.t('greet_own_ready'),
++              style: TextStyle(fontSize: 14, height: 1.5, color: c.textMain),
++            ),
++          ),
+         WelcomeTitle(L10n.t('greet_may_title'), L10n.t('greet_may_text')),
+         for (final what in const ['alone', 'ask', 'password'])
+           Container(
+diff --git a/frontend/lib/widgets/welcome/system_welcome.dart b/frontend/lib/widgets/welcome/system_welcome.dart
+index 90184d7b..f806d9d3 100644
+--- a/frontend/lib/widgets/welcome/system_welcome.dart
++++ b/frontend/lib/widgets/welcome/system_welcome.dart
+@@ -42,7 +42,13 @@ class _SystemWelcomeState extends ConsumerState<SystemWelcome> {
+ 
+   late final WelcomeDraft _draft;
+   late WelcomeStep _step;
+-  bool _signedIn = false;
++
++  /// The service that somebody is signed in to, empty for none.
++  String _signedInTo = '';
++  bool get _signedIn =>
++      _draft.mode == 'subscription' &&
++      _signedInTo.isNotEmpty &&
++      _signedInTo == _draft.service;
+   bool _busy = false;
+   String _problem = '';
+ 
+@@ -50,10 +56,10 @@ class _SystemWelcomeState extends ConsumerState<SystemWelcome> {
+   void initState() {
+     super.initState();
+     final w = widget.welcome;
+-    _signedIn = w.signedIn;
++    _signedInTo = w.signedIn ? w.service : '';
+     _draft = WelcomeDraft(
+       mode: w.mode.isEmpty ? 'free' : w.mode,
+-      service: w.service,
++      service: w.service.isEmpty ? w.catalogue.firstService : w.service,
+       model: w.model.isEmpty ? w.bestModel : w.model,
+     );
+     _step = switch (w.mode) {
+@@ -121,7 +127,7 @@ class _SystemWelcomeState extends ConsumerState<SystemWelcome> {
+ 
+   Future<void> _signedInWith(String service) async {
+     if (!mounted) return;
+-    setState(() => _signedIn = true);
++    setState(() => _signedInTo = service);
+     if (await _save() && mounted) _go(WelcomeStep.allowed);
+   }
+ 
+@@ -129,10 +135,6 @@ class _SystemWelcomeState extends ConsumerState<SystemWelcome> {
+     switch (_step) {
+       case WelcomeStep.choose:
+         if (_draft.mode != 'free') {
+-          _signedIn =
+-              _draft.mode == 'subscription' &&
+-              widget.welcome.signedIn &&
+-              _draft.service == widget.welcome.service;
+           return _go(WelcomeStep.connect);
+         }
+         if (await _save()) _go(WelcomeStep.allowed);
+@@ -206,6 +208,11 @@ class _SystemWelcomeState extends ConsumerState<SystemWelcome> {
+         WelcomeStep.allowed => AllowedStep(
+           key: const ValueKey('allowed'),
+           mode: _draft.mode,
++          ownProgram:
++              _signedIn &&
++              catalogue.services.any(
++                (s) => s.id == _draft.service && s.agent.isNotEmpty,
++              ),
+         ),
+         WelcomeStep.tryIt => TryStep(
+           key: const ValueKey('try'),
+diff --git a/frontend/test/widgets/chat_model_selection_test.dart b/frontend/test/widgets/chat_model_selection_test.dart
+index 6f4c018c..db5db127 100644
+--- a/frontend/test/widgets/chat_model_selection_test.dart
++++ b/frontend/test/widgets/chat_model_selection_test.dart
+@@ -153,6 +153,74 @@ void main() {
+         });
+     });
+   }
++  const claude = ProviderConfig(
++    type: kClaudeCodeType,
++    name: 'Claude Code',
++    model: 'claude-code',
++    enabled: true,
++  );
++  const claudeModels = ProviderModelList(
++    models: [
++      ProviderModel(id: 'default', name: 'Opus 5.6', ownedBy: 'claude'),
++      ProviderModel(id: 'opus', name: 'Opus 5.6', ownedBy: 'claude'),
++      ProviderModel(id: 'haiku', name: 'Haiku 5.5', ownedBy: 'claude'),
++    ],
++    current: 'haiku',
++  );
++  for (final (locale, words) in [
++    (MemoLocale.tr, 'Varsayılan (Opus 5.6)'),
++    (MemoLocale.en, 'Default (Opus 5.6)'),
++  ]) {
++    test('the models of Claude Code stand there by name ($locale)', () {
++      L10n.setLocale(locale);
++      addTearDown(() => L10n.setLocale(MemoLocale.en));
++      List<ModelPickerEntry> list(ProviderModelList models, String cliType) =>
++          chatModelPickerEntries(
++            providers: const [claude],
++            subscriptionModels: const [],
++            activeProvider: 'API',
++            cliType: cliType,
++            claude: models,
++          );
++      final here = list(claudeModels, kClaudeCodeType);
++      expect(here.where((e) => e.value != null).skip(2).map((e) => e.title), [
++        words,
++        'Opus 5.6',
++        'Haiku 5.5',
++      ]);
++      expect(here.where((e) => e.active).single.title, 'Haiku 5.5');
++      // Being signed in does not make it answer.
++      expect(list(claudeModels, '').any((e) => e.active), isFalse);
++      // Until it has said its models there is the one row to choose it by.
++      expect(list(const ProviderModelList(), '').last.value, 'Claude Code');
++    });
++  }
++  for (final refused in [false, true]) {
++    test('a model of Claude is for the chat, refused: $refused', () async {
++      final adapter = _Adapter()..failSelection = refused;
++      final api = MemoApiClient(baseUrl: 'http://memo.test');
++      api.dio.httpClientAdapter = adapter;
++      final selection = encodeModelSelection('Claude Code', 'opus');
++      expect(claudeOfSelection(selection, const [claude]), claude);
++      final done = selectClaudeChatModel(
++        api,
++        selection,
++        claude,
++        chatId: 'chat-one',
++      );
++      if (refused) {
++        await expectLater(done, throwsA(isA<DioException>()));
++        expect(adapter.writes, hasLength(1), reason: 'the chat stays as it was');
++        return;
++      }
++      await done;
++      expect(adapter.writes.map((w) => w.data), [
++        {'name': 'Claude Code', 'model': 'opus', 'activate': false},
++        {'id': 'chat-one', 'cli_provider': kClaudeCodeType},
++        {'id': 'chat-one', 'model': 'opus'},
++      ]);
++    });
++  }
+   test('failed model save preserves CLI mode', () async {
+     final adapter = _Adapter()..failSelection = true;
+     final api = MemoApiClient(baseUrl: 'http://memo.test');
+diff --git a/frontend/test/widgets/failed_answer_card_test.dart b/frontend/test/widgets/failed_answer_card_test.dart
+index bec0a1df..a3b2b7b3 100644
+--- a/frontend/test/widgets/failed_answer_card_test.dart
++++ b/frontend/test/widgets/failed_answer_card_test.dart
+@@ -8,6 +8,7 @@ import 'package:memo_flutter/core/l10n.dart';
+ import 'package:memo_flutter/models/chat.dart';
+ import 'package:memo_flutter/models/orchestra_config.dart';
+ import 'package:memo_flutter/models/provider_config.dart';
++import 'package:memo_flutter/models/provider_models.dart';
+ import 'package:memo_flutter/providers/auth_gate_provider.dart';
+ import 'package:memo_flutter/providers/chat_provider.dart';
+ import 'package:memo_flutter/providers/only_this_computer_provider.dart';
+@@ -29,16 +30,18 @@ List<ChatMessage> _answered(String content, {List<dynamic>? events}) => [
+     ];
+ 
+ class _Api extends MemoApiClient {
+-  _Api() : super(baseUrl: 'http://memo.test');
++  _Api({this.claude = false}) : super(baseUrl: 'http://memo.test');
++  final bool claude;
+   final switches = <String>[];
+ 
+   @override
+   Future<String> getActiveProvider() async => 'Cloud';
+   @override
+-  Future<List<ProviderConfig>> getProviders() async => const [
+-        ProviderConfig(type: 'openai', name: 'Cloud', model: 'big', enabled: true),
+-        ProviderConfig(type: 'ollama', name: 'Ollama', model: 'llama3', enabled: true, onThisComputer: true),
+-        ProviderConfig(type: 'codex-cli', name: 'Codex', model: 'codex', enabled: true),
++  Future<List<ProviderConfig>> getProviders() async => [
++        if (claude) const ProviderConfig(type: 'claude-code-cli', name: 'Claude Code', model: 'claude-code', enabled: true),
++        const ProviderConfig(type: 'openai', name: 'Cloud', model: 'big', enabled: true),
++        const ProviderConfig(type: 'ollama', name: 'Ollama', model: 'llama3', enabled: true, onThisComputer: true),
++        const ProviderConfig(type: 'codex-cli', name: 'Codex', model: 'codex', enabled: true),
+       ];
+   @override
+   Future<void> setProviderModel(String name, String model, {bool activate = false}) async =>
+@@ -46,7 +49,23 @@ class _Api extends MemoApiClient {
+   @override
+   Future<void> setActiveProvider(String type) async {}
+   @override
+-  Future<void> setChatCLIProvider(String chatId, String cliProvider) async {}
++  Future<void> setChatCLIProvider(String chatId, String cliProvider) async {
++    if (claude) switches.add(cliProvider);
++  }
++
++  @override
++  Future<String> getChatCLIProvider(String chatId) async => claude ? 'claude-code-cli' : '';
++  @override
++  Future<String> getChatCLIModel(String chatId) async => 'opus';
++  @override
++  Future<void> setChatCLIModel(String chatId, String model) async => switches.add(model);
++  @override
++  Future<ProviderModelList> listProviderModels(String name, {bool fresh = false}) async =>
++      const ProviderModelList(models: [
++        ProviderModel(id: 'default', name: 'Opus 5.6'),
++        ProviderModel(id: 'opus', name: 'Opus 5.6'),
++        ProviderModel(id: 'haiku', name: 'Haiku 5.5'),
++      ], current: 'default');
+ }
+ 
+ class _Messages extends MessagesNotifier {
+@@ -98,13 +117,14 @@ void main() {
+     List<ChatMessage> messages = _failed,
+     bool orchestra = false,
+     bool onlyHere = false,
++    bool claude = false,
+     MemoLocale locale = MemoLocale.en,
+   }) async {
+     L10n.setLocale(locale);
+     addTearDown(() => L10n.setLocale(MemoLocale.en));
+     SharedPreferences.setMockInitialValues({});
+     final prefs = await SharedPreferences.getInstance();
+-    final api = _Api();
++    final api = _Api(claude: claude);
+     final asked = <int>[];
+     final sent = <String>[];
+     tester.view.physicalSize = const Size(360, 700);
+@@ -256,4 +276,15 @@ void main() {
+     ]);
+     expect(button, findsNothing);
+   });
++
++  testWidgets('a chat of Claude offers its other models', (tester) async {
++    final (api, asked, _) = await pump(tester, claude: true);
++    await tester.tap(button);
++    await tester.pumpAndSettle();
++    expect(find.text('Opus 5.6'), findsOneWidget);
++    await tester.tap(find.text('Haiku 5.5'));
++    await tester.pumpAndSettle();
++    expect(api.switches, ['Claude Code/haiku', 'claude-code-cli', 'haiku']);
++    expect(asked, [1]);
++  });
+ }
+diff --git a/frontend/test/widgets/subscriptions_login_copy_test.dart b/frontend/test/widgets/subscriptions_login_copy_test.dart
+index 20ce2302..a7073373 100644
+--- a/frontend/test/widgets/subscriptions_login_copy_test.dart
++++ b/frontend/test/widgets/subscriptions_login_copy_test.dart
+@@ -23,6 +23,9 @@ class _FakeClipboard {
+ /// Every callback URL the tab handed to the backend, in order.
+ final List<String> submitted = [];
+ 
++/// Every provider that a sign-in was started for, in order.
++final List<String> started = [];
++
+ class _FakeSubscriptions extends SubscriptionsNotifier {
+   _FakeSubscriptions([this.initial = const SubscriptionsState(
+         bundled: true,
+@@ -57,6 +60,9 @@ class _FakeSubscriptionsAdapter implements HttpClientAdapter {
+     if ((options.data as Map?)?['action'] == 'submit_callback') {
+       submitted.add((options.data as Map)['callback_url'] as String? ?? '');
+     }
++    if ((options.data as Map?)?['action'] == 'login') {
++      started.add((options.data as Map)['provider'] as String);
++    }
+     return ResponseBody.fromString(
+       jsonEncode({
+         ...login,
+@@ -228,6 +234,64 @@ void main() {
+         },
+       });
+ 
++  for (final locale in MemoLocale.values) {
++    testWidgets('installing the program of the maker is asked first ($locale)', (tester) async {
++      L10n.setLocale(locale);
++      started.clear();
++      tester.view.physicalSize = const Size(420, 1800);
++      tester.view.devicePixelRatio = 1.0;
++      addTearDown(tester.view.reset);
++      final client = MemoApiClient(baseUrl: 'http://memo.test');
++      client.dio.httpClientAdapter = _FakeSubscriptionsAdapter(authUrl);
++      Future<void> pump(List<String> toInstall) async {
++        await tester.pumpWidget(ProviderScope(
++          key: UniqueKey(),
++          overrides: [
++            apiClientProvider.overrideWithValue(client),
++            subscriptionsProvider.overrideWith(() => _FakeSubscriptions(SubscriptionsState(
++                  bundled: true,
++                  providers: const ['claude', 'codex'],
++                  throughOwnProgram: const ['claude'],
++                  toInstall: toInstall,
++                ))),
++          ],
++          child: const MaterialApp(home: Scaffold(body: SubscriptionsTab())),
++        ));
++        await tester.pumpAndSettle();
++      }
++
++      Future<void> press(Finder at) async {
++        await tester.tap(at);
++        for (var i = 0; i < 5; i++) {
++          await tester.pump(const Duration(milliseconds: 100));
++        }
++      }
++
++      final signIn = find.text(L10n.t('subs_own_sign_in'));
++      await pump(['claude']);
++      await press(signIn);
++      expect(find.text(L10n.t('subs_own_install')), findsOneWidget);
++      expect(tester.takeException(), isNull);
++      await press(find.text(L10n.t('subs_own_install_no')));
++      expect(started, isEmpty);
++      expect(signIn, findsOneWidget);
++      await press(signIn);
++      await press(find.text(L10n.t('subs_own_install_yes')));
++      expect(started, ['claude']);
++
++      // Nothing to install: no question, for ChatGPT neither.
++      await pump(['claude']);
++      await press(find.text(L10n.t('subs_sign_in')));
++      expect(started, ['claude', 'codex']);
++      await pump([]);
++      await press(signIn);
++      expect(started, ['claude', 'codex', 'claude']);
++      expect(find.text(L10n.t('subs_own_install')), findsNothing);
++      await tester.pumpWidget(const SizedBox());
++      L10n.setLocale(MemoLocale.en);
++    });
++  }
++
+   testWidgets('a plain desktop sign-in shows no paste box at all',
+       (tester) async {
+     await pumpLogin(tester);
+diff --git a/frontend/test/widgets/subscriptions_tab_test.dart b/frontend/test/widgets/subscriptions_tab_test.dart
+index 6c2d9507..9590fc9b 100644
+--- a/frontend/test/widgets/subscriptions_tab_test.dart
++++ b/frontend/test/widgets/subscriptions_tab_test.dart
+@@ -9,6 +9,7 @@ import 'package:memo_flutter/models/provider_models.dart';
+ import 'package:memo_flutter/models/subscriptions.dart';
+ import 'package:memo_flutter/providers/chat_provider.dart' show apiClientProvider;
+ import 'package:memo_flutter/providers/settings_provider.dart';
++import 'package:memo_flutter/widgets/provider_config_dialog.dart';
+ import 'package:memo_flutter/widgets/settings/tabs/subscriptions_tab.dart';
+ 
+ /// Serves a fixed state and records what the tab asks the notifier to do, so
+@@ -155,6 +156,34 @@ void main() {
+     expect(log, ['logout:antigravity']);
+   });
+ 
++  for (final locale in MemoLocale.values) {
++    testWidgets('Claude: a hand-made sign-in is said, a key is offered ($locale)', (tester) async {
++      final log = <String>[];
++      await _pump(
++        tester,
++        const SubscriptionsState(
++          bundled: true,
++          providers: ['codex', 'antigravity', 'claude'],
++          throughOwnProgram: ['claude'],
++          toInstall: ['claude'],
++          notUsed: ['claude'],
++        ),
++        log: log,
++        locale: locale,
++        size: const Size(420, 1800),
++      );
++      expect(find.text(L10n.t('subs_own_not_used')), findsOneWidget);
++      expect(find.text(L10n.t('subs_sign_in')), findsNWidgets(2));
++      expect(find.text(L10n.t('subs_own_sign_in')), findsOneWidget);
++      expect(tester.takeException(), isNull);
++      await tester.tap(find.text(L10n.t('subs_own_use_key')));
++      await tester.pumpAndSettle();
++      expect(tester.widget<ProviderConfigDialog>(find.byType(ProviderConfigDialog)).initialType, 'claude');
++      expect(find.text(L10n.t('subs_own_install')), findsNothing);
++      expect(log, isEmpty);
++    });
++  }
++
+   testWidgets('shows the risk note', (tester) async {
+     await _pump(tester, _bundled);
+     expect(find.text(L10n.t('subs_risk_note')), findsOneWidget);
+@@ -357,7 +386,8 @@ void main() {
+         accounts: [SubscriptionAccount(provider: 'claude', email: 'me@example.com')],
+       ),
+     );
+-    expect(find.textContaining('Claude Code answers new chats'), findsOneWidget);
++    expect(find.text(L10n.t('subs_own_program_ready')), findsOneWidget);
++    expect(find.textContaining('never need to open Claude Code'), findsOneWidget);
+     // A timer that went on asking for models would fail this test at its end.
+   });
+ }
+diff --git a/frontend/test/widgets/system_welcome_test.dart b/frontend/test/widgets/system_welcome_test.dart
+index 48d5a3c4..e1b002da 100644
+--- a/frontend/test/widgets/system_welcome_test.dart
++++ b/frontend/test/widgets/system_welcome_test.dart
+@@ -34,10 +34,11 @@ final _catalogue = {
+   ],
+   'services': [
+     {'id': 'codex', 'name': 'ChatGPT', 'text': _words('metin', 'text')},
+-    {'id': 'claude', 'name': 'Claude', 'text': _words('metin', 'text')},
++    {'id': 'claude', 'name': 'Claude', 'agent': 'claude-code', 'text': _words('metin', 'text')},
+   ],
+   'providers': [
+     {'id': 'groq', 'name': 'Groq', 'free': true, 'key_prefixes': ['gsk_'], 'key_url': 'https://keys.example', 'text': _words('metin', 'text')},
++    {'id': 'claude', 'name': 'Anthropic Claude', 'key_prefixes': ['sk-ant-'], 'text': _words('metin', 'text')},
+     {'id': 'openai', 'name': 'OpenAI', 'key_prefixes': ['sk-'], 'text': _words('metin', 'text')},
+   ],
+   'models': [
+@@ -56,6 +57,8 @@ class _Memo implements HttpClientAdapter {
+   final chosen = <Map<String, dynamic>>[];
+   Map<String, Object?> answer = {'ok': true};
+   Map<String, Object?> login = {};
++  List<String> toInstall = ['claude'];
++  final signIns = <Object?>[];
+   int ended = 0;
+ 
+   @override
+@@ -72,9 +75,12 @@ class _Memo implements HttpClientAdapter {
+         chosen.add(Map<String, dynamic>.from(data['choice'] as Map));
+         out = answer;
+       case '/api/subscriptions':
++        if (data['action'] == 'login') signIns.add(data['provider']);
+         out = {
+           'bundled': true,
+           'providers': ['claude', 'codex'],
++          'through_own_program': ['claude'],
++          'to_install': toInstall,
+           'login': login,
+           if (data['action'] == 'login') 'auth_url': 'https://sign-in.example/x',
+         };
+@@ -202,6 +208,97 @@ void main() {
+     debugDefaultTargetPlatformOverride = null;
+   });
+ 
++  for (final locale in MemoLocale.values) {
++    testWidgets('Claude says what it installs before it does ($locale)', (tester) async {
++      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
++      debugOpenPage = (_) async => true;
++      final memo = await pump(tester, {'mode': 'subscription', 'service': 'codex'}, locale: locale);
++      final notice = find.text(L10n.t('subs_own_install'));
++      expect(notice, findsNothing, reason: 'ChatGPT works inside Memo');
++      await tap(tester, 'welcome_service_claude');
++      expect(notice, findsOneWidget);
++      expect(find.text(L10n.t('subs_own_install_yes')), findsOneWidget);
++      await tap(tester, 'own_program_no');
++      expect(notice, findsNothing);
++      expect(memo.chosen, isEmpty);
++      expect(memo.signIns, isEmpty);
++
++      await tap(tester, 'welcome_service_claude');
++      await tap(tester, 'own_program_sign_in');
++      expect(memo.signIns, ['claude']);
++      memo.login = {'provider': 'claude', 'done': true};
++      await tester.pump(const Duration(seconds: 2));
++      await _settle(tester);
++      expect(find.text(L10n.t('greet_own_ready')), findsOneWidget);
++      debugDefaultTargetPlatformOverride = null;
++    });
++
++    testWidgets('Claude that is installed only needs the sign-in ($locale)', (tester) async {
++      final memo = await pump(tester, {'mode': 'subscription', 'service': 'codex'}, locale: locale);
++      memo.toInstall = [];
++      container.invalidate(subscriptionsProvider);
++      await _settle(tester);
++      await tap(tester, 'welcome_service_claude');
++      expect(find.text(L10n.t('subs_own_install')), findsNothing);
++      expect(find.text(L10n.t('subs_own_sign_in')), findsOneWidget);
++      expect(memo.signIns, isEmpty);
++    });
++  }
++
++  for (final locale in MemoLocale.values) {
++    testWidgets('ChatGPT stands first and is chosen, Claude only by the person ($locale)', (tester) async {
++      // Even where the file has them the other way round and Claude Code is there.
++      final services = (_catalogue['services'] as List).reversed.toList();
++      final memo = await pump(tester, {
++        'catalogue': {..._catalogue, 'services': services},
++      }, locale: locale);
++      memo.toInstall = [];
++      await tap(tester, 'welcome_subscription');
++      await tap(tester, 'welcome_next');
++      final chatGpt = find.byKey(const Key('welcome_service_codex'));
++      final claude = find.byKey(const Key('welcome_service_claude'));
++      expect(tester.getTopLeft(chatGpt).dy, lessThan(tester.getTopLeft(claude).dy));
++      expect(find.text(L10n.t('greet_sign_in_with', {'service': 'ChatGPT'})), findsOneWidget);
++      expect(find.byKey(const Key('own_program_sign_in')), findsNothing);
++      expect(memo.signIns, isEmpty);
++      await tap(tester, 'welcome_sign_in');
++      expect(memo.chosen.single, {'mode': 'subscription', 'service': 'codex'});
++    });
++
++    testWidgets('Claude with a key opens the key page and installs nothing ($locale)', (tester) async {
++      final memo = await pump(tester, {'mode': 'subscription'}, locale: locale);
++      await tap(tester, 'welcome_service_claude');
++      expect(find.text(L10n.t('subs_own_use_key')), findsOneWidget);
++      await tap(tester, 'own_program_key');
++      expect(find.text(L10n.t('greet_key_title')), findsOneWidget);
++      expect(memo.chosen, isEmpty);
++      expect(memo.signIns, isEmpty);
++      await tester.enterText(find.byType(TextField), 'something');
++      await _settle(tester);
++      await tap(tester, 'welcome_next');
++      expect(memo.chosen.single, {'mode': 'key', 'provider': 'claude', 'api_key': 'something'});
++      expect(memo.signIns, isEmpty);
++    });
++  }
++
++  testWidgets('without Claude in the file the welcome does not know it', (tester) async {
++    await pump(tester, {
++      'mode': 'subscription',
++      'catalogue': {..._catalogue, 'services': [(_catalogue['services'] as List).first]},
++    });
++    expect(find.byKey(const Key('welcome_service_codex')), findsOneWidget);
++    expect(find.text('Claude'), findsNothing);
++  });
++
++  testWidgets('being signed in to ChatGPT says nothing about Claude', (tester) async {
++    await pump(tester, {'mode': 'subscription', 'service': 'codex', 'signed_in': true, 'again': true});
++    await tap(tester, 'welcome_next');
++    expect(find.text(L10n.t('greet_signed_in')), findsOneWidget);
++    await tap(tester, 'welcome_service_claude');
++    expect(find.text(L10n.t('greet_signed_in')), findsNothing);
++    expect(find.byKey(const Key('own_program_sign_in')), findsOneWidget);
++  });
++
+   testWidgets('who signed in while installing is not asked again', (tester) async {
+     await pump(tester, {'mode': 'subscription', 'service': 'codex', 'signed_in': true});
+     expect(find.text(L10n.t('greet_may_title')), findsOneWidget);
+diff --git a/handoff.md b/handoff.md
+index 7e82a6b8..13f5bbbe 100644
+--- a/handoff.md
++++ b/handoff.md
+@@ -8,6 +8,7 @@
+ - Sohbet başka bir yardımcıyla açılabiliyor: `internal/app/assistant*.go`, `GET /api/assistants`, `memo gui --assistant ID`, `frontend/lib/widgets/assistants/`. Her yanıt kendi anahtarıyla Memo araçlarına bağlanır; adımlar ve izin soruları Memo'nunkilerle aynı olaylardır.
+ - Sistemin getirdiği Memo'da bu programlar **kapalı alanda** çalışır (`internal/confine`: bubblewrap, Landlock, seccomp), kendi ev klasöründe (`assistants/ID/home`). Kurulamıyorsa yardımcı hiç sunulmaz. OpenCode kapalı alanda çalışmıyor (kendi sunucusuna değişen bir porttan bağlanıyor), sistemin Memo'sunda bu yüzden yok. Giriş bilgisi `internal/agentcli/home.go` üzerinden denetlenerek gidip gelir. Kendi başına kurulan Memo'da eski davranış sürer.
+ - Sistemin Memo'sunda **yalnız kişinin seçtiği** cevap verir (`internal/app/only_chosen.go`): Memo'nun kendi modeli yoksa sohbet bir cümleyle biter, biten aboneliğin yerine başka şirketinki geçmez, Claude/Codex sohbetinin adı ilk sözlerinden gelir.
++- **Claude aboneliği** yalnız Claude Code üzerinden: kendiliğinden kurulmaz, girişi açılmaz, cevap vermez; önce kişi Claude'u seçip programın adını söyleyen düğmeye basar (`agreed`, `first_subscription.go`). Sözleri `subs_own_*`, düğmeleri `own_program.dart`; karşılamadan çıkarmak için `setup.json` `services` içinden Claude'u silmek yeter. Modellerini program kendisi söyler (`agentcli.ClaudeModels`, `internal/app/claude_models.go`). CLIProxyAPI'ye elle açılmış Claude hesabı okunmaz ve kullanılmaz (`Manager.LeaveOut`).
+ - Denenmedi: gerçek hesapla giriş, gerçek Hale; başka portta dinleyen yerel model içeriden görünmez.
+ 
+ **5.3.0 yayımlandı — 24 Aralık**
+diff --git a/internal/agentcli/claude_code.go b/internal/agentcli/claude_code.go
+index 04275a6f..87bc624e 100644
+--- a/internal/agentcli/claude_code.go
++++ b/internal/agentcli/claude_code.go
+@@ -172,7 +172,7 @@ func (c *ClaudeCodeCLI) ChatCompletionStream(ctx context.Context, req provider.C
+ 	// itself documents) or a full model name; unvalidated here, same as
+ 	// every other pass-through flag in this file, since claude itself is the
+ 	// authority on what's valid.
+-	if req.Model != "" {
++	if req.Model != "" && req.Model != DefaultModel && req.Model != provider.DefaultModels[provider.ProviderClaudeCodeCLI] {
+ 		args = append(args, "--model", req.Model)
+ 	}
+ 	userMsg = withPicturePaths(userMsg, req.CLI.Pictures) // it reads them itself
+@@ -327,7 +327,7 @@ func parseStreamJSONLine(line []byte) (streamEvent, bool) {
+ 	case "result":
+ 		ev := streamEvent{sessionID: raw.SessionID, isFinal: true}
+ 		if raw.IsError {
+-			ev.errText = raw.Result
++			ev.errText = firstText(strings.TrimSpace(raw.Result), "it ended without an answer")
+ 		}
+ 		return ev, true
+ 	default:
+diff --git a/internal/agentcli/claude_models.go b/internal/agentcli/claude_models.go
+new file mode 100644
+index 00000000..32c85032
+--- /dev/null
++++ b/internal/agentcli/claude_models.go
+@@ -0,0 +1,123 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package agentcli
++
++import (
++	"bufio"
++	"context"
++	"encoding/json"
++	"errors"
++	"io"
++	"regexp"
++	"strings"
++	"time"
++)
++
++// Model is one that a program of another maker takes with --model. Name is empty where
++// the program gives none that says more than the ID.
++type Model struct {
++	ID   string `json:"id"`
++	Name string `json:"name,omitempty"`
++}
++
++// DefaultModel is the program's own choice: --model is not passed.
++const DefaultModel = "default"
++
++var modelID = regexp.MustCompile(`^[A-Za-z0-9][\w.:\[\]-]*$`)
++
++// claudeAsk is what an app that embeds Claude Code says first. The answer has the
++// models for this version and this account; no model is asked anything.
++const claudeAsk = `{"type":"control_request","request_id":"models","request":{"subtype":"initialize"}}` + "\n"
++
++// ClaudeModels asks the program at path which models it takes, its own choice first.
++func ClaudeModels(ctx context.Context, path string) ([]Model, error) {
++	ctx, cancel := context.WithCancel(ctx)
++	defer cancel()
++	cmd, ended, err := Prepare(ctx, Launch{ID: "claude-code", Path: path,
++		Args: []string{"-p", "--input-format", "stream-json", "--output-format", "stream-json", "--verbose"}})
++	if err != nil {
++		return nil, err
++	}
++	defer ended(false)
++	cmd.WaitDelay = time.Second
++	cmd.SysProcAttr = newSysProcAttr()
++	cmd.Cancel = func() error { return killProcessGroup(cmd) }
++	stdin, err := cmd.StdinPipe()
++	if err != nil {
++		return nil, err
++	}
++	stdout, err := cmd.StdoutPipe()
++	if err != nil {
++		return nil, err
++	}
++	if err := cmd.Start(); err != nil {
++		return nil, err
++	}
++	defer func() {
++		stdin.Close()
++		cancel()
++		_ = cmd.Wait()
++	}()
++	if _, err := io.WriteString(stdin, claudeAsk); err != nil {
++		return nil, err
++	}
++	lines := bufio.NewScanner(stdout)
++	lines.Buffer(make([]byte, 0, 64<<10), 4<<20)
++	for lines.Scan() {
++		if list := claudeModelsIn(lines.Bytes()); len(list) > 0 {
++			return list, nil
++		}
++	}
++	if ctx.Err() != nil {
++		return nil, ctx.Err()
++	}
++	return nil, errors.New("claude: it did not say which models it has")
++}
++
++func claudeModelsIn(line []byte) []Model {
++	var said struct {
++		Type     string `json:"type"`
++		Response struct {
++			Response struct {
++				Models []struct {
++					Value       string `json:"value"`
++					Resolved    string `json:"resolvedModel"`
++					DisplayName string `json:"displayName"`
++					Description string `json:"description"`
++				} `json:"models"`
++			} `json:"response"`
++		} `json:"response"`
++	}
++	if json.Unmarshal(line, &said) != nil || said.Type != "control_response" {
++		return nil
++	}
++	first := Model{ID: DefaultModel}
++	var list []Model
++	names := map[string]string{} // by the model behind the alias
++	resolved := ""
++	for _, m := range said.Response.Response.Models {
++		if m.Value == DefaultModel {
++			resolved = m.Resolved
++			continue
++		}
++		if !modelID.MatchString(m.Value) {
++			continue
++		}
++		// "Opus 5.6 · For complex work · $4/$20 per Mtok"
++		name, _, _ := strings.Cut(m.Description, " · ")
++		if m.DisplayName == "" || !strings.HasPrefix(name, m.DisplayName) || len(name) > 40 {
++			name = m.DisplayName
++		}
++		if names[m.Resolved] == "" {
++			names[m.Resolved] = name
++		}
++		list = append(list, Model{ID: m.Value, Name: name})
++	}
++	if len(list) == 0 {
++		return nil
++	}
++	if resolved != "" {
++		first.Name = names[resolved]
++	}
++	return append([]Model{first}, list...)
++}
+diff --git a/internal/agentcli/claude_models_test.go b/internal/agentcli/claude_models_test.go
+new file mode 100644
+index 00000000..3a22528e
+--- /dev/null
++++ b/internal/agentcli/claude_models_test.go
+@@ -0,0 +1,46 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package agentcli
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"slices"
++	"testing"
++	"time"
++)
++
++// What Claude Code 2.1.358 answered, shortened.
++const claudeSaid = `{"type":"control_response","response":{"subtype":"success","request_id":"models","response":{"models":[` +
++	`{"value":"default","resolvedModel":"claude-opus-5-6","displayName":"Default (recommended)","description":"Use the default model (currently Opus 5.6) · $4/$20 per Mtok"},` +
++	`{"value":"opus","resolvedModel":"claude-opus-5-6","displayName":"Opus","description":"Opus 5.6 · For complex work · $4/$20 per Mtok"},` +
++	`{"value":"--evil","displayName":"Evil","description":""},` +
++	`{"value":"haiku","resolvedModel":"claude-haiku-5-5","displayName":"Haiku","description":"Fast"}]}}}`
++
++func TestClaudeModels_AsTheProgramSaysThem(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "claude")
++	script := "#!/bin/sh\nread -r ask\ncase \"$ask\" in *initialize*) ;; *) exit 1 ;; esac\necho '{\"type\":\"system\"}'\nprintf '%s\\n' '" + claudeSaid + "'\nexec sleep 30\n"
++	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	began := time.Now()
++	got, err := ClaudeModels(context.Background(), path)
++	want := []Model{{"default", "Opus 5.6"}, {"opus", "Opus 5.6"}, {"haiku", "Haiku"}}
++	if err != nil || !slices.Equal(got, want) {
++		t.Errorf("%v %v, want %v", got, err, want)
++	}
++	if time.Since(began) > 10*time.Second {
++		t.Error("it waited for the program to end by itself")
++	}
++}
++
++func TestClaudeModels_NoAnswerIsAnError(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "claude")
++	if err := os.WriteFile(path, []byte("#!/bin/sh\necho '{\"type\":\"control_response\",\"response\":{\"response\":{\"models\":[]}}}'\n"), 0o755); err != nil {
++		t.Fatal(err)
++	}
++	if got, err := ClaudeModels(context.Background(), path); err == nil || got != nil {
++		t.Errorf("%v %v", got, err)
++	}
++}
+diff --git a/internal/app/app.go b/internal/app/app.go
+index 7ba61f76..a26188dd 100644
+--- a/internal/app/app.go
++++ b/internal/app/app.go
+@@ -416,7 +416,8 @@ type App struct {
+ 	tunnelOpenedLAN bool
+ 
+ 	// claudeCode is Claude Code itself, for a Claude subscription (subs_claude.go).
+-	claudeCode claudeCodeAccount
++	claudeCode      claudeCodeAccount
++	claudeModelList claudeModelList
+ 	// codexLogin signs in to Codex itself (assistants_signin.go).
+ 	codexLogin claudeCodeAccount
+ 	// assistantRuns are the answers that other assistants are giving now.
+@@ -860,6 +861,7 @@ func (a *App) Startup(ctx context.Context) {
+ 	// provider with the sidecar's current port/key. Never blocks startup.
+ 	goRecover("startSubscriptions", a.startSubscriptions)
+ 	goRecover("leadToSignIn", a.leadToSignIn)
++	goRecover("offerClaudeCode", a.offerClaudeCode)
+ 	tools.Configurator = a
+ 	tools.Routines = routineToolAdapter{a}
+ 	tools.FileSender = fileToolAdapter{a}
+diff --git a/internal/app/claude_models.go b/internal/app/claude_models.go
+new file mode 100644
+index 00000000..2f97556c
+--- /dev/null
++++ b/internal/app/claude_models.go
+@@ -0,0 +1,274 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"context"
++	"encoding/json"
++	"fmt"
++	"os"
++	"regexp"
++	"slices"
++	"strings"
++	"sync"
++	"time"
++
++	"memo/internal/agentcli"
++	"memo/internal/api"
++	"memo/internal/config"
++	"memo/internal/fileutil"
++	"memo/internal/logx"
++	"memo/internal/models"
++	"memo/internal/provider"
++)
++
++// The models of Claude Code. The program itself says which it takes, for its version
++// and the account that is signed in. The answer is kept in a file, so nothing has to
++// start before a list can be shown.
++
++type claudeModelList struct {
++	mu    sync.Mutex
++	known struct {
++		For    string           `json:"for"` // the program and the sign-in it was asked with
++		Models []agentcli.Model `json:"models"`
++	}
++	read  bool
++	busy  chan struct{} // closed when the program has answered
++	tried time.Time
++}
++
++const claudeModelsAgain = time.Minute // after a failure
++
++var claudeModelsLimit = 40 * time.Second
++
++func claudeModelsFile() string { return config.DataPath("claude-code", "models.json") }
++
++func claudeModelsKey(path string) string {
++	key := path
++	if st, err := os.Stat(path); err == nil {
++		key += "|" + st.ModTime().UTC().Format(time.RFC3339)
++	}
++	if home, err := os.UserHomeDir(); err == nil {
++		key += "|" + credentialsTime("claude-code", home).UTC().Format(time.RFC3339)
++	}
++	return key
++}
++
++// claudeModels is the list as it was last known. When it may have changed the program
++// is asked again meanwhile; only without any list the caller waits, up to wait.
++func (a *App) claudeModels(ctx context.Context, wait time.Duration) []agentcli.Model {
++	path, there := agentcli.Find("claude")
++	if cfg, ok := a.cliConfig(provider.ProviderClaudeCodeCLI); ok && strings.TrimSpace(cfg.BaseURL) != "" {
++		path, there = agentcli.Find(cfg.BaseURL)
++	}
++	if !there || agentcli.Usable() != nil {
++		return nil
++	}
++	l := &a.claudeModelList
++	key := claudeModelsKey(path)
++	l.mu.Lock()
++	if !l.read {
++		l.read = true
++		if raw, err := os.ReadFile(claudeModelsFile()); err == nil {
++			_ = json.Unmarshal(raw, &l.known)
++		}
++	}
++	if l.known.For != key && l.busy == nil && time.Since(l.tried) > claudeModelsAgain {
++		busy := make(chan struct{})
++		l.busy, l.tried = busy, time.Now()
++		goRecover("claudeModels", func() { a.askClaudeModels(path, key, busy) })
++	}
++	list, busy := slices.Clone(l.known.Models), l.busy
++	l.mu.Unlock()
++	if len(list) > 0 || busy == nil || wait <= 0 {
++		return list
++	}
++	select {
++	case <-busy:
++	case <-ctx.Done():
++	case <-time.After(wait):
++	}
++	l.mu.Lock()
++	defer l.mu.Unlock()
++	return slices.Clone(l.known.Models)
++}
++
++func (a *App) askClaudeModels(path, key string, busy chan struct{}) {
++	l := &a.claudeModelList
++	defer func() {
++		l.mu.Lock()
++		l.busy = nil
++		l.mu.Unlock()
++		close(busy)
++	}()
++	ctx, cancel := context.WithTimeout(a.lifecycle(), claudeModelsLimit)
++	defer cancel()
++	list, err := agentcli.ClaudeModels(ctx, path)
++	if err != nil {
++		logx.Printf("claude: the models: %v", err)
++		return
++	}
++	l.mu.Lock()
++	l.known.For, l.known.Models, l.tried = key, list, time.Time{}
++	raw, err := json.Marshal(l.known)
++	l.mu.Unlock()
++	if err == nil {
++		if err = os.MkdirAll(config.DataPath("claude-code"), 0o700); err == nil {
++			err = fileutil.AtomicWrite(claudeModelsFile(), raw, 0o600)
++		}
++	}
++	if err != nil {
++		logx.Printf("claude: %v", err)
++	}
++}
++
++// claudeModelOf turns what is stored into an entry of the list: before there was one
++// the name of the program stood for its own choice.
++func claudeModelOf(stored string) string {
++	if stored == "" || stored == provider.DefaultModels[provider.ProviderClaudeCodeCLI] {
++		return agentcli.DefaultModel
++	}
++	return stored
++}
++
++func (a *App) claudeProviderModels(ctx context.Context, cfg provider.ProviderConfig) ([]models.ProviderModel, string) {
++	// A first answer takes the program a few seconds. A list that opens does not wait
++	// for it, it asks again soon (fresh=1).
++	list := a.claudeModels(ctx, max(300*time.Millisecond, 4*models.QuotaWaitFromContext(ctx)))
++	if len(list) == 0 {
++		list = []agentcli.Model{{ID: agentcli.DefaultModel}}
++	}
++	out := make([]models.ProviderModel, 0, len(list))
++	for _, m := range list {
++		out = append(out, models.ProviderModel{ID: m.ID, Name: m.Name, OwnedBy: "claude"})
++	}
++	return out, claudeModelOf(cfg.Model)
++}
++
++// checkClaudeModel is nil for a model that the program takes, as far as that is known.
++func (a *App) checkClaudeModel(model string) error {
++	list := a.claudeModels(context.Background(), 0)
++	if model == agentcli.DefaultModel || len(list) == 0 || slices.ContainsFunc(list, func(m agentcli.Model) bool { return m.ID == model }) {
++		return nil
++	}
++	return &WordedError{code: codeModelRefused, text: fmt.Sprintf(a.t(
++		"Claude'da %s adında bir model yok. Listeden bir model seç.", "Claude has no model called %s. Choose one from the list."), model)}
++}
++
++// modelForProgram is the model that the program of another maker answers this chat
++// with: the one chosen in the chat, else the last one chosen for Claude. "" leaves it
++// to the program.
++func (a *App) modelForProgram(chatID, cliType string) string {
++	model := a.GetChatCLIModel(chatID)
++	if provider.ProviderType(cliType) != provider.ProviderClaudeCodeCLI {
++		return model
++	}
++	if model == "" {
++		if cfg, ok := a.cliConfig(provider.ProviderClaudeCodeCLI); ok {
++			model = cfg.Model
++		}
++	}
++	if model = claudeModelOf(model); model == agentcli.DefaultModel {
++		return ""
++	}
++	return model
++}
++
++const codeModelRefused = "model_refused"
++
++// modelRefused finds in the words of Claude Code that the account may not use the
++// model, or that it is gone.
++var modelRefused = regexp.MustCompile(`(?i)issue with the selected model|may not have access to it|is not available with the Claude|is not available for your account|is restricted by your organization's settings`)
++
++func (a *App) modelRefusedText(chatID, model string) string {
++	name := model
++	for _, m := range a.claudeModels(context.Background(), 0) {
++		if m.ID == claudeModelOf(model) && m.Name != "" {
++			name = m.Name
++		}
++	}
++	if name == "" {
++		return a.t("Claude hesabın seçili modeli kullanamıyor. Model listesinden başka bir Claude modeli seç.",
++			"Your Claude account cannot use the chosen model. Choose another Claude model in the model list.")
++	}
++	return fmt.Sprintf(a.t("Claude hesabın %s modelini kullanamıyor; aboneliğin onu kapsamıyor olabilir. Model listesinden başka bir Claude modeli seç.",
++		"Your Claude account cannot use %s; your subscription may not include it. Choose another Claude model in the model list."), name)
++}
++
++// ── /model in a chat ─────────────────────────────────────────────────────
++
++var modelCommand = regexp.MustCompile(`^/model(?:\s+(\S.*?))?\s*$`)
++
++// claudeModelTurn answers /model in a chat with Claude, wherever it is written: the
++// list, or the change. nil means that the message is something else.
++func (a *App) claudeModelTurn(ctx context.Context, chatID, cliType, said string) <-chan api.StreamChunk {
++	parts := modelCommand.FindStringSubmatch(strings.TrimSpace(said))
++	if parts == nil || provider.ProviderType(cliType) != provider.ProviderClaudeCodeCLI {
++		return nil
++	}
++	list := a.claudeModels(ctx, 15*time.Second)
++	if len(list) == 0 {
++		return nil // Claude Code answers it as well as it can
++	}
++	name := func(m agentcli.Model) string {
++		if m.ID != agentcli.DefaultModel {
++			return firstNonBlank(m.Name, m.ID)
++		}
++		if m.Name == "" {
++			return a.t("Varsayılan", "Default")
++		}
++		return a.t("Varsayılan", "Default") + " (" + m.Name + ")"
++	}
++	var hits []agentcli.Model
++	query := strings.ToLower(parts[1])
++	for _, m := range list {
++		if query != "" && strings.EqualFold(m.ID, query) {
++			hits = []agentcli.Model{m}
++			break
++		}
++		if query != "" && strings.Contains(strings.ToLower(m.ID+" "+name(m)), query) {
++			hits = append(hits, m)
++		}
++	}
++	text := ""
++	if len(hits) == 1 {
++		if err := a.useClaudeModel(chatID, hits[0].ID); err != nil {
++			return errStreamChunk("⚠️ " + err.Error())
++		}
++		text = fmt.Sprintf(a.t("Bu sohbeti artık %s yanıtlıyor. Claude ile yeni sohbetler de onunla başlar.",
++			"%s answers this chat from now on. New chats with Claude begin with it too."), name(hits[0]))
++	} else {
++		now := claudeModelOf(a.modelForProgram(chatID, cliType))
++		var b strings.Builder
++		if query != "" {
++			fmt.Fprintf(&b, a.t("“%s” bir modeli göstermiyor. ", "“%s” does not name one model. "), parts[1])
++		}
++		b.WriteString(a.t("Claude'un modelleri:", "Claude's models:") + "\n\n")
++		for _, m := range list {
++			fmt.Fprintf(&b, "- %s: `/model %s`", name(m), m.ID)
++			if m.ID == now {
++				b.WriteString(a.t(" (şimdiki)", " (now)"))
++			}
++			b.WriteByte('\n')
++		}
++		text = strings.TrimSpace(b.String())
++	}
++	sm := a.getSessionManager()
++	sm.AddMessageToSession(chatID, "user", said, "", "")
++	sm.AddMessageToSession(chatID, "assistant", text, "", "")
++	ch := make(chan api.StreamChunk, 2)
++	ch <- api.StreamChunk{Content: text}
++	ch <- api.StreamChunk{Done: true, FinishReason: "stop"}
++	close(ch)
++	return ch
++}
++
++// useClaudeModel remembers a choice for the chat and for the next ones.
++func (a *App) useClaudeModel(chatID, model string) error {
++	if cfg, ok := a.cliConfig(provider.ProviderClaudeCodeCLI); ok {
++		if err := a.SetProviderModel(cfg.Name, model); err != nil {
++			return err
++		}
++	}
++	return a.SetChatCLIModel(chatID, model)
++}
+diff --git a/internal/app/claude_models_test.go b/internal/app/claude_models_test.go
+new file mode 100644
+index 00000000..02aea675
+--- /dev/null
++++ b/internal/app/claude_models_test.go
+@@ -0,0 +1,237 @@
++// SPDX-License-Identifier: AGPL-3.0-or-later
++
++package app
++
++import (
++	"context"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"memo/internal/cliproxy"
++	"memo/internal/config"
++	"memo/internal/models"
++	"memo/internal/provider"
++)
++
++// claudeWithModels says which models it has, and refuses Opus like an account whose
++// plan does not include it.
++const claudeWithModels = `
++case "$*" in *"--input-format stream-json"*) read -r ask; echo x >> ~/asked
++printf '%s\n' '{"type":"control_response","response":{"response":{"models":[{"value":"default","resolvedModel":"s"},{"value":"opus","resolvedModel":"o","displayName":"Opus","description":"Opus 5.6 · x"},{"value":"sonnet","resolvedModel":"s","displayName":"Sonnet","description":"Sonnet 5.6 · x"}]}}}'
++exit ;; esac
++printf '%s\n' "$*" >> ~/runs
++case "$*" in
++*"--model opus"*) say="There's an issue with the selected model (opus). It may not exist or you may not have access to it."; error=true ;;
++*nothing*) echo '{"type":"result","session_id":"s1","is_error":false,"result":""}'; exit ;;
++*) say="Hello."; error=false ;;
++esac
++printf '%s\n' "{\"type\":\"assistant\",\"message\":{\"content\":[{\"type\":\"text\",\"text\":\"$say\"}]}}"
++printf '%s\n' "{\"type\":\"result\",\"session_id\":\"s1\",\"is_error\":$error,\"result\":\"$say\"}"
++`
++
++func claudeRuns(home string) string {
++	raw, _ := os.ReadFile(filepath.Join(home, "data", "assistants", "claude-code", "home", "runs"))
++	return string(raw)
++}
++
++func TestClaudeModels_OfferedRememberedAndPassedOn(t *testing.T) {
++	a, sm, home := assistantHome(t)
++	a.lifecycleCtx = t.Context()
++	onlyClaudeCode(t)
++	readyClaude(t, home, claudeWithModels)
++	a.offerClaudeCode()
++	if a.cfg.ActiveProvider != "" {
++		t.Fatal("being signed in made Claude answer for Memo")
++	}
++	ctx := models.WithQuotaWait(context.Background(), 5*time.Second)
++	list, current, err := a.ListProviderModels(ctx, claudeCodeName)
++	if err != nil || current != "default" || len(list) != 3 || list[0].Name != "Sonnet 5.6" || list[1].ID != "opus" || list[1].Name != "Opus 5.6" {
++		t.Fatalf("%+v, now %q, %v", list, current, err)
++	}
++	if err := a.SetProviderModel(claudeCodeName, "gpt-5"); err == nil {
++		t.Error("a model that Claude does not have was taken")
++	}
++	// The default for Claude: a chat without a choice of its own follows it.
++	first, err := a.NewChatWith("claude-code", false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := a.SetProviderModel(claudeCodeName, "sonnet"); err != nil {
++		t.Fatal(err)
++	}
++	if answer, _, last := ask(t, a, first, "hi", nil); answer != "Hello." || last.Error != "" || !strings.Contains(claudeRuns(home), "--model sonnet") {
++		t.Errorf("%q %+v, runs: %s", answer, last, claudeRuns(home))
++	}
++	// One that the plan does not include, chosen for this chat only.
++	if err := a.SetChatCLIModel(first, "opus"); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, last := ask(t, a, first, "again", nil); last.ErrorCode != codeModelRefused || !strings.Contains(last.Error, "Opus 5.6") {
++		t.Errorf("refused: %+v", last)
++	}
++	msgs := sm.GetActiveMessagesForSession(first)
++	if said := msgs[len(msgs)-1].Content; strings.Contains(said, "issue with the selected") || !strings.Contains(said, "Opus 5.6") {
++		t.Errorf("saved: %q", said)
++	}
++	// No answer at all is said too.
++	if err := a.SetChatCLIModel(first, "sonnet"); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, last := ask(t, a, first, "nothing", nil); last.Error == "" || !last.Done {
++		t.Errorf("an empty answer: %+v", last)
++	}
++	if err := a.SetChatCLIModel(first, "default"); err != nil {
++		t.Fatal(err)
++	}
++	ask(t, a, first, "hello", nil)
++	if runs := strings.Split(strings.TrimSpace(claudeRuns(home)), "\n"); strings.Contains(runs[len(runs)-1], "--model") {
++		t.Errorf("its own choice was passed on: %s", runs[len(runs)-1])
++	}
++	// Another program does not get Claude's model.
++	if err := a.SetChatCLIProvider(first, string(provider.ProviderCodexCLI)); err != nil || a.GetChatCLIModel(first) != "" {
++		t.Errorf("Codex would get %q, %v", a.GetChatCLIModel(first), err)
++	}
++	// A new start of Memo knows the list without starting the program.
++	b := &App{cfg: a.cfg, providerCfgMgr: a.providerCfgMgr}
++	if got := b.claudeModels(context.Background(), 0); len(got) != 3 {
++		t.Errorf("after a restart: %v", got)
++	}
++}
++
++func TestClaudeModels_CommandInTheChat(t *testing.T) {
++	for lang, words := range map[string][3]string{
++		"en": {"Claude's models:", "Sonnet 5.6 answers this chat", "does not name one model"},
++		"tr": {"Claude'un modelleri:", "Bu sohbeti artık Sonnet 5.6", "bir modeli göstermiyor"},
++	} {
++		t.Run(lang, func(t *testing.T) {
++			a, _, home := assistantHome(t)
++			a.cfg.Identity.UILanguage = lang
++			a.lifecycleCtx = t.Context()
++			onlyClaudeCode(t)
++			readyClaude(t, home, claudeWithModels)
++			a.offerClaudeCode()
++			chat, err := a.NewChatWith("claude-code", false)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if answer, _, _ := ask(t, a, chat, "/model", nil); !strings.Contains(answer, words[0]) || !strings.Contains(answer, "`/model opus`") {
++				t.Errorf("list: %q", answer)
++			}
++			if answer, _, _ := ask(t, a, chat, "/model Sonnet", nil); !strings.Contains(answer, words[1]) {
++				t.Errorf("choice: %q", answer)
++			}
++			if cfg, _ := a.cliConfig(provider.ProviderClaudeCodeCLI); a.GetChatCLIModel(chat) != "sonnet" || cfg.Model != "sonnet" {
++				t.Errorf("chat %q, default %q", a.GetChatCLIModel(chat), cfg.Model)
++			}
++			if answer, _, _ := ask(t, a, chat, "/model 5.6", nil); !strings.Contains(answer, words[2]) {
++				t.Errorf("unclear: %q", answer)
++			}
++			if claudeRuns(home) != "" {
++				t.Error("a command was sent as a question")
++			}
++		})
++	}
++}
++
++// ── the sidecar beside Claude Code ───────────────────────────────────────
++
++func onlyClaudeCode(t *testing.T) {
++	t.Helper()
++	old := claudeCodeOnly
++	claudeCodeOnly = func() bool { return true }
++	t.Cleanup(func() { claudeCodeOnly = old })
++}
++
++// A sign-in to Claude made by hand in the sidecar stays as it is, is said and not used.
++func TestSidecar_ClaudeSignedInByHandIsSaidAndNotUsed(t *testing.T) {
++	a := syncApp(t)
++	fastSubs(t)
++	onlyClaudeCode(t)
++	t.Setenv("HOME", t.TempDir())
++	onlyPrograms(t, "sh")
++	if st := a.SubscriptionsState(t.Context()); len(st.NotUsed) != 0 || strings.Join(st.Providers, " ") != "codex antigravity claude" {
++		t.Errorf("before: %+v", st)
++	}
++	file := filepath.Join(config.DataPath("cliproxy"), "auth", "claude-deniz@example.org.json")
++	secret := `{"type":"claude","email":"deniz@example.org","access_token":"secret"}`
++	put(t, file, secret, 0o600)
++	if err := a.syncSubscriptions(t.Context()); err != nil {
++		t.Fatal(err)
++	}
++	st := a.SubscriptionsState(t.Context())
++	if strings.Join(st.NotUsed, "") != "claude" || len(st.Accounts) != 0 || len(st.Models) != 0 || st.Running {
++		t.Errorf("Claude alone: %+v", st)
++	}
++	if raw, err := os.ReadFile(file); err != nil || string(raw) != secret {
++		t.Errorf("the file was changed: %s %v", raw, err)
++	}
++}
++
++func TestSidecar_ClaudeOfTheirOwnProxyIsSaid(t *testing.T) {
++	a := syncApp(t)
++	onlyClaudeCode(t)
++	t.Setenv("HOME", t.TempDir())
++	put(t, filepath.Join(os.Getenv("HOME"), ".cli-proxy-api", "claude-deniz@example.org.json"), "x", 0o600)
++	if !a.claudeInSidecar() {
++		t.Error("not noticed")
++	}
++}
++
++// Claude is Memo's own model, and somebody signs in to ChatGPT too: its models are
++// there to choose, and Claude goes on answering.
++func TestSidecar_OthersModelsAreThereBesideClaude(t *testing.T) {
++	a := syncApp(t)
++	fastSubs(t)
++	onlyClaudeCode(t)
++	t.Setenv("HOME", t.TempDir())
++	onlyPrograms(t, "sh")
++	a.useClaudeCode()
++	a.SetActiveProvider(claudeCodeName)
++	for _, who := range []string{"claude", "codex", "antigravity"} {
++		put(t, filepath.Join(config.DataPath("cliproxy"), "auth", who+"-deniz@example.org.json"), `{"type":"`+who+`","email":"deniz@example.org"}`, 0o600)
++	}
++	if err := a.syncSubscriptions(t.Context()); err != nil {
++		t.Fatal(err)
++	}
++	list, _, err := a.ListProviderModels(t.Context(), subsProviderName)
++	owners := map[string]bool{}
++	for _, m := range list {
++		owners[m.OwnedBy] = true
++	}
++	if err != nil || !owners["codex"] || !owners["antigravity"] || owners["claude"] {
++		t.Errorf("%+v %v", list, err)
++	}
++	if a.GetActiveProvider() != claudeCodeName {
++		t.Errorf("%q answers now", a.GetActiveProvider())
++	}
++}
++
++// Somebody chose Claude while installing, and Claude Code is signed in on this computer.
++func TestClaude_DoesNotAnswerBeforeTheYes(t *testing.T) {
++	a, _, home := assistantHome(t)
++	a.lifecycleCtx = t.Context()
++	onlyClaudeCode(t)
++	readyClaude(t, home, `case "$1 $2" in "auth status") echo '{"loggedIn":true}' ;; esac`)
++	if err := os.MkdirAll(config.ConfigDir(), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	if err := (chosenService{Service: cliproxy.ProviderClaude, Shown: true}).save(); err != nil {
++		t.Fatal(err)
++	}
++	a.offerClaudeCode()
++	a.leadToSignIn()
++	if a.GetActiveProvider() != "" {
++		t.Fatalf("%q answers", a.GetActiveProvider())
++	}
++	if _, ok := a.cliConfig(provider.ProviderClaudeCodeCLI); !ok {
++		t.Error("it cannot be chosen")
++	}
++	agreeToClaude()
++	a.leadToSignIn()
++	if a.GetActiveProvider() != claudeCodeName {
++		t.Errorf("after the yes %q answers", a.GetActiveProvider())
++	}
++}
+diff --git a/internal/app/cli_stream.go b/internal/app/cli_stream.go
+index d652ad49..7e731208 100644
+--- a/internal/app/cli_stream.go
++++ b/internal/app/cli_stream.go
+@@ -7,6 +7,7 @@ import (
+ 	"errors"
+ 	"fmt"
+ 	"strings"
++	"time"
+ 
+ 	"memo/internal/agent"
+ 	"memo/internal/agent/tools"
+@@ -121,6 +122,18 @@ func (a *App) SetChatCodeSubMode(chatID string, subMode *string) error {
+ // CLI mode. Empty means the CLI has no override list available right now
+ // (e.g. Codex before its own models_cache.json exists), not an error.
+ func (a *App) ListCLIModels(cliType string) []string {
++	if provider.ProviderType(cliType) == provider.ProviderClaudeCodeCLI {
++		if list := a.claudeModels(context.Background(), 12*time.Second); len(list) > 1 {
++			ids := make([]string, 0, len(list))
++			for _, m := range list[1:] { // the first stands for no choice
++				ids = append(ids, m.ID)
++			}
++			return ids
++		}
++		if onlyChosen() {
++			return nil
++		}
++	}
+ 	return agentcli.AvailableModels(provider.ProviderType(cliType))
+ }
+ 
+@@ -253,6 +266,12 @@ func (a *App) sendCLITurn(ctx context.Context, chatID, userMsg string, file *cli
+ 		}
+ 	}
+ 
++	if file == nil {
++		if answered := a.claudeModelTurn(ctx, chatID, cliType, userMsg); answered != nil {
++			return answered
++		}
++	}
++
+ 	jobBase := a.lifecycleCtx
+ 	if jobBase == nil {
+ 		// Only happens outside a real Startup() (unit tests constructing a
+@@ -276,7 +295,7 @@ func (a *App) sendCLITurn(ctx context.Context, chatID, userMsg string, file *cli
+ 	req := provider.ChatRequest{
+ 		ResumeSessionID: sm.GetCLISessionID(chatID, cliType),
+ 		WorkDir:         sm.GetCLIWorkdir(chatID),
+-		Model:           sm.GetCLIModel(chatID),
++		Model:           a.modelForProgram(chatID, cliType),
+ 	}
+ 	prompt, fileDone := userMsg, func() {}
+ 	if file == nil {
+@@ -398,9 +417,12 @@ func (a *App) sendCLITurn(ctx context.Context, chatID, userMsg string, file *cli
+ 					assistantsChanged()
+ 					last.Error, last.ErrorCode = "⚠️ "+a.signInNeeded(other).Error(), codeAssistantNotReady
+ 				}
++				if known && other.id == "claude-code" && modelRefused.MatchString(chunk.Error) {
++					last.Error, last.ErrorCode = "⚠️ "+a.modelRefusedText(chatID, req.Model), codeModelRefused
++				}
+ 				partial, events := turn.end()
+ 				saved := last.Error
+-				if partial != "" {
++				if partial != "" && strings.TrimSpace(partial) != strings.TrimSpace(chunk.Error) {
+ 					saved = partial + "\n\n" + saved
+ 				}
+ 				a.recordStreamError(cliCtx, userMsg, saved, chatID, events)
+@@ -426,6 +448,13 @@ func (a *App) sendCLITurn(ctx context.Context, chatID, userMsg string, file *cli
+ 		// Also without an explicit Done chunk the terminal one must be sent (AGENTS.md
+ 		// streaming gotcha), or the frontend waits forever.
+ 		answer, events := turn.end()
++		if answer == "" && len(events) == 0 && known && req.Model != "" && onlyChosen() {
++			msg := "⚠️ " + fmt.Sprintf(a.t("%s bir yanıt vermedi. Yeniden dene ya da model listesinden başka bir model seç.",
++				"%s gave no answer. Try again, or choose another model in the model list."), other.name)
++			a.recordStreamError(cliCtx, userMsg, msg, chatID, nil)
++			send(api.StreamChunk{Error: msg, Done: true})
++			return
++		}
+ 		save(answer, events)
+ 		if answer != "" {
+ 			send(api.StreamChunk{Content: answer})
+diff --git a/internal/app/first_setup.go b/internal/app/first_setup.go
+index fb226300..d3583f12 100644
+--- a/internal/app/first_setup.go
++++ b/internal/app/first_setup.go
+@@ -75,8 +75,7 @@ type SetupCatalogue struct {
+ 	} `json:"providers"`
+ 	Models   []SetupModel `json:"models"`
+ 	Services []struct {
+-		ID    string `json:"id"`
+-		Agent string `json:"agent"` // the maker's own program, where the subscription works in no other
++		ID string `json:"id"`
+ 		// DuringInstall: the service can be signed in to with a second device.
+ 		DuringInstall bool `json:"during_install"`
+ 	} `json:"services"`
+diff --git a/internal/app/first_subscription.go b/internal/app/first_subscription.go
+index 3d0711cb..582f5bf0 100644
+--- a/internal/app/first_subscription.go
++++ b/internal/app/first_subscription.go
+@@ -31,6 +31,9 @@ type chosenService struct {
+ 	// Shown is set when the page was opened. Closing it puts the sign-in off; from
+ 	// then on it waits in the settings and nothing opens by itself.
+ 	Shown bool `json:"shown"`
++	// Agreed: the person pressed the button that names the maker's own program. A
++	// service that works through one does not answer before that.
++	Agreed bool `json:"agreed,omitempty"`
+ }
+ 
+ func chosenServiceFile() string { return filepath.Join(config.ConfigDir(), "sign-in.json") }
+@@ -48,6 +51,18 @@ func (c chosenService) save() error {
+ 	return fileutil.AtomicWrite(chosenServiceFile(), raw, 0o600)
+ }
+ 
++// agreeToClaude notes the yes to Claude Code of a person who chose it for Memo.
++func agreeToClaude() {
++	c, ok := readChosenService()
++	if !ok || c.Service != cliproxy.ProviderClaude || c.Agreed {
++		return
++	}
++	c.Agreed = true
++	if err := c.save(); err != nil {
++		logx.Printf("subs: %v", err)
++	}
++}
++
+ func (s *firstSetup) prepareSubscription(c SetupCatalogue, id string, state *signin.State) error {
+ 	if id == "" {
+ 		return &SetupProblem{"service_missing", "Aboneliğinin hangi hizmette olduğunu seç.", "Choose the service your subscription is with."}
+@@ -66,9 +81,8 @@ func (s *firstSetup) prepareSubscription(c SetupCatalogue, id string, state *sig
+ 				s.service.Shown = true
+ 			}
+ 		}
+-		if service.Agent != "" {
+-			s.agents = append(s.agents, service.Agent) // the program that the sign-in happens in
+-		}
++		// A program that the sign-in happens in is not fetched for the choice alone: the
++		// welcome says that it is needed, and the button there brings it.
+ 		return nil
+ 	}
+ 	return &SetupProblem{"unknown_service", "Bu hizmet listede yok.", "This service is not in the list."}
+@@ -118,6 +132,10 @@ func agentsOnlyFile() string { return filepath.Join(config.ConfigDir(), "agents-
+ func noteAgentsOnly() error { return fileutil.AtomicWrite(agentsOnlyFile(), nil, 0o600) }
+ 
+ func hasCredential(service string) bool {
++	if service == cliproxy.ProviderClaude && claudeCodeOnly() {
++		home, err := os.UserHomeDir()
++		return err == nil && claudeSignedIn(home)
++	}
+ 	return slices.ContainsFunc(cliproxy.New(config.DataPath("cliproxy")).Accounts(), func(a cliproxy.Account) bool { return a.Provider == service })
+ }
+ 
+diff --git a/internal/app/first_subscription_test.go b/internal/app/first_subscription_test.go
+index 5bd678a1..97c6d3fd 100644
+--- a/internal/app/first_subscription_test.go
++++ b/internal/app/first_subscription_test.go
+@@ -47,7 +47,7 @@ func TestSetUp_SubscriptionWaitsForTheSignIn(t *testing.T) {
+ 	if !res.OK || !res.Configured || res.Pending != "sign_in" {
+ 		t.Fatalf("result = %+v", res)
+ 	}
+-	if got := strings.Join(agentsToFetch(t), " "); got != "claude-code opencode" {
++	if got := strings.Join(agentsToFetch(t), " "); got != "opencode" { // Claude Code waits for a yes
+ 		t.Errorf("agents = %s", got)
+ 	}
+ 	if st := SetupStatus(c); st.Mode != "subscription" || st.Provider != "claude" || st.Pending != "sign_in" || !st.Configured {
+@@ -165,6 +165,9 @@ func TestClaude_SignsInToClaudeCodeItself(t *testing.T) {
+ 		}
+ 	}
+ 	st := a.SubscriptionsState(context.Background())
++	if len(st.ToInstall) != 0 {
++		t.Errorf("it is there and would be installed: %v", st.ToInstall)
++	}
+ 	if len(st.Accounts) != 1 || st.Accounts[0].Email != "deniz@example.org" {
+ 		t.Errorf("accounts = %+v", st.Accounts)
+ 	}
+@@ -193,11 +196,33 @@ func TestClaude_IsFetchedFirstWhenMissing(t *testing.T) {
+ 	if _, err := a.StartSubscriptionLogin("claude"); err == nil || !strings.Contains(err.Error(), "being fetched") {
+ 		t.Errorf("error = %v", err)
+ 	}
++	if st := a.SubscriptionsState(context.Background()); len(st.ToInstall) != 1 || st.ToInstall[0] != "claude" {
++		t.Errorf("the window does not know that it is missing: %+v", st)
++	}
+ 	if got := agentsToFetch(t); len(got) != 1 || got[0] != "claude-code" {
+ 		t.Errorf("to fetch = %v", got)
+ 	}
+ }
+ 
++// A ChatGPT subscription works inside Memo: neither the choice nor the sign-in brings
++// OpenAI's own program.
++func TestCodexSubscription_FetchesNoProgram(t *testing.T) {
++	a := syncApp(t)
++	t.Setenv("HOME", t.TempDir())
++	onlyPrograms(t, "sh")
++	only := claudeCodeOnly
++	claudeCodeOnly = func() bool { return true }
++	t.Cleanup(func() { claudeCodeOnly = only })
++	url, err := a.StartSubscriptionLoginPage("codex")
++	if err != nil || url == "" {
++		t.Fatalf("page = %q, %v", url, err)
++	}
++	t.Cleanup(a.CancelSubscriptionLogin)
++	if got := agentsToFetch(t); len(got) != 0 {
++		t.Errorf("to fetch = %v", got)
++	}
++}
++
+ // replaceClaude changes what `claude auth login` does.
+ func replaceClaude(t *testing.T, login string) {
+ 	t.Helper()
+diff --git a/internal/app/model_switch.go b/internal/app/model_switch.go
+index c3689c21..57f72135 100644
+--- a/internal/app/model_switch.go
++++ b/internal/app/model_switch.go
+@@ -49,6 +49,13 @@ func (a *App) ModelChoices(ctx context.Context) []ModelChoice {
+ 				out = append(out, a.subsChoices(ctx, cfg, active)...)
+ 				continue
+ 			}
++			if cfg.Type == provider.ProviderClaudeCodeCLI {
++				list, current := a.claudeProviderModels(ctx, cfg)
++				for _, m := range list {
++					out = append(out, ModelChoice{Provider: cfg.Name, Model: m.ID, Group: cfg.Name, Active: active == cfg.Name && m.ID == current})
++				}
++				continue
++			}
+ 			if strings.TrimSpace(cfg.Model) == "" {
+ 				continue
+ 			}
+diff --git a/internal/app/only_chosen.go b/internal/app/only_chosen.go
+index 0b1b6e2d..980bece8 100644
+--- a/internal/app/only_chosen.go
++++ b/internal/app/only_chosen.go
+@@ -272,7 +272,7 @@ func (a *App) restSubscriptions() {
+ // somebody has signed in to it and as long as nothing else was chosen since.
+ func (a *App) useChosenService() {
+ 	c, ok := readChosenService()
+-	if !ok || !onlyChosen() || a.cfg == nil || a.GetActiveProvider() != "" || a.hasLocalModel() || !a.signedIn(c.Service) {
++	if !ok || c.Service == cliproxy.ProviderClaude && !c.Agreed || !onlyChosen() || a.cfg == nil || a.GetActiveProvider() != "" || a.hasLocalModel() || !a.signedIn(c.Service) {
+ 		return
+ 	}
+ 	a.useService(a.lifecycle(), c.Service, "")
+diff --git a/internal/app/subs.go b/internal/app/subs.go
+index 65f89aed..a6760d3b 100644
+--- a/internal/app/subs.go
++++ b/internal/app/subs.go
+@@ -38,6 +38,7 @@ func (a *App) subsManager() *cliproxy.Manager {
+ 	defer a.subsMu.Unlock()
+ 	if a.subs == nil {
+ 		a.subs = cliproxy.New(config.DataPath("cliproxy"))
++		a.subs.LeaveOut = func(p string) bool { return p == cliproxy.ProviderClaude && claudeCodeOnly() }
+ 	}
+ 	return a.subs
+ }
+@@ -536,9 +537,18 @@ func (a *App) SetProviderModel(name, model string) error {
+ 	}
+ 	for _, p := range a.providerCfgMgr.GetAll() {
+ 		if p.Name == name {
++			if p.Type == provider.ProviderClaudeCodeCLI {
++				if err := a.checkClaudeModel(model); err != nil {
++					return err
++				}
++			}
+ 			if p.Model == model {
+ 				return nil
+ 			}
++			if provider.IsCLI(p.Type) { // it has no list of its own to keep
++				p.Model = model
++				return a.UpdateProvider(p)
++			}
+ 			if p.Model != "" && p.ModelKind(p.Model) == "" || len(p.Models) == 0 && p.Model != "" {
+ 				p.Models = append(p.Models, provider.ConfiguredModel{ID: p.Model})
+ 			}
+@@ -623,6 +633,11 @@ func (a *App) ListProviderModels(ctx context.Context, name string) ([]models.Pro
+ 		return out, current, nil
+ 	}
+ 
++	if cfg.Type == provider.ProviderClaudeCodeCLI {
++		list, current := a.claudeProviderModels(ctx, cfg)
++		return list, current, nil
++	}
++
+ 	key := name + "|" + string(cfg.Type) + "|" + cfg.BaseURL
+ 	a.provModelsMu.Lock()
+ 	if e, ok := a.provModels[key]; ok && time.Since(e.at) < providerModelsTTL {
+diff --git a/internal/app/subs_claude.go b/internal/app/subs_claude.go
+index de529106..904f219f 100644
+--- a/internal/app/subs_claude.go
++++ b/internal/app/subs_claude.go
+@@ -11,6 +11,7 @@ import (
+ 	"os"
+ 	"path/filepath"
+ 	"regexp"
++	"slices"
+ 	"strings"
+ 	"sync"
+ 	"time"
+@@ -336,7 +337,13 @@ func (a *App) startClaudeLogin(who string, open bool) (string, error) {
+ 		return "", &models.SubscriptionPreparing{Text: a.t("Claude aboneliği Claude Code ile çalışır ve o şimdi indiriliyor. Birkaç dakika sonra yeniden dene.",
+ 			"A Claude subscription works with Claude Code, which is being fetched now. Try again in a few minutes.")}
+ 	}
+-	url, err := a.claudeCode.startLogin(a.lifecycle(), claudeLogin(who, claude), a.useClaudeCode)
++	if who == cliproxy.ProviderClaude {
++		agreeToClaude()
++	}
++	url, err := a.claudeCode.startLogin(a.lifecycle(), claudeLogin(who, claude), func() {
++		a.useClaudeCode()
++		a.claudeModels(a.lifecycle(), 0) // so that the list is there when it is opened
++	})
+ 	return a.showLoginPage("Claude", url, err, open)
+ }
+ 
+@@ -412,9 +419,41 @@ func (a *App) logoutClaude() error {
+ 	return nil
+ }
+ 
++// claudeInSidecar reports whether somebody signed in to Claude for CLIProxyAPI by hand,
++// for Memo's or for one of their own. Only the names of the files are looked at.
++func (a *App) claudeInSidecar() bool {
++	if slices.Contains(a.subsManager().LeftOut(), cliproxy.ProviderClaude) {
++		return true
++	}
++	home, err := os.UserHomeDir()
++	if err != nil {
++		return false
++	}
++	found, _ := filepath.Glob(filepath.Join(home, ".cli-proxy-api", cliproxy.ProviderClaude+"-*.json"))
++	return len(found) > 0
++}
++
++// offerClaudeCode puts Claude Code into the list of models when somebody is signed in
++// to it already. Nothing answers with it until the person picks it there.
++func (a *App) offerClaudeCode() {
++	home, err := os.UserHomeDir()
++	if _, there := agentcli.Find("claude"); err != nil || !there || !claudeCodeOnly() || !claudeSignedIn(home) {
++		return
++	}
++	a.useClaudeCode()
++}
++
+ // withClaudeCode puts the sign-in of Claude Code into the state of the settings page.
+ func (a *App) withClaudeCode(ctx context.Context, st models.SubscriptionsState) models.SubscriptionsState {
+ 	st.ThroughOwnProgram = []string{cliproxy.ProviderClaude}
++	if _, there := agentcli.Find("claude"); !there {
++		st.ToInstall = st.ThroughOwnProgram
++	}
++	if a.claudeInSidecar() {
++		st.NotUsed = st.ThroughOwnProgram
++	}
++	// What works inside Memo stands first.
++	st.Providers = []string{cliproxy.ProviderCodex, cliproxy.ProviderAntigravity, cliproxy.ProviderClaude}
+ 	if !st.Bundled {
+ 		st.Providers = st.ThroughOwnProgram // the only one that works without the sidecar
+ 	}
+diff --git a/internal/app/welcome.go b/internal/app/welcome.go
+index 1c8e86da..4791d520 100644
+--- a/internal/app/welcome.go
++++ b/internal/app/welcome.go
+@@ -140,9 +140,6 @@ func (a *App) ChooseInWelcome(ctx context.Context, choice SetupChoice) (SetupRes
+ 
+ func (a *App) applySetup(s *firstSetup, free string) error {
+ 	for _, agent := range s.agents {
+-		if s.service != nil && a.signedIn(s.service.Service) {
+-			break // its program is there, somebody has signed in with it
+-		}
+ 		if err := wantAgent(agent); err != nil {
+ 			return err
+ 		}
+@@ -158,7 +155,8 @@ func (a *App) applySetup(s *firstSetup, free string) error {
+ 			return a.updateConfig(func(cfg *config.AppConfig) { cfg.Memory.DreamEnabled = false })
+ 		}
+ 	case "subscription":
+-		s.service.Shown = true // the person is looking at it
++		s.service.Shown = true                           // the person is looking at it
++		s.service.Agreed = a.signedIn(s.service.Service) // and the page named the program
+ 		if err := s.service.save(); err != nil {
+ 			return err
+ 		}
+diff --git a/internal/app/welcome_test.go b/internal/app/welcome_test.go
+index 006e257b..4690526a 100644
+--- a/internal/app/welcome_test.go
++++ b/internal/app/welcome_test.go
+@@ -139,8 +139,10 @@ func TestWelcome_ChoicesWorkAtOnce(t *testing.T) {
+ 	if res := choose(SetupChoice{Mode: "subscription", Service: "claude"}); res.Pending != pendingSignIn || a.cfg.ActiveProvider != "Kilo" {
+ 		t.Errorf("subscription: %+v, %q answers", res, a.cfg.ActiveProvider)
+ 	}
+-	if got := strings.Join(agentsToFetch(t), " "); got != "claude-code opencode" {
+-		t.Errorf("agents to fetch: %s", got)
++	choose(SetupChoice{Mode: "subscription", Service: "codex"})
++	choose(SetupChoice{Mode: "subscription", Service: "claude"})
++	if got := strings.Join(agentsToFetch(t), " "); got != "opencode" {
++		t.Errorf("a choice alone fetches: %s", got)
+ 	}
+ 	if s, ok := readChosenService(); !ok || !s.Shown || s.Service != "claude" {
+ 		t.Errorf("the service: %+v", s)
+diff --git a/internal/cliproxy/accounts.go b/internal/cliproxy/accounts.go
+index db080b90..9384a9db 100644
+--- a/internal/cliproxy/accounts.go
++++ b/internal/cliproxy/accounts.go
+@@ -6,6 +6,7 @@ import (
+ 	"encoding/json"
+ 	"os"
+ 	"path/filepath"
++	"slices"
+ 	"sort"
+ 	"strings"
+ )
+@@ -29,7 +30,7 @@ func (m *Manager) Accounts() []Account {
+ 	}
+ 	var out []Account
+ 	for _, e := range entries {
+-		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") {
++		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".json") || m.leftOutBy(e.Name()) != "" {
+ 			continue
+ 		}
+ 		path := filepath.Join(m.authDir(), e.Name())
+@@ -43,7 +44,7 @@ func (m *Manager) Accounts() []Account {
+ 			ProjectID string `json:"project_id"`
+ 			Disabled  bool   `json:"disabled"`
+ 		}
+-		if json.Unmarshal(b, &raw) != nil || raw.Type == "" {
++		if json.Unmarshal(b, &raw) != nil || raw.Type == "" || m.leavesOut(strings.ToLower(raw.Type)) {
+ 			continue
+ 		}
+ 		out = append(out, Account{
+@@ -63,6 +64,31 @@ func (m *Manager) Accounts() []Account {
+ 	return out
+ }
+ 
++func (m *Manager) leavesOut(provider string) bool { return m.LeaveOut != nil && m.LeaveOut(provider) }
++
++// leftOutBy is the provider that is left out and to which the file belongs, "" for
++// others: the sidecar names each one "<provider>-<account>.json".
++func (m *Manager) leftOutBy(name string) string {
++	for _, p := range Providers {
++		if m.leavesOut(p) && strings.HasPrefix(strings.ToLower(name), p+"-") {
++			return p
++		}
++	}
++	return ""
++}
++
++// LeftOut lists the providers with a sign-in that is there and not used.
++func (m *Manager) LeftOut() []string {
++	entries, _ := os.ReadDir(m.authDir())
++	var out []string
++	for _, e := range entries {
++		if p := m.leftOutBy(e.Name()); p != "" && !slices.Contains(out, p) {
++			out = append(out, p)
++		}
++	}
++	return out
++}
++
+ // HasAccounts reports whether any provider is signed in.
+ func (m *Manager) HasAccounts() bool { return len(m.Accounts()) > 0 }
+ 
+diff --git a/internal/cliproxy/cliproxy.go b/internal/cliproxy/cliproxy.go
+index cdc97d43..a33075aa 100644
+--- a/internal/cliproxy/cliproxy.go
++++ b/internal/cliproxy/cliproxy.go
+@@ -66,6 +66,10 @@ var (
+ type Manager struct {
+ 	dir string
+ 
++	// LeaveOut names the providers whose sign-ins are not to be used, nil = none.
++	// Their files are neither opened nor changed.
++	LeaveOut func(provider string) bool
++
+ 	mu       sync.Mutex
+ 	st       state
+ 	proc     *process
+diff --git a/internal/cliproxy/cliproxy_test.go b/internal/cliproxy/cliproxy_test.go
+index 7a89618d..66768920 100644
+--- a/internal/cliproxy/cliproxy_test.go
++++ b/internal/cliproxy/cliproxy_test.go
+@@ -1179,3 +1179,32 @@ func TestSearchRoots_StartsWithTheDownloadedEngineTree(t *testing.T) {
+ 		t.Fatalf("roots = %v; want the override tree (…/%s) first", roots, components.OverrideDirName)
+ 	}
+ }
++
++func TestLeaveOut_NeitherReadNorOffered(t *testing.T) {
++	m := New(t.TempDir())
++	if strings.Contains(m.renderConfigLocked(), "excluded") {
++		t.Error("something is left out without being asked for")
++	}
++	m.LeaveOut = func(p string) bool { return p == ProviderClaude }
++	if err := os.MkdirAll(m.authDir(), 0o700); err != nil {
++		t.Fatal(err)
++	}
++	for name, text := range map[string]string{"claude-a@example.org.json": "not even JSON", "codex-a@example.org.json": `{"type":"codex","email":"a@example.org"}`} {
++		if err := os.WriteFile(filepath.Join(m.authDir(), name), []byte(text), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++	if ac := m.Accounts(); len(ac) != 1 || ac[0].Provider != ProviderCodex {
++		t.Errorf("accounts: %+v", ac)
++	}
++	if out := m.LeftOut(); len(out) != 1 || out[0] != ProviderClaude {
++		t.Errorf("left out: %v", out)
++	}
++	if got := m.FilterActiveModels([]Model{{"claude-x", "anthropic"}, {"gpt-x", "openai"}, {"claude-y", "antigravity"}}); len(got) != 2 {
++		t.Errorf("models: %+v", got)
++	}
++	// Tried with the bundled v8.1.36: with this it lists no model of such a sign-in.
++	if cfg := m.renderConfigLocked(); !strings.HasSuffix(cfg, "  excluded-models:\n    claude:\n      - \"*\"\n") {
++		t.Errorf("configuration:\n%s", cfg)
++	}
++}
+diff --git a/internal/cliproxy/entitlement.go b/internal/cliproxy/entitlement.go
+index 018869b9..39c3ed87 100644
+--- a/internal/cliproxy/entitlement.go
++++ b/internal/cliproxy/entitlement.go
+@@ -168,7 +168,7 @@ func (m *Manager) FilterActiveModels(list []Model) []Model {
+ 	}
+ 	out := make([]Model, 0, len(list))
+ 	for _, md := range list {
+-		if p := ProviderForOwner(md.OwnedBy); p != "" && m.IsVendorEnded(p) {
++		if p := ProviderForOwner(md.OwnedBy); p != "" && (m.leavesOut(p) || m.IsVendorEnded(p)) {
+ 			continue
+ 		}
+ 		out = append(out, md)
+diff --git a/internal/cliproxy/run.go b/internal/cliproxy/run.go
+index 88f42b57..db25e7d1 100644
+--- a/internal/cliproxy/run.go
++++ b/internal/cliproxy/run.go
+@@ -140,7 +140,22 @@ access:
+     - %s
+ oauth:
+   auth-dir: %s
+-`, m.st.Port, strconv.Quote(m.st.APIKey), strconv.Quote(m.authDir()))
++`, m.st.Port, strconv.Quote(m.st.APIKey), strconv.Quote(m.authDir())) + m.excludedModels()
++}
++
++// excludedModels keeps the sidecar from offering or using a sign-in that is left out:
++// it reads the whole folder itself.
++func (m *Manager) excludedModels() string {
++	out := ""
++	for _, p := range Providers {
++		if m.leavesOut(p) {
++			out += "    " + p + ":\n      - \"*\"\n"
++		}
++	}
++	if out != "" {
++		out = "  excluded-models:\n" + out
++	}
++	return out
+ }
+ 
+ // waitHealthy polls /v1/models until it answers 200, the process dies, the
+diff --git a/internal/models/providermodels.go b/internal/models/providermodels.go
+index 33d72eb7..974acc59 100644
+--- a/internal/models/providermodels.go
++++ b/internal/models/providermodels.go
+@@ -5,7 +5,9 @@ package models
+ // (the Subscriptions sidecar does: antigravity, claude, codex …); selectors
+ // use it to group a long list.
+ type ProviderModel struct {
+-	ID            string   `json:"id"`
++	ID string `json:"id"`
++	// Name is what a person knows it by, where the ID does not say it.
++	Name          string   `json:"name,omitempty"`
+ 	ContextLength int      `json:"context_length,omitempty"`
+ 	EffortLevels  []string `json:"effort_levels,omitempty"`
+ 	OwnedBy       string   `json:"owned_by,omitempty"`
+diff --git a/internal/models/subscriptions.go b/internal/models/subscriptions.go
+index 1d0db52a..6dad5f3e 100644
+--- a/internal/models/subscriptions.go
++++ b/internal/models/subscriptions.go
+@@ -16,6 +16,12 @@ type SubscriptionsState struct {
+ 	// ThroughOwnProgram are the providers that answer through their maker's own
+ 	// program, one chat at a time. They have no models in Models.
+ 	ThroughOwnProgram []string `json:"through_own_program,omitempty"`
++	// ToInstall are those of ThroughOwnProgram whose program is not on this computer:
++	// signing in installs it, which the window says first.
++	ToInstall []string `json:"to_install,omitempty"`
++	// NotUsed are the providers with a sign-in for the sidecar that Memo leaves alone,
++	// because it works with the maker's own program instead.
++	NotUsed []string `json:"not_used,omitempty"`
+ 	// Running is true while the sidecar process is alive.
+ 	Running bool `json:"running"`
+ 	// Providers is every login the sidecar can perform, in UI order.
+diff --git a/internal/replcli/commands.go b/internal/replcli/commands.go
+index 5d084b19..7a3bdccb 100644
+--- a/internal/replcli/commands.go
++++ b/internal/replcli/commands.go
+@@ -537,6 +537,9 @@ func (s *session) cmdModels() {
+ 	}
+ }
+ 
++// claudeCodeProvider is the name under which Memo adds Claude Code (subs_claude.go).
++const claudeCodeProvider = "Claude Code"
++
+ // pickExternalModel handles /model while an external provider is active and
+ // offers a model list — the Subscriptions provider fronts every signed-in
+ // vendor account, so "/model" must list THOSE models, not local GGUF files.
+@@ -566,29 +569,29 @@ func (s *session) pickExternalModel(args []string) bool {
+ 				}
+ 				hint += t("current_marker")
+ 			}
+-			items[i] = menuItem{Label: m.ID, Hint: hint}
++			items[i] = menuItem{Label: m.label(), Hint: hint}
+ 		}
+ 		idx := selectFromMenu(s.out, s.keys, fmt.Sprintf(t("menu_title_pick_provider_model"), active), items)
+ 		if idx < 0 {
+ 			fmt.Fprintln(s.out, dim(t("cancelled_dot")))
+ 			return true
+ 		}
+-		s.switchProviderModel(active, list.Models[idx].ID)
++		s.switchProviderModel(active, list.Models[idx])
+ 		return true
+ 	}
+ 
+ 	// A typed name: an exact id wins, otherwise a substring that matches
+ 	// exactly one model. Anything else is not ours to guess at.
+ 	query := strings.ToLower(strings.TrimSpace(strings.Join(args, " ")))
+-	var partial []string
++	var partial []ProviderModel
+ 	for _, m := range list.Models {
+ 		id := strings.ToLower(m.ID)
+ 		if id == query {
+-			s.switchProviderModel(active, m.ID)
++			s.switchProviderModel(active, m)
+ 			return true
+ 		}
+-		if strings.Contains(id, query) {
+-			partial = append(partial, m.ID)
++		if strings.Contains(id, query) || m.Name != "" && strings.Contains(strings.ToLower(m.Name), query) {
++			partial = append(partial, m)
+ 		}
+ 	}
+ 	if len(partial) == 1 {
+@@ -598,12 +601,24 @@ func (s *session) pickExternalModel(args []string) bool {
+ 	return false
+ }
+ 
+-func (s *session) switchProviderModel(provider, model string) {
+-	if err := s.client.SetProviderModel(s.ctx, provider, model); err != nil {
++// label is the model as a person knows it, with the ID that can be typed.
++func (m ProviderModel) label() string {
++	if m.Name == "" {
++		return m.ID
++	}
++	return m.ID + " (" + m.Name + ")"
++}
++
++func (s *session) switchProviderModel(provider string, model ProviderModel) {
++	err := s.client.SetProviderModel(s.ctx, provider, model.ID)
++	if err == nil && provider == claudeCodeProvider && s.chatID != "" {
++		err = s.client.SetChatCLIModel(s.ctx, s.chatID, model.ID) // the chat keeps its own
++	}
++	if err != nil {
+ 		fmt.Fprintln(s.out, errorf(t("provider_model_switch_failed"), err))
+ 		return
+ 	}
+-	fmt.Fprintln(s.out, green(fmt.Sprintf(t("provider_model_switched"), model, provider)))
++	fmt.Fprintln(s.out, green(fmt.Sprintf(t("provider_model_switched"), model.label(), provider)))
+ }
+ 
+ func (s *session) cmdModel(args []string) {
+diff --git a/internal/replcli/models_client.go b/internal/replcli/models_client.go
+index e5fd2ae0..55612cdc 100644
+--- a/internal/replcli/models_client.go
++++ b/internal/replcli/models_client.go
+@@ -154,6 +154,7 @@ func (c *Client) ListProviders(ctx context.Context) ([]ProviderConfig, error) {
+ // it is — the Subscriptions sidecar does (antigravity, claude, codex).
+ type ProviderModel struct {
+ 	ID      string `json:"id"`
++	Name    string `json:"name"`
+ 	OwnedBy string `json:"owned_by"`
+ }
+ 
+@@ -168,7 +169,7 @@ type ProviderModelList struct {
+ // name). The backend uses the stored key; it is never sent back.
+ func (c *Client) ListProviderModels(ctx context.Context, name string) (ProviderModelList, error) {
+ 	var list ProviderModelList
+-	err := c.doJSON(ctx, http.MethodGet, "/api/providers/model?name="+url.QueryEscape(name), nil, &list)
++	err := c.doJSON(ctx, http.MethodGet, "/api/providers/model?fresh=1&name="+url.QueryEscape(name), nil, &list)
+ 	return list, err
+ }
+ 
+@@ -180,6 +181,11 @@ func (c *Client) SetProviderModel(ctx context.Context, name, model string) error
+ 	return c.doJSON(ctx, http.MethodPut, "/api/providers/model", map[string]any{"name": name, "model": model}, nil)
+ }
+ 
++// SetChatCLIModel chooses the model of the program that answers one chat.
++func (c *Client) SetChatCLIModel(ctx context.Context, chat, model string) error {
++	return c.doJSON(ctx, http.MethodPost, "/api/chats/cli-model", map[string]string{"id": chat, "model": model}, nil)
++}
++
+ // ActiveProviderName returns the name of the currently active external
+ // provider, or "" if none is active (routing to the local model instead).
+ func (c *Client) ActiveProviderName(ctx context.Context) (string, error) {
+diff --git a/internal/sessions/sessions.go b/internal/sessions/sessions.go
+index fcc77aa8..48913dce 100644
+--- a/internal/sessions/sessions.go
++++ b/internal/sessions/sessions.go
+@@ -909,6 +909,9 @@ func (m *Manager) SetCLIProvider(id, provider string) error {
+ 	if !ok {
+ 		return fmt.Errorf("session not found: %s", id)
+ 	}
++	if s.CLIProvider != provider {
++		s.CLIModel = "" // it was one of the other program
++	}
+ 	s.CLIProvider = provider
+ 	m.touch(s)
+ 	return m.save(s)
