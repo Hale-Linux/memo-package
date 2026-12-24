@@ -55,6 +55,15 @@ func TestSetupChoices(t *testing.T) {
 			KeyURL          string   `json:"key_url"`
 			KeyPrefixes     []string `json:"key_prefixes"`
 		}
+		Services []struct {
+			ID, Name, Agent string
+			DuringInstall   *bool `json:"during_install"`
+			Text            words
+		}
+		Agents []struct {
+			ID, Name, Source, Command string
+			Text                      words
+		}
 		Models []struct {
 			ID, Name, Repo, File string
 			Bytes                int64
@@ -67,7 +76,7 @@ func TestSetupChoices(t *testing.T) {
 	if err := json.Unmarshal(raw, &s); err != nil {
 		t.Fatal(err)
 	}
-	modes := map[string]string{"free": "", "key": "provider api_key", "local": "model", "later": ""}
+	modes := map[string]string{"free": "", "key": "provider api_key", "subscription": "service", "local": "model", "agents": "agents", "later": ""}
 	if s.Version != 1 || len(s.Choices) != len(modes) {
 		t.Errorf("version %d, %d choices", s.Version, len(s.Choices))
 	}
@@ -99,6 +108,24 @@ func TestSetupChoices(t *testing.T) {
 		ids[p.ID] = true
 		p.Text.check(t, p.ID)
 		link(p.ID, p.KeyURL)
+	}
+	agents := map[string]bool{}
+	for _, a := range s.Agents {
+		if agents[a.ID] || a.ID == "" || a.Name == "" || a.Command == "" {
+			t.Errorf("agent: %+v", a)
+		}
+		agents[a.ID] = true
+		a.Text.check(t, a.ID)
+		link(a.ID, a.Source)
+	}
+	for _, o := range s.Services {
+		if o.ID == "" || o.Name == "" || o.DuringInstall == nil || o.Agent != "" && (!agents[o.Agent] || *o.DuringInstall) {
+			t.Errorf("service: %+v", o)
+		}
+		o.Text.check(t, o.ID)
+	}
+	if len(s.Agents) == 0 || len(s.Services) == 0 {
+		t.Error("no agent or no service")
 	}
 	last := int64(0)
 	for _, m := range s.Models {
@@ -147,7 +174,7 @@ func TestInstalledFiles(t *testing.T) {
 	var size int64
 	for _, part := range []string{"usr/lib/memo", "usr/lib/systemd/user/memo.service", "usr/lib/systemd/user/memo.timer",
 		"usr/lib/systemd/user/memo.slice", "usr/share/applications/com.memo.memo_flutter.desktop",
-		"usr/share/icons/hicolor/scalable/apps/memo.svg", "usr/share/licenses/memo/LICENSE"} {
+		"usr/share/icons/hicolor/scalable/apps/memo.svg", "usr/share/licenses/memo", "usr/libexec/hale/hale-memo-update"} {
 		for path := range files(t, filepath.Join(root, part)) {
 			info, err := os.Lstat(path)
 			if err != nil {
@@ -162,10 +189,12 @@ func TestInstalledFiles(t *testing.T) {
 		}
 	}
 	t.Logf("%.1f MB", float64(size)/1e6)
-	if size > 150e6 {
-		t.Errorf("Memo takes %d bytes of the image, more than 150 MB", size)
+	if size > 240e6 {
+		t.Errorf("Memo takes %d bytes of the image, more than 240 MB", size)
 	}
-	for _, path := range []string{"updated-by-system", "config/config.yaml", "memo_flutter", "lib/libapp.so", "data/icudtl.dat"} {
+	for _, path := range []string{"updated-by-system", "config/config.yaml", "memo_flutter", "lib/libapp.so", "data/icudtl.dat", "version",
+		"../../share/licenses/memo/CLIProxyAPI", "../systemd/system/hale-memo.service", "../systemd/system/hale-memo-update.timer",
+		"../systemd/user/memo-agents.timer", "../../share/fish/vendor_conf.d/memo-agents.fish"} {
 		if _, err := os.Stat(filepath.Join(root, "usr/lib/memo", path)); err != nil {
 			t.Error(err)
 		}
@@ -203,6 +232,33 @@ func TestUnits(t *testing.T) {
 	for line := range strings.Lines(string(out)) {
 		if strings.Contains(line, "memo.") && !strings.Contains(line, "memo-backend is not executable") && !strings.Contains(line, "No such file") {
 			t.Error(strings.TrimSpace(line))
+		}
+	}
+}
+
+// The units that fetch a newer Memo and the agents. Which ones the image enables is said in
+// the README.
+func TestUnitsForUpdatesAndAgents(t *testing.T) {
+	root := tree(t)
+	if _, err := exec.LookPath("systemd-analyze"); err != nil {
+		t.Skip("systemd-analyze is not here")
+	}
+	for kind, names := range map[string][]string{
+		"system": {"hale-memo.service", "hale-memo-update.service", "hale-memo-update.timer"},
+		"user":   {"memo-agents.service", "memo-agents.timer"},
+	} {
+		dir := filepath.Join(root, "usr/lib/systemd", kind)
+		args := []string{"--" + kind, "--man=no", "--recursive-errors=no", "verify"}
+		for _, name := range names {
+			args = append(args, filepath.Join(dir, name))
+		}
+		cmd := exec.Command("systemd-analyze", args...)
+		cmd.Env = append(os.Environ(), "SYSTEMD_UNIT_PATH="+dir+":", "XDG_RUNTIME_DIR="+t.TempDir())
+		out, _ := cmd.CombinedOutput()
+		for line := range strings.Lines(string(out)) {
+			if strings.Contains(line, "memo") && !strings.Contains(line, "is not executable") && !strings.Contains(line, "No such file") {
+				t.Error(strings.TrimSpace(line))
+			}
 		}
 	}
 }

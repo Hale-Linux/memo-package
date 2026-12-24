@@ -34,7 +34,7 @@ func TestSetupRefuses(t *testing.T) {
 		``:                                  2,
 		`{"mode":`:                          2,
 		`{"mode":7}`:                        2,
-		strings.Repeat(" ", 70_000) + `{}`:  2,
+		strings.Repeat(" ", 140_000) + `{}`: 2,
 		`{}`:                                1,
 		`{"mode":"gratis"}`:                 1,
 		`{"mode":"key","api_key":""}`:       1,

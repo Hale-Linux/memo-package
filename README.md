@@ -87,6 +87,11 @@ path stays what it was, and the system service recognises Memo as before. A vers
 given up for the one before it, in the end for the one of the image. `hale-memo-update.timer` looks once a
 day; what it fetches is used from the next start of the computer.
 
+The image enables `hale-memo.service` and `hale-memo-update.timer` (system) and `memo-agents.timer` (user).
+
+The address of the manifest is given when the package is built (`make build MEMO_UPDATES=https://…`, `{arch}`
+in it stands for amd64 or arm64); a package built without it reports `no_source`.
+
     make release KEY=memo.key URL=https://example.org/memo OUT=folder
 
 makes archive, manifest and signature of what `make build` built; nothing is uploaded. A key is made with
