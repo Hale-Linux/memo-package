@@ -1,0 +1,8 @@
+# Everything Memo runs: Memo, its models, the commands it was asked for.
+[Unit]
+Description=Memo and what it runs
+
+[Slice]
+CPUWeight=40
+IOWeight=40
+MemoryHigh=60%

@@ -1,0 +1,14 @@
+# Memo starts once the desktop has settled, so that it does not slow the login down. While it is
+# not set up it does not start at all.
+[Unit]
+Description=Start Memo after login
+PartOf=graphical-session.target
+After=graphical-session.target
+ConditionPathExists=%h/.memo/config/config.yaml
+
+[Timer]
+OnActiveSec=15
+AccuracySec=1s
+
+[Install]
+WantedBy=graphical-session.target

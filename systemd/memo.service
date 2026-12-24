@@ -1,0 +1,39 @@
+# Memo itself: it answers the desktop and its own window, keeps memory and reminders.
+# Starts shortly after login by memo.timer, or at once when somebody needs it.
+[Unit]
+Description=Memo
+PartOf=graphical-session.target
+StartLimitIntervalSec=5min
+StartLimitBurst=5
+
+[Service]
+Type=notify
+ExecStart=/usr/lib/memo/memo-backend --headless
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=20
+
+# The tools that change the computer ask the system service, which asks the person.
+Environment=KORTEKS_OS_MODE=1
+Environment=KORTEKS_SYSD_SOCKET=/run/hale/sysd.sock
+Environment=MEMO_TELEMETRY=off
+# 19 MB less at rest: the list of models is read when a model is looked up.
+Environment=MEMO_CATALOG_PRELOAD=needed
+
+# Holds the address Memo answers at.
+RuntimeDirectory=memo
+RuntimeDirectoryMode=0700
+UMask=0077
+
+# sudo and the like do not work from here: root is reached through the system service only.
+NoNewPrivileges=yes
+
+# A model on this computer runs in here too. The person's own programs come first.
+Slice=memo.slice
+Nice=5
+IOSchedulingPriority=6
+OOMScoreAdjust=300
+OOMPolicy=continue
+
+[Install]
+Also=memo.timer
