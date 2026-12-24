@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 16:02:04 +0300
+Subject: [PATCH] fix(assistants): say which folder an assistant can work in
+
+---
+ internal/app/assistants_test.go | 18 ++++++++++++++++++
+ internal/app/cli_stream.go      |  5 +++++
+ 2 files changed, 23 insertions(+)
+
+diff --git a/internal/app/assistants_test.go b/internal/app/assistants_test.go
+index 2c2cf87d..c3298b61 100644
+--- a/internal/app/assistants_test.go
++++ b/internal/app/assistants_test.go
+@@ -592,3 +592,21 @@ func TestAssistants_OpenCodeOnlyWhereItRunsOpen(t *testing.T) {
+ 		t.Errorf("elsewhere: %q", got)
+ 	}
+ }
++
++func TestAssistantTurn_NotInTheHomeFolder(t *testing.T) {
++	a, sm, home := assistantHome(t)
++	readyClaude(t, home, claudeWorks)
++	chat, err := a.NewChatWith("claude-code", false)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if err := sm.SetCLIWorkdir(chat, home); err != nil {
++		t.Fatal(err)
++	}
++	if _, _, last := ask(t, a, chat, "hello", nil); !last.Done || !strings.Contains(last.Error, "folder") && !strings.Contains(last.Error, "klasör") {
++		t.Errorf("last = %+v", last)
++	}
++	if _, err := os.Stat(filepath.Join(home, "args")); err == nil {
++		t.Error("it ran there")
++	}
++}
+diff --git a/internal/app/cli_stream.go b/internal/app/cli_stream.go
+index 91ed09d1..d652ad49 100644
+--- a/internal/app/cli_stream.go
++++ b/internal/app/cli_stream.go
+@@ -4,6 +4,7 @@ package app
+ 
+ import (
+ 	"context"
++	"errors"
+ 	"fmt"
+ 	"strings"
+ 
+@@ -343,6 +344,10 @@ func (a *App) sendCLITurn(ctx context.Context, chatID, userMsg string, file *cli
+ 
+ 		ch, err := p.ChatCompletionStream(cliCtx, req)
+ 		if err != nil {
++			if errors.Is(err, confine.ErrFolder) {
++				err = errors.New(a.t("Bu yardımcı bu klasörde çalışamaz. Ev klasörünün içinde, tek bir işe ait bir klasör seç.",
++					"This assistant cannot work in this folder. Choose a folder inside your home folder that belongs to one piece of work."))
++			}
+ 			errMsg := "⚠️ " + err.Error()
+ 			sm.AddMessageToSession(chatID, "assistant", errMsg, "", "")
+ 			send(api.StreamChunk{Error: errMsg, Done: true})

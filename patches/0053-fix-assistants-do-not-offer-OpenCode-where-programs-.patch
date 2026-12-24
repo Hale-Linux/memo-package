@@ -1,0 +1,154 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BugraAkdemir <bugrakaptan5@gmail.com>
+Date: Thu, 24 Dec 2026 15:54:30 +0300
+Subject: [PATCH] fix(assistants): do not offer OpenCode where programs are
+ confined
+
+It reaches its own server over a port that changes, and none is open inside.
+---
+ handoff.md                        |  4 ++--
+ internal/app/assistants.go        | 18 ++++++++++++------
+ internal/app/assistants_signin.go |  3 +++
+ internal/app/assistants_test.go   | 30 +++++++++++++++++++++++++-----
+ 4 files changed, 42 insertions(+), 13 deletions(-)
+
+diff --git a/handoff.md b/handoff.md
+index 0995ac44..6512e54b 100644
+--- a/handoff.md
++++ b/handoff.md
+@@ -4,9 +4,9 @@
+ 
+ ## Açık işler
+ 
+-**Başka yardımcılar (Claude, Codex, OpenCode) — 24 Aralık, yalnız Hale kopyasında**
++**Başka yardımcılar (Claude, Codex) — 24 Aralık, yalnız Hale kopyasında**
+ - Sohbet başka bir yardımcıyla açılabiliyor: `internal/app/assistant*.go`, `GET /api/assistants`, `memo gui --assistant ID`, `frontend/lib/widgets/assistants/`. Her yanıt kendi anahtarıyla Memo araçlarına bağlanır; adımlar ve izin soruları Memo'nunkilerle aynı olaylardır.
+-- Sistemin getirdiği Memo'da bu programlar **kapalı alanda** çalışır (`internal/confine`: bubblewrap, Landlock, seccomp), kendi ev klasöründe (`assistants/ID/home`). Kurulamıyorsa yardımcı hiç sunulmaz. Giriş bilgisi `internal/agentcli/home.go` üzerinden denetlenerek gidip gelir. Kendi başına kurulan Memo'da eski davranış sürer.
++- Sistemin getirdiği Memo'da bu programlar **kapalı alanda** çalışır (`internal/confine`: bubblewrap, Landlock, seccomp), kendi ev klasöründe (`assistants/ID/home`). Kurulamıyorsa yardımcı hiç sunulmaz. OpenCode kapalı alanda çalışmıyor (kendi sunucusuna değişen bir porttan bağlanıyor), sistemin Memo'sunda bu yüzden yok. Giriş bilgisi `internal/agentcli/home.go` üzerinden denetlenerek gidip gelir. Kendi başına kurulan Memo'da eski davranış sürer.
+ - Denenmedi: gerçek hesapla giriş, gerçek Hale; başka portta dinleyen yerel model içeriden görünmez.
+ 
+ **5.3.0 yayımlandı — 24 Aralık**
+diff --git a/internal/app/assistants.go b/internal/app/assistants.go
+index ca2d193c..6924a698 100644
+--- a/internal/app/assistants.go
++++ b/internal/app/assistants.go
+@@ -40,6 +40,7 @@ type Assistant struct {
+ type otherAssistant struct {
+ 	id, name, command string
+ 	signedIn          func(home string) bool
++	open              bool // it does not work confined
+ }
+ 
+ func (o otherAssistant) provider() provider.ProviderType {
+@@ -47,9 +48,11 @@ func (o otherAssistant) provider() provider.ProviderType {
+ }
+ 
+ var otherAssistants = []otherAssistant{
+-	{"claude-code", "Claude", "claude", claudeSignedIn},
+-	{"codex", "Codex", "codex", codexSignedIn},
+-	{"opencode", "OpenCode", "opencode", openCodeSetUp},
++	{"claude-code", "Claude", "claude", claudeSignedIn, false},
++	{"codex", "Codex", "codex", codexSignedIn, false},
++	// It talks to a server of its own on a port that changes, and no port of this
++	// computer is open to a confined program.
++	{"opencode", "OpenCode", "opencode", openCodeSetUp, true},
+ }
+ 
+ func findAssistant(id string) (otherAssistant, bool) {
+@@ -74,6 +77,9 @@ func (a *App) Assistants() []Assistant {
+ 		return list
+ 	}
+ 	for _, o := range otherAssistants {
++		if o.open && agentcli.Confined() {
++			continue
++		}
+ 		list = append(list, Assistant{o.id, o.name, a.assistantState(o)})
+ 	}
+ 	return list
+@@ -290,10 +296,10 @@ func (a *App) NewChatWith(assistant string, activate bool) (string, error) {
+ 
+ // assistantUsable is nil, or says in words what is missing and what to do.
+ func (a *App) assistantUsable(o otherAssistant) error {
+-	if agentcli.Usable() != nil {
++	if o.open && agentcli.Confined() || agentcli.Usable() != nil {
+ 		return &WordedError{code: codeAssistantNotReady, text: fmt.Sprintf(a.t(
+-			"%s bu bilgisayarda kullanılamıyor: dosyalarından ayrı tutulamıyor.",
+-			"%s cannot be used on this computer: it cannot be kept away from your files."), o.name)}
++			"%s bu bilgisayarda Memo'nun sohbetlerinde kullanılamıyor, çünkü dosyalarından ayrı tutulamıyor.",
++			"%s cannot be used in Memo's chats on this computer, because it cannot be kept apart from your files."), o.name)}
+ 	}
+ 	switch a.assistantState(o) {
+ 	case assistantMissing:
+diff --git a/internal/app/assistants_signin.go b/internal/app/assistants_signin.go
+index 840f634b..0ea4e856 100644
+--- a/internal/app/assistants_signin.go
++++ b/internal/app/assistants_signin.go
+@@ -20,6 +20,9 @@ func (a *App) startAssistantLogin(id string, open bool) (string, error) {
+ 	if !ok {
+ 		return "", &WordedError{code: codeAssistantUnknown, text: a.t("Bu yardımcı Memo'da yok.", "Memo does not know this assistant.")}
+ 	}
++	if o.open && agentcli.Confined() || agentcli.Usable() != nil {
++		return "", a.assistantUsable(o)
++	}
+ 	path, there := agentcli.Find(o.command)
+ 	if !there {
+ 		if err := wantAgent(o.id); err != nil {
+diff --git a/internal/app/assistants_test.go b/internal/app/assistants_test.go
+index ddfa8887..2c2cf87d 100644
+--- a/internal/app/assistants_test.go
++++ b/internal/app/assistants_test.go
+@@ -76,16 +76,16 @@ func states(a *App) map[string]string {
+ 
+ func TestAssistants_StatesFromFilesAlone(t *testing.T) {
+ 	a, _, home := assistantHome(t)
+-	if l := a.Assistants(); l[0].ID != "memo" || l[0].State != "ready" || len(l) != 4 {
++	if l := a.Assistants(); l[0].ID != "memo" || l[0].State != "ready" || len(l) != 3 {
+ 		t.Fatalf("list = %+v", l)
+ 	}
+-	if s := states(a); s["claude-code"] != "missing" || s["codex"] != "missing" || s["opencode"] != "missing" {
++	if s := states(a); s["claude-code"] != "missing" || s["codex"] != "missing" {
+ 		t.Errorf("nothing installed: %v", s)
+ 	}
+ 	for _, name := range []string{"claude", "codex", "opencode"} {
+ 		fakeProgram(t, home, name, "touch ~/started\n")
+ 	}
+-	if s := states(a); s["claude-code"] != "sign-in" || s["codex"] != "sign-in" || s["opencode"] != "sign-in" {
++	if s := states(a); s["claude-code"] != "sign-in" || s["codex"] != "sign-in" {
+ 		t.Errorf("installed: %v", s)
+ 	}
+ 	// Signed out again: Claude Code leaves the file with other things in it.
+@@ -96,8 +96,7 @@ func TestAssistants_StatesFromFilesAlone(t *testing.T) {
+ 	}
+ 	put(t, filepath.Join(home, ".claude", ".credentials.json"), `{"claudeAiOauth":{"accessToken":"a","refreshToken":"b"}}`, 0o600)
+ 	put(t, filepath.Join(home, ".codex", "auth.json"), `{"tokens":{"access_token":"a"}}`, 0o600)
+-	put(t, filepath.Join(home, ".local", "share", "opencode", "opencode.db"), "data", 0o600)
+-	if s := states(a); s["claude-code"] != "ready" || s["codex"] != "ready" || s["opencode"] != "ready" {
++	if s := states(a); s["claude-code"] != "ready" || s["codex"] != "ready" {
+ 		t.Errorf("signed in: %v", s)
+ 	}
+ 	if _, err := os.Stat(filepath.Join(home, "started")); err == nil {
+@@ -572,3 +571,24 @@ func TestRunSystemFor_SaysWhoAsksAndAsksThePerson(t *testing.T) {
+ 		t.Error("another client got through")
+ 	}
+ }
++
++// OpenCode cannot work confined, so a Memo of the system does not offer it, and any
++// other Memo does.
++func TestAssistants_OpenCodeOnlyWhereItRunsOpen(t *testing.T) {
++	a, _, home := assistantHome(t)
++	fakeProgram(t, home, "opencode", "touch ~/started\n")
++	put(t, filepath.Join(home, ".local", "share", "opencode", "opencode.db"), "data", 0o600)
++	if _, there := states(a)["opencode"]; there {
++		t.Error("it is offered")
++	}
++	if _, err := a.NewChatWith("opencode", false); err == nil {
++		t.Error("a chat with it begins")
++	}
++	if _, err := a.StartSubscriptionLoginPage("assistant:opencode"); err == nil || len(agentsToFetch(t)) != 0 {
++		t.Errorf("it is fetched for Memo's chats: %v", err)
++	}
++	bysystem.Installed = func() bool { return false }
++	if got := states(a)["opencode"]; got != "ready" {
++		t.Errorf("elsewhere: %q", got)
++	}
++}

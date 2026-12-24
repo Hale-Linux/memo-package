@@ -143,7 +143,8 @@ process to the system service, never from Memo.
 
 ### Other assistants in Memo's chats
 
-A chat can be answered by Claude, Codex or OpenCode in the place of Memo. Memo starts the program for every
+A chat can be answered by Claude or Codex in the place of Memo. (OpenCode cannot work confined, because it
+talks to a server of its own on a changing port; it is not offered here, only connected to Memo as above.) Memo starts the program for every
 answer and connects it to its own tools for just that long, however the program was installed. It has none
 only when the person disconnected it or turned the connections off.
 
@@ -185,7 +186,7 @@ the job is done (about half a second). To show Memo's window run `memo gui`, for
 | Call | |
 |---|---|
 | `GET /api/mascot/activity?stream=1` | server-sent events: the state at once and on every change, `{"state","tool_name","action","since","chats","assistants","chat","assistant"}`. States: `idle`, `thinking`, `generating`, `tool`, `writing`, `speaking`, `waiting` (for the person), `done`. `chats` is another number after a chat was deleted or got another name: read the list again. `assistants` is the same for `GET /api/assistants`. `chat` and `assistant` say whose step it is, empty when that is not known. Without `stream=1` one answer. |
-| `GET /api/assistants` | `[{"id","name","state"}]`: `memo` first, then `claude-code`, `codex`, `opencode`; `ready`, `sign-in` or `missing`. Read from files, no program starts. Only Memo is in it where the others cannot be confined. OpenCode is set up in its own window; it is `ready` once it was used there. |
+| `GET /api/assistants` | `[{"id","name","state"}]`: `memo` first, then `claude-code`, `codex`; `ready`, `sign-in` or `missing`. Read from files, no program starts. Only Memo is in it where the others cannot be confined. |
 | `POST /api/chats/new` `{"activate":false,"assistant":"codex"}` | `{"id"}`: a chat for one question; the window keeps showing what it shows. The title comes from the first message. Without `assistant` Memo answers. A chat keeps its assistant. 400 `{"error","error_code":"assistant_unknown"}`, 409 `{"error","error_code":"assistant_not_ready"}`; no chat is made then. |
 | `GET /api/chats` | `[{"id","title","updated_at","updated_ms","msg_count","assistant"}]`, `updated_ms` in milliseconds since 1970. A chat in which nothing was said is not in it (`?empty=1` lists those too). They go away by themselves. |
 | `GET /api/messages?chat_id=ID` | the messages. A picture is in `image_path`, further ones of the same message in `more_images`; `GET /api/image?path=` answers `{"data":"data:…"}`. |
@@ -203,7 +204,7 @@ Every line of the stream is `data: {"content","thinking","done","error","finish_
 * `done` true ends the stream; `error` says why it failed, in words for the person. `error_code`
   `assistant_not_ready`: the assistant of this chat has to be installed or signed in to. No other one answers instead.
 * The other assistants send the same events, are stopped the same way and ask with the same
-  `permission_request`. Pictures reach all three.
+  `permission_request`. Pictures reach both.
 
 Every event that belongs to a step carries `"step":{"id","state","found"}`. The id stays the same from
 the first event of a step to its last, also while the same approval is asked for again. States:
