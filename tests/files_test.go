@@ -123,6 +123,11 @@ func TestSetupChoices(t *testing.T) {
 			t.Errorf("service: %+v", o)
 		}
 		o.Text.check(t, o.ID)
+		// Nothing installs a program because of this field. Memo's welcome knows by it
+		// that it has to ask before it does.
+		if o.ID == "claude" && o.Agent != "claude-code" {
+			t.Error("the welcome would sign in to Claude without saying what it installs")
+		}
 	}
 	if len(s.Agents) == 0 || len(s.Services) == 0 {
 		t.Error("no agent or no service")
