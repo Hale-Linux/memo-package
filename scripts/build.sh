@@ -8,14 +8,17 @@ package=$PWD src=${1:-} git=${2:-}
 mkdir -p build
 if [[ -z $src ]]; then
   read -r tag commit <patches/BASE
-  src=$package/build/memo-$tag
+  # Named after the patches: changed ones are never overlooked, and what broke off has another name.
+  src=$package/build/memo-$tag-$(cat patches/BASE patches/*.patch | sha256sum | cut -c1-12)
   if [[ ! -d $src ]]; then
-    git -c advice.detachedHead=false clone -q --depth 1 --branch "$tag" "$git" "$src"
-    if [[ $(git -C "$src" rev-parse HEAD) != "$commit" ]]; then
+    new=$(mktemp -d "$package/build/unfinished.XXXXXX")
+    git -c advice.detachedHead=false clone -q --depth 1 --branch "$tag" "$git" "$new"
+    if [[ $(git -C "$new" rev-parse HEAD) != "$commit" ]]; then
       echo "build.sh: $tag is not the commit the patches were made for" >&2
       exit 1
     fi
-    git -C "$src" -c user.name=Hale -c user.email=build@localhost -c commit.gpgsign=false am -q "$package"/patches/*.patch
+    git -C "$new" -c user.name=Hale -c user.email=build@localhost -c commit.gpgsign=false am -q "$package"/patches/*.patch
+    mv "$new" "$src"
   fi
 fi
 src=$(cd "$src" && pwd)
