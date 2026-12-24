@@ -28,6 +28,19 @@
       }
     },
     {
+      "mode": "subscription",
+      "fields": ["service"],
+      "name": {"tr": "Aboneliğimle", "en": "My subscription"},
+      "text": {
+        "tr": "Zaten ödediğin ChatGPT ya da Claude aboneliğiyle çalışır. Hesabına ilk girişten sonra, tarayıcıda girersin.",
+        "en": "Works with the ChatGPT or Claude subscription you already pay for. You sign in to it in the browser, after the first login."
+      },
+      "detail": {
+        "tr": "Kurulum sırasında hiçbir hesaba girilmez, parola sorulmaz. İlk girişten sonra Memo giriş sayfasını bir kez açar; ertelersen Memo'nun ayarlarında, Abonelikler altında bekler. Yazdıkların seçtiğin şirkete gider. Şirketler aboneliklerinin başka programlarla kullanılmasını kısıtlayabilir.",
+        "en": "Nothing is signed in and no password is asked for during the installation. After the first login Memo opens the sign-in page once; if you put it off, it waits in Memo's settings under Subscriptions. What you write goes to the company you choose. Companies may restrict the use of their subscriptions with other programs."
+      }
+    },
+    {
       "mode": "local",
       "fields": ["model"],
       "name": {"tr": "Bu bilgisayarda", "en": "On this computer"},
@@ -48,6 +61,54 @@
         "tr": "Memo kapalı kalır ve hiçbir yere bir şey göndermez. İstediğin zaman Memo'yu açıp kurabilirsin.",
         "en": "Memo stays off and sends nothing anywhere. Open Memo whenever you want to set it up."
       }
+    }
+  ],
+  "services": [
+    {
+      "id": "codex",
+      "name": "ChatGPT",
+      "text": {
+        "tr": "ChatGPT hesabınla girersin; kullanım, planının Codex sınırlarından düşer. Giriş, Memo'yla gelen bağımsız bir program üzerinden yapılır; OpenAI'ın kendi programı değildir.",
+        "en": "You sign in with your ChatGPT account; use counts against the Codex limits of your plan. The sign-in runs through an independent program that comes with Memo, not one made by OpenAI."
+      }
+    },
+    {
+      "id": "claude",
+      "name": "Claude",
+      "agent": "claude-code",
+      "text": {
+        "tr": "Anthropic, aboneliğin yalnızca kendi programlarında kullanılmasına izin verir. Bu yüzden ilk girişten sonra Claude Code iner ve hesabına onun içinden girersin; Memo onunla çalışır.",
+        "en": "Anthropic allows the subscription in its own programs only. So Claude Code is downloaded after the first login and you sign in inside it; Memo works through it."
+      }
+    }
+  ],
+  "agents": [
+    {
+      "id": "claude-code",
+      "name": "Claude Code",
+      "text": {
+        "tr": "Anthropic'in terminalde çalışan aracı. Claude aboneliği ya da Anthropic anahtarı ister.",
+        "en": "Anthropic's agent for the terminal. Needs a Claude subscription or an Anthropic key."
+      },
+      "source": "https://claude.ai/install.sh"
+    },
+    {
+      "id": "opencode",
+      "name": "OpenCode",
+      "text": {
+        "tr": "Açık kaynaklı, terminalde çalışan araç. Birçok sağlayıcının modelleriyle kullanılır.",
+        "en": "An open-source agent for the terminal. Works with the models of many providers."
+      },
+      "source": "https://opencode.ai/v2/install"
+    },
+    {
+      "id": "codex",
+      "name": "Codex",
+      "text": {
+        "tr": "OpenAI'ın terminalde çalışan aracı. ChatGPT hesabı ya da OpenAI anahtarı ister.",
+        "en": "OpenAI's agent for the terminal. Needs a ChatGPT account or an OpenAI key."
+      },
+      "source": "https://chatgpt.com/codex/install.sh"
     }
   ],
   "free": {
