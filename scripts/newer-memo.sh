@@ -7,8 +7,12 @@ set -euo pipefail
 src=${1:?newer-memo.sh SRC GIT} git=${2:?newer-memo.sh SRC GIT}
 cd "$(dirname "$0")/.."
 
-if [[ -n $(git -C "$src" status --porcelain) || -d $(git -C "$src" rev-parse --path-format=absolute --git-path rebase-merge) ]]; then
-  echo "newer-memo.sh: $src has changes that are not committed, or a rebase that is not finished" >&2
+open=$(git -C "$src" status --porcelain)
+for folder in rebase-merge rebase-apply; do # the second one is that of git am
+  if [[ -d $(git -C "$src" rev-parse --path-format=absolute --git-path $folder) ]]; then open=$folder; fi
+done
+if [[ -n $open ]]; then
+  echo "newer-memo.sh: $src has changes that are not committed, or a rebase or git am that is not finished" >&2
   exit 1
 fi
 tag=$(git ls-remote --tags --refs "$git" | sed -nE 's#.*\trefs/tags/(v[0-9]+\.[0-9]+\.[0-9]+)$#\1#p' | sort -V | tail -1)

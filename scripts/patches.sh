@@ -12,6 +12,15 @@ tests=('*_test.go' '*/testdata/*' 'internal/e2e/*' 'internal/testdesk/*' 'fronte
 # These files are public: they name the project, not the person who made a change.
 sender='Hale <hale-linux@users.noreply.github.com>'
 
+# While a git am is stopped, main has only some of the changes and the others would look needless; while a
+# rebase is, it still has the old ones.
+for folder in rebase-merge rebase-apply; do
+  if [[ -d $(git -C "$src" rev-parse --path-format=absolute --git-path $folder) ]]; then
+    echo "patches.sh: $src has a rebase or git am that is not finished" >&2
+    exit 1
+  fi
+done
+
 new=$(mktemp -d)
 trap 'rm -rf "$new"' EXIT
 write() { # FOLDER PATHS...

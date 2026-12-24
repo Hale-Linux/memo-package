@@ -185,6 +185,31 @@ func TestPatchesFromAnEmptyClone(t *testing.T) {
 	}
 }
 
+// A `git am` that stopped has only some of the changes in the clone, and nothing there looks open.
+func TestAnUnfinishedClone(t *testing.T) {
+	k := keep(t)
+	before, program, tests := k.base(), len(k.series(".")), len(k.series("tests"))
+	k.git(k.clone, "reset", "-q", "--hard", "v1.0.0")
+	never := filepath.Join(t.TempDir(), "never.patch")
+	write(t, never, "From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001\n"+sender+
+		"\nDate: Thu, 24 Dec 2026 12:00:00 +0300\nSubject: [PATCH] Never fits\n\n---\n"+
+		"diff --git a/nowhere b/nowhere\nindex 1111111..2222222 100644\n--- a/nowhere\n+++ b/nowhere\n@@ -1 +1 @@\n-a\n+b\n", 0o644)
+	if out, err := k.command(k.clone, "git", "am", "-q", "--3way", k.series(".")[0], never); err == nil {
+		t.Fatalf("it fits: %s", out)
+	}
+	if got := k.git(k.clone, "status", "--porcelain"); got != "" || k.changes("v1.0.0") != "The desktop" {
+		t.Fatalf("not the case that is meant: %q, %s", got, k.changes("v1.0.0"))
+	}
+	for _, script := range []string{"newer-memo.sh", "patches.sh"} {
+		if out, err := k.script(script, k.clone, k.memo); err == nil || !strings.Contains(out, "not finished") {
+			t.Errorf("%s: %v, %q", script, err, out)
+		}
+	}
+	if k.base() != before || len(k.series(".")) != program || len(k.series("tests")) != tests {
+		t.Errorf("on %s now, %d patches and %d for the tests", k.base(), len(k.series(".")), len(k.series("tests")))
+	}
+}
+
 // A release of Hale takes the newest tag like v1.2.3 (image/release/newest.sh), never the branch.
 func TestNewerMemoIsTheNewestTag(t *testing.T) {
 	k := keep(t)
