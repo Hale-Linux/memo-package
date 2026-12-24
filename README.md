@@ -252,3 +252,7 @@ itself. Memo sends `design_reset` without fields only with `confirmed` `yes`, af
 message of their own.
 
 `/api/events` belongs to Memo's window: reading it takes the entries away from there.
+
+## Licence
+
+AGPL-3.0-or-later, see `LICENSE`.
