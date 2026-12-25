@@ -4,6 +4,9 @@
 Description=Start Memo after login
 PartOf=graphical-session.target
 After=graphical-session.target
+# A timer is started before timers.target by default, which itself comes before the session. At the
+# logout systemd found that circle and left out one of the services that should have been stopped.
+DefaultDependencies=no
 ConditionPathExists=%h/.memo/config/config.yaml
 
 [Timer]
